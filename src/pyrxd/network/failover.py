@@ -473,27 +473,38 @@ class FailoverElectrumXClient:
     async def _client_for(self, endpoint: Endpoint) -> ElectrumXClient:
         """Return (creating if needed) the chain-verified client for *endpoint*."""
         genesis = self._profile.genesis_hash if self._verify_chain else None
-        check: asyncio.Future[None] | None = None
-        async with self._lock:
-            client = self._clients.get(endpoint.key)
-            if client is None:
-                client = self._factory(endpoint)
-                self._clients[endpoint.key] = client
-            if genesis is not None and endpoint.key not in self._chain_verified:
-                pending = self._chain_checks.get(endpoint.key)
-                if pending is not None and pending[0] is client:
-                    check = pending[1]
-                else:
-                    check = asyncio.ensure_future(self._check_chain(endpoint.key, client, genesis))
-                    check.add_done_callback(_consume_outcome)
-                    self._chain_checks[endpoint.key] = (client, check)
-        if check is not None:
+        # Bounded: each extra round means another call's fault discarded this endpoint's
+        # client while we waited on its chain check. Three in a row is a failing endpoint.
+        for _ in range(3):
+            check: asyncio.Future[None] | None = None
+            async with self._lock:
+                client = self._clients.get(endpoint.key)
+                if client is None:
+                    client = self._factory(endpoint)
+                    self._clients[endpoint.key] = client
+                if genesis is not None and endpoint.key not in self._chain_verified:
+                    pending = self._chain_checks.get(endpoint.key)
+                    if pending is not None and pending[0] is client:
+                        check = pending[1]
+                    else:
+                        check = asyncio.ensure_future(self._check_chain(endpoint.key, client, genesis))
+                        check.add_done_callback(_consume_outcome)
+                        self._chain_checks[endpoint.key] = (client, check)
+            if check is None:
+                return client
             # Awaited outside the lock: a genesis read is a network round trip, and holding
             # the creation lock across it would serialise calls to every other endpoint.
             # Shielded, so one caller being cancelled does not cancel the check the
             # others are waiting on.
             await asyncio.shield(check)
-        return client
+            # The wait is a window: another call's transport fault may have discarded, and
+            # CLOSED, this client meanwhile. Returning it anyway ran the caller's op on a closed
+            # client outside this wrapper's bookkeeping. Take the endpoint's current client.
+            if self._clients.get(endpoint.key) is client:
+                return client
+        raise NetworkError(
+            f"ElectrumX client for {redacted_url(endpoint.url)} was discarded during each of 3 chain checks"
+        )
 
     async def _check_chain(self, key: str, client: ElectrumXClient, genesis: str) -> None:
         """Run the one chain check for *client*, and record it only if *client* is still the

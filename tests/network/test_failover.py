@@ -838,3 +838,62 @@ async def test_a_whale_utxo_does_not_evict_every_healthy_endpoint() -> None:
     # One endpoint answered; the other two were never even built, let alone discarded.
     assert list(reals) == [A]
     assert client.active_url == A
+
+
+async def test_a_client_discarded_during_its_chain_check_is_never_handed_to_the_caller() -> None:
+    """`_client_for` awaits the chain check outside its lock. If another call's transport fault
+    discards (and closes) the endpoint's client in that window, the waiter still returned the
+    closed client and ran its read on it, outside the failover's bookkeeping. It must instead
+    take the endpoint's current client, chain-checked like any other."""
+    profile = NetworkProfile(network="regtest", endpoints=(Endpoint(url=A),), genesis_hash=_GENESIS)
+    gate = asyncio.Event()
+    built: list[FakeClient] = []
+
+    def factory(endpoint: Endpoint) -> FakeClient:
+        fake = FakeClient(endpoint.url)
+        fake.chain_gate = gate
+        fake.tip_value = 10 + len(built)
+        built.append(fake)
+        return fake
+
+    client = FailoverElectrumXClient(profile, client_factory=factory, verify_chain=True)  # type: ignore[arg-type]
+    read = asyncio.ensure_future(client.get_tip_height())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert len(built) == 1 and built[0].chain_checks == 1 and not read.done()
+
+    await client._discard(profile.endpoints[0])  # what a concurrent call's transport fault does
+    assert built[0].closed == 1
+    gate.set()
+
+    assert int(await asyncio.wait_for(read, timeout=10)) == 11
+    assert ("get_tip_height", None) not in built[0].calls, "a read ran on a client already closed"
+    assert len(built) == 2 and built[1].chain_checks == 1, "the replacement must be chain-checked"
+
+
+async def test_a_client_kept_through_its_chain_check_is_used_once_checked() -> None:
+    client, fakes = build([A], genesis=_GENESIS, verify_chain=True)
+    fakes[A].tip_value = 4
+    assert int(await client.get_tip_height()) == 4
+    assert fakes[A].chain_checks == 1 and fakes[A].closed == 0
+
+
+async def test_an_endpoint_whose_client_is_discarded_during_every_check_fails_over_bounded() -> None:
+    profile = NetworkProfile(network="regtest", endpoints=(Endpoint(url=A),), genesis_hash=_GENESIS)
+    built: list[FakeClient] = []
+    holder: dict[str, FailoverElectrumXClient] = {}
+
+    class _Flapping(FakeClient):
+        async def assert_chain(self, expected: str) -> str:
+            await holder["c"]._discard(profile.endpoints[0])  # a concurrent fault, every time
+            return await super().assert_chain(expected)
+
+    def factory(endpoint: Endpoint) -> FakeClient:
+        built.append(_Flapping(endpoint.url))
+        return built[-1]
+
+    holder["c"] = FailoverElectrumXClient(profile, client_factory=factory, verify_chain=True)  # type: ignore[arg-type]
+    with pytest.raises(NetworkError, match="failed on all"):
+        await asyncio.wait_for(holder["c"].get_tip_height(), timeout=10)
+    assert len(built) == 3
+    assert all(("get_tip_height", None) not in f.calls for f in built)

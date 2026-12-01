@@ -78,6 +78,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`FailoverElectrumXClient` never runs a call on a client it closed during that client's chain
+  check.** The check is awaited outside the creation lock; when another call's transport fault
+  discarded and closed the endpoint's client in that window, the waiting call still ran on the
+  closed client. It now takes the endpoint's current client, chain-checked as usual, and treats
+  three discards in a row as a failure of that endpoint.
 - **`wait_for_confirmation` reads a fractional confirmation depth as zero, and refuses a
   `max_iterations` that cannot bound a poll.** A server's `{"confirmations": 1.5}` was floored to
   1 and satisfied a threshold of 1, though `_confirmations_of` documents that such a value never
