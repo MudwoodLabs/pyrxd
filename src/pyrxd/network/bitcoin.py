@@ -1485,9 +1485,7 @@ class MempoolSpaceFundingReader:
         whether to lock its own asset against this output, so "probably fine" is not an answer.
         Single-source: for real value wrap several in :class:`MultiSourceBtcFundingReader`."""
         tx = txid if isinstance(txid, Txid) else Txid(txid)
-        index = int(vout)
-        if index < 0:
-            raise ValidationError("vout must be a non-negative int")
+        index = _output_index(vout)  # `int(vout)` read 1.9 and True as output 1
         if await self.confirmations(tx) < 1:
             raise NetworkError(f"output {str(tx)[:16]}…:{index} is unconfirmed or unknown; fail-closed")
         data = await self._http.tx_json(tx)
@@ -1688,10 +1686,11 @@ class BitcoinCoreFundingReader:
         locator's own ``scriptpubkey()`` is attacker-supplied and proves nothing about the outpoint.
         """
         tx = str(txid if isinstance(txid, Txid) else Txid(txid))
-        res = await self._rpc("gettxout", [tx, int(vout), False])  # False: confirmed UTXO set only
+        index = _output_index(vout)  # `int(vout)` read 1.9 and True as output 1
+        res = await self._rpc("gettxout", [tx, index, False])  # False: confirmed UTXO set only
         if not isinstance(res, dict):
             raise NetworkError(
-                f"gettxout for {tx[:16]}…:{vout} returned null — the output is spent, unconfirmed, or "
+                f"gettxout for {tx[:16]}…:{index} returned null — the output is spent, unconfirmed, or "
                 "unknown; fail-closed"
             )
         spk_hex = (res.get("scriptPubKey") or {}).get("hex") if isinstance(res.get("scriptPubKey"), dict) else None
@@ -1719,7 +1718,7 @@ class BitcoinCoreFundingReader:
                 "this BitcoinCoreFundingReader was not built on a BitcoinCoreRpcSource, so it cannot read "
                 "an outpoint's spender; fail-closed"
             )
-        return cast("RawTx | None", await read(Txid(str(txid)), int(vout)))
+        return cast("RawTx | None", await read(Txid(str(txid)), _output_index(vout)))
 
     async def tx_block(self, txid: str) -> tuple[int, str] | None:
         """``(height, block hash)`` of the block holding *txid*, or ``None`` while it is in no block.

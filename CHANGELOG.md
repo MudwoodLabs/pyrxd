@@ -78,6 +78,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Three BTC funding reads refuse a non-integral or boolean output index.**
+  `MempoolSpaceFundingReader.read_confirmed_unspent_output`,
+  `BitcoinCoreFundingReader.read_confirmed_unspent_output` and
+  `BitcoinCoreFundingReader.outpoint_spender` coerced the index with `int()`, so `1.9` and `True`
+  named output 1. They now raise `ValidationError` before any request, as the module's other
+  reads do.
 - **The Esplora sources return a mempool transaction from `get_raw_tx(min_confirmations=0)`.**
   `MempoolSpaceSource` and `BlockstreamSource` raised "0 confirmations, required 0" for it, where
   `BitcoinCoreRpcSource` returns it, so `GravityTrade.wait_confirmations`' visibility probe read a
