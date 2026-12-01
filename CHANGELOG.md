@@ -78,6 +78,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`wait_for_confirmation` reads a fractional confirmation depth as zero, and refuses a
+  `max_iterations` that cannot bound a poll.** A server's `{"confirmations": 1.5}` was floored to
+  1 and satisfied a threshold of 1, though `_confirmations_of` documents that such a value never
+  counts; a whole-number float such as `2.0` still counts. `max_iterations=0` still polled once,
+  because the bound is tested after each poll, and `True` passed as 1; both now raise
+  `ValidationError`, and the bound must be an int of at least 1.
 - **`MultiSourceBtcFundingReader` fails closed when its sources disagree on an amount, rather than
   letting the first source break the tie.** `read_output_amount_sats` and
   `read_confirmed_unspent_output` took the most common answer, and a tie went to the first reader
