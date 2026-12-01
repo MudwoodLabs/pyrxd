@@ -25,7 +25,7 @@ import json
 import logging
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, cast
 from urllib.parse import quote, urljoin
@@ -1870,6 +1870,27 @@ class MultiSourceBtcFundingReader:
         as the constructor enforces."""
         return tuple(self._readers), self._quorum
 
+    def _agreed(self, answers: list, *, value_of: Callable[[Any], int], what: str) -> tuple[Any, int]:
+        """The answer the responding sources back, and how many back it.
+
+        When every source that answered gave the same answer, it is returned with its count and
+        the caller applies the dust-cap rule (one answer at or below the cap is the documented
+        dust posture). When they DISAGREE, ``Counter.most_common`` would break a tie by list
+        order, so the first reader's answer won: a lying primary that reported a below-dust
+        value won a 1-1 split with one vote and moved the rest of the read into single-source
+        dust mode. One endpoint must not choose what the others verify, so on disagreement an
+        answer is taken only when a quorum backs it and no other answer is backed as often.
+        """
+        ranked = Counter(answers).most_common()
+        agreed, count = ranked[0]
+        if len(ranked) > 1 and (count < self._quorum or ranked[1][1] == count):
+            raise NetworkError(
+                f"sources disagree on the {what}: the most-backed answer ({value_of(agreed)} sats) is "
+                f"corroborated by only {count} source(s) of {len(answers)}, with {len(ranked)} distinct "
+                f"answers, and needs quorum={self._quorum} backing it alone. Fail-closed."
+            )
+        return agreed, count
+
     async def _gather(self, coro_fn) -> list:
         """Run ``coro_fn`` on every reader; return only the successful (non-Exception)
         results. A failing source is dropped — it never fails the whole read."""
@@ -1905,7 +1926,7 @@ class MultiSourceBtcFundingReader:
         ]
         if not amounts:
             raise NetworkError("no source returned the output amount (F-17 fail-closed)")
-        agreed, count = Counter(amounts).most_common(1)[0]
+        agreed, count = self._agreed(amounts, value_of=lambda a: a, what="output amount")
         if agreed > self._dust_cap_sats and count < self._quorum:
             raise NetworkError(
                 f"above-dust output amount {agreed} sats corroborated by only {count} source(s); "
@@ -1929,7 +1950,9 @@ class MultiSourceBtcFundingReader:
         if not pairs:
             raise NetworkError("no source returned a confirmed unspent output (F-17 fail-closed)")
         normalized = [(bytes(spk), int(value)) for spk, value in pairs]
-        (agreed_spk, agreed_value), count = Counter(normalized).most_common(1)[0]
+        (agreed_spk, agreed_value), count = self._agreed(
+            normalized, value_of=lambda p: p[1], what="confirmed unspent output (scriptPubKey/value)"
+        )
         if agreed_value > self._dust_cap_sats and count < self._quorum:
             raise NetworkError(
                 f"above-dust funding output corroborated by only {count} source(s); "

@@ -78,6 +78,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`MultiSourceBtcFundingReader` fails closed when its sources disagree on an amount, rather than
+  letting the first source break the tie.** `read_output_amount_sats` and
+  `read_confirmed_unspent_output` took the most common answer, and a tie went to the first reader
+  in the list. A first source that reported a below-dust value against another source's
+  above-dust one won with one vote, because a below-dust value needs no quorum, and the
+  confirmation read that followed ran in single-source dust mode. When the answers differ, one is
+  now accepted only if a quorum backs it and no other answer is backed as often. A single answer
+  at or below the dust cap is still accepted, as before.
 - **Three BTC funding reads refuse a non-integral or boolean output index.**
   `MempoolSpaceFundingReader.read_confirmed_unspent_output`,
   `BitcoinCoreFundingReader.read_confirmed_unspent_output` and

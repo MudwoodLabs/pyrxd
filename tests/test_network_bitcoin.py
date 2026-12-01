@@ -946,6 +946,85 @@ class TestMultiSourceBtcFundingReader:
             await reader.read_confirmed_unspent_output(self.TXID, 0)
 
 
+class TestMultiSourceFundingReaderDoesNotLetOneSourceBreakATie:
+    """One endpoint must not choose what the others verify.
+
+    ``Counter.most_common`` breaks a tie by list order, so when two sources disagreed the FIRST
+    reader's value won. A lying primary that reported a below-dust amount (5,000 where the output
+    holds 50,000) won the tie with one vote, because a below-dust value needs no quorum; the
+    confirmation read that follows then ran in single-source dust mode on that source's say-so.
+    Disagreement now fails closed unless a quorum backs one value that no other value matches.
+
+    The liar is placed at index 0 AND at the last index: the defect lives in the primary's
+    privilege, which a liar at a later index never exercises.
+    """
+
+    TXID = "ab" * 32
+    SPK = bytes.fromhex("5120" + "11" * 32)
+
+    @staticmethod
+    def _amounts(*values):
+        return MultiSourceBtcFundingReader([_fake_reader(confs=6, amount=v) for v in values], quorum=2)
+
+    @staticmethod
+    def _outputs(*pairs):
+        return MultiSourceBtcFundingReader([_fake_reader(output=p) for p in pairs], quorum=2)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("values", [(5_000, 50_000), (50_000, 5_000)], ids=["liar_first", "liar_last"])
+    async def test_a_two_way_split_on_the_amount_fails_closed(self, values):
+        with pytest.raises(NetworkError, match="disagree"):
+            await self._amounts(*values).read_output_amount_sats(self.TXID, 0, min_confirmations=6)
+
+    @pytest.mark.asyncio
+    async def test_a_tie_between_two_quorums_fails_closed(self):
+        reader = MultiSourceBtcFundingReader(
+            [_fake_reader(confs=6, amount=v) for v in (5_000, 5_000, 50_000, 50_000)], quorum=2
+        )
+        with pytest.raises(NetworkError, match="disagree"):
+            await reader.read_output_amount_sats(self.TXID, 0, min_confirmations=6)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "values", [(5_000, 50_000, 50_000), (50_000, 50_000, 5_000)], ids=["liar_first", "liar_last"]
+    )
+    async def test_a_quorum_still_outvotes_one_liar_on_the_amount(self, values):
+        assert await self._amounts(*values).read_output_amount_sats(self.TXID, 0, min_confirmations=6) == 50_000
+
+    @pytest.mark.asyncio
+    async def test_a_single_answer_below_dust_is_still_the_documented_dust_posture(self):
+        reader = MultiSourceBtcFundingReader(
+            [
+                _fake_reader(confs=6, amount=5_000),
+                _fake_reader(confs_exc=NetworkError("down"), amount_exc=NetworkError("down")),
+            ],
+            quorum=2,
+        )
+        assert await reader.read_output_amount_sats(self.TXID, 0, min_confirmations=6) == 5_000
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("values", [(5_000, 50_000), (50_000, 5_000)], ids=["liar_first", "liar_last"])
+    async def test_a_two_way_split_on_the_confirmed_unspent_output_fails_closed(self, values):
+        reader = self._outputs(*((self.SPK, v) for v in values))
+        with pytest.raises(NetworkError, match="disagree"):
+            await reader.read_confirmed_unspent_output(self.TXID, 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "values", [(5_000, 50_000, 50_000), (50_000, 50_000, 5_000)], ids=["liar_first", "liar_last"]
+    )
+    async def test_a_quorum_still_outvotes_one_liar_on_the_confirmed_unspent_output(self, values):
+        reader = self._outputs(*((self.SPK, v) for v in values))
+        assert await reader.read_confirmed_unspent_output(self.TXID, 0) == (self.SPK, 50_000)
+
+    @pytest.mark.asyncio
+    async def test_a_single_confirmed_unspent_answer_below_dust_is_still_accepted(self):
+        reader = MultiSourceBtcFundingReader(
+            [_fake_reader(output=(self.SPK, 5_000)), _fake_reader(output_exc=NetworkError("down"))], quorum=2
+        )
+        assert await reader.read_confirmed_unspent_output(self.TXID, 0) == (self.SPK, 5_000)
+
+
 # ---------------------------------------------------------------------------
 # choose_funding_reader (F-17 value routing)
 # ---------------------------------------------------------------------------
