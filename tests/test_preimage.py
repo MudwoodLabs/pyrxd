@@ -33,6 +33,11 @@ def _out(script_hex: str, satoshis: int) -> TransactionOutput:
     return TransactionOutput(Script(bytes.fromhex(script_hex)), satoshis)
 
 
+def _out_malformed(script_hex: str, satoshis: int) -> TransactionOutput:
+    """An output whose script ``GetOp`` cannot walk, as a deserialized tx can carry."""
+    return TransactionOutput(Script(bytes.fromhex(script_hex), allow_malformed=True), satoshis)
+
+
 # ---------------------------------------------------------------------------
 # _get_push_refs
 # ---------------------------------------------------------------------------
@@ -160,6 +165,46 @@ class TestGetPushRefs:
         """
         with pytest.raises(ValidationError):
             _get_push_refs(bytes([opcode]) + bytes(20))
+
+    @pytest.mark.parametrize(
+        "script_hex",
+        [
+            "6a4c",  # OP_RETURN + bare OP_PUSHDATA1: no size byte
+            "6a4d01",  # OP_PUSHDATA2 with one of its two size bytes
+            "6a4e010000",  # OP_PUSHDATA4 with three of its four size bytes
+            "6a4c05aabb",  # OP_PUSHDATA1 declares 5 bytes, 2 remain
+            "6a4d0500aabb",  # OP_PUSHDATA2 declares 5 bytes, 2 remain
+            "6a4e05000000aabb",  # OP_PUSHDATA4 declares 5 bytes, 2 remain
+            "6a05aabb",  # direct push declares 5 bytes, 2 remain
+        ],
+    )
+    def test_a_truncated_push_fails_closed(self, script_hex):
+        """Radiant's GetPushRefs returns false on any push GetOp cannot read,
+        and writeOutputDataSummaryVector throws instead of hashing: there is no
+        consensus hashOutputHashes for such an output, so neither is there one
+        here. A bare trailing OP_PUSHDATA1 used to escape as IndexError; the
+        other shapes were silently hashed."""
+        with pytest.raises(ValidationError, match="truncated push"):
+            _get_push_refs(bytes.fromhex(script_hex))
+        with pytest.raises(ValidationError, match="truncated push"):
+            _compute_hash_output_hashes([_out(P2PKH_AA, 1), _out_malformed(script_hex, 0)])
+
+    @pytest.mark.parametrize(
+        "script_hex",
+        [
+            "6a4c00",  # OP_PUSHDATA1 of zero bytes, ending the script
+            "6a4c02aabb",  # OP_PUSHDATA1 ending exactly at the end
+            "6a4d0200aabb",
+            "6a4e02000000aabb",
+            "6a02aabb",
+            "d8" + _REF + "4c02aabb",  # a ref, then a push ending at the end
+        ],
+    )
+    def test_a_push_ending_exactly_at_the_end_is_walked(self, script_hex):
+        """Honest path for the refusal above: a push that consumes exactly the
+        remaining bytes is well formed and still walks to its refs."""
+        refs = _get_push_refs(bytes.fromhex(script_hex))
+        assert refs == ([bytes.fromhex(_REF)] if script_hex.startswith("d8") else [])
 
 
 # ---------------------------------------------------------------------------

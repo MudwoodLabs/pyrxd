@@ -289,7 +289,7 @@ those for depth; use this page to look something up mid-task.
   commit to *other outputs'* refs, not just their scripts/values. See
   [Handle Radiant's BIP143 sighash quirks](../how-to/handle-radiant-bip143-quirks.md)
   and
-  [`src/pyrxd/transaction/transaction_preimage.py:77`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/transaction/transaction_preimage.py).
+  [`src/pyrxd/transaction/transaction_preimage.py:111`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/transaction/transaction_preimage.py).
 
 ## I
 
