@@ -78,6 +78,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The Esplora sources return a mempool transaction from `get_raw_tx(min_confirmations=0)`.**
+  `MempoolSpaceSource` and `BlockstreamSource` raised "0 confirmations, required 0" for it, where
+  `BitcoinCoreRpcSource` returns it, so `GravityTrade.wait_confirmations`' visibility probe read a
+  mempool transaction as not found. Any depth of 1 or more still refuses an unconfirmed
+  transaction, and the wait's depth probe still never reports one as confirmed.
 - **`BitcoinCoreRpcSource` raises `NetworkError` for a reply that is not a JSON-RPC envelope.** A
   reply of `[]` or `null` raised `AttributeError`, and `{}` raised `KeyError`, past every caller
   that contains a bad source with `except NetworkError`. A reply must now be an object carrying

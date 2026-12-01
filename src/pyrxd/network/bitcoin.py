@@ -355,10 +355,13 @@ class MempoolSpaceSource(BtcDataSource):
         status_url = self._url(f"tx/{_safe_txid_path(txid)}/status")
         status = await _get_json(session, status_url)
         block_height = _esplora_status_height(status)
-        if block_height is None:
+        # A mempool tx has depth 0, which satisfies `min_confirmations=0` (Bitcoin Core's
+        # sibling returns it too). This raised "0 confirmations, required 0", so a visibility
+        # probe at 0 read a mempool tx as not found. Any depth >= 1 still refuses it here.
+        if block_height is None and min_confirmations > 0:
             raise InsufficientConfirmationsError(have=0, required=min_confirmations)
 
-        if min_confirmations > 0:
+        if block_height is not None and min_confirmations > 0:
             # To check confirmations we need the tip height.
             tip = await self.get_tip_height()
             # Audit 2026-05-29 F-17: floor block_height to [1, tip]. A source that
@@ -534,10 +537,10 @@ class BlockstreamSource(BtcDataSource):
         status_url = self._url(f"tx/{_safe_txid_path(txid)}/status")
         status = await _get_json(session, status_url)
         block_height = _esplora_status_height(status)
-        if block_height is None:
+        if block_height is None and min_confirmations > 0:  # see MempoolSpaceSource.get_raw_tx
             raise InsufficientConfirmationsError(have=0, required=min_confirmations)
 
-        if min_confirmations > 0:
+        if block_height is not None and min_confirmations > 0:
             tip = await self.get_tip_height()
             # Audit 2026-05-29 F-17: floor block_height to [1, tip] (see above).
             if block_height < 1 or block_height > int(tip):
