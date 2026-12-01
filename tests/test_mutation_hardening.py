@@ -1328,9 +1328,10 @@ class TestGlyphScriptShapeGuardsCheckEveryClause:
 class TestMutableScriptsigPushEncodingAtItsBoundaries:
     """Kills the `_push_bytes` survivors in ``pyrxd.glyph.payload``.
 
-    `build_mutable_scriptsig` pushes the CBOR payload with a nested `_push_bytes`, which
-    picks the opcode by length: a bare length byte up to 75, `OP_PUSHDATA1` (0x4C) to 255,
-    `OP_PUSHDATA2` (0x4D, little-endian length) to 65535. The corrected `glyphscript` sweep
+    `build_mutable_scriptsig` pushes the CBOR payload with a nested `_push_bytes` (now the
+    shared `_encode_payload_push`), which picks the opcode by length: a bare length byte up
+    to 75, `OP_PUSHDATA1` (0x4C) to 255, `OP_PUSHDATA2` (0x4D, little-endian length) to
+    65535, `OP_PUSHDATA4` beyond. The corrected `glyphscript` sweep
     left 66 survivors across those four lines.
 
     They were *executed* — a modest NFT's CBOR is 186 bytes, well past the first boundary —
@@ -1408,7 +1409,10 @@ class TestMutableScriptsigPushEncodingAtItsBoundaries:
         assert sig[i - 2 : i] == bytes([0x4C, len(cbor)])
 
     def test_an_oversized_payload_is_refused(self) -> None:
+        """The cap is the reveal builder's, `_MAX_CBOR_PAYLOAD_BYTES`; 65536 bytes is not
+        over it (OP_PUSHDATA4, `tests/test_mutable_scriptsig_carries_a_large_payload.py`)."""
+        from pyrxd.glyph.payload import _MAX_CBOR_PAYLOAD_BYTES
         from pyrxd.security.errors import ValidationError
 
         with pytest.raises(ValidationError):
-            self._scriptsig(65536)
+            self._scriptsig(_MAX_CBOR_PAYLOAD_BYTES + 1)
