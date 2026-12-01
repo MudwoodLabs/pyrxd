@@ -710,14 +710,21 @@ def build_mutable_scriptsig(
 
     op_bytes = operation.encode()  # b'mod' or b'sl'
 
+    def _push_bytes(b: bytes) -> bytes:
+        n = len(b)
+        if n <= 75:
+            return bytes([n]) + b
+        if n <= 255:
+            return b"\x4c" + bytes([n]) + b
+        if n <= 65535:
+            return b"\x4d" + n.to_bytes(2, "little") + b
+        raise ValidationError("push_bytes: data too large")
+
     return (
         b"\x03"
         + GLY_MARKER  # PUSH 3 + "gly"
-        # The reveal's ladder, not a copy: a copy here stopped at PUSHDATA2, so a payload the
-        # reveal builder accepted (up to _MAX_CBOR_PAYLOAD_BYTES) could never be updated.
-        + _encode_payload_push(cbor_bytes)  # PUSH cbor
-        + bytes([len(op_bytes)])
-        + op_bytes  # PUSH "mod" or "sl" (2-3 bytes: a direct push)
+        + _push_bytes(cbor_bytes)  # PUSH cbor
+        + _push_bytes(op_bytes)  # PUSH "mod" or "sl"
         + _push_minimal_int(contract_output_index)
         + _push_minimal_int(ref_hash_index)
         + _push_minimal_int(ref_index)

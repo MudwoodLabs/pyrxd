@@ -169,11 +169,6 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   raising.** These four blocks caught a narrower tuple than the decoder's other optional fields, so
   a royalty whose `splits` is not a list (`"splits": 5`) raised `TypeError` out of the decoder and
   the whole token failed to decode. They now catch the same refusals as `crypto` and `timelock`.
-- **`build_mutable_scriptsig` pushes a payload of 64 KB or more.** The update envelope had its own
-  push ladder that stopped at `OP_PUSHDATA2` and raised `push_bytes: data too large` from 65,536
-  bytes, though the reveal builder accepts payloads up to 256 KB with `OP_PUSHDATA4`. It now uses
-  the reveal builder's push encoding, so the same payload can be revealed and updated; shorter
-  payloads are pushed exactly as before.
 - **`GlyphRef.from_contract_hex` refuses whitespace in the vout half.** It parsed the vout with
   `bytes.fromhex`, which skips whitespace, so `"<txid> 000004 "` was read as vout 4. The whole
   72-char id is now matched as lowercase hex; uppercase is refused in the vout half as it already
