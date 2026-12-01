@@ -73,6 +73,24 @@ def build_branch(merkle_be: list[str], pos: int) -> bytes:
     return b"".join(parts)
 
 
+def _txid_le(txid_be_hex: str) -> bytes:
+    """Decode a BE display txid to its 32 LE bytes, or raise ``ValidationError``.
+
+    Validated before ``fromhex``: a public boundary function must raise
+    ValidationError (its documented contract), not leak ValueError on a
+    non-hex/odd-length string or silently use a wrong-length-but-hex one.
+    """
+    if not isinstance(txid_be_hex, str) or len(txid_be_hex) != 64:
+        raise ValidationError("txid_be_hex must be a 64-char hex string (32-byte txid)")
+    try:
+        leaf_be = bytes.fromhex(txid_be_hex)
+    except ValueError as exc:
+        raise ValidationError(f"txid_be_hex is not valid hex: {exc}") from exc
+    if len(leaf_be) != 32:  # fromhex skips whitespace, so 64 chars can be < 32 bytes
+        raise ValidationError("txid_be_hex is not valid hex: it contains whitespace")
+    return leaf_be[::-1]
+
+
 def compute_root(txid_be_hex: str, branch: bytes) -> bytes:
     """Walk a Merkle branch from leaf to root.
 
@@ -90,17 +108,8 @@ def compute_root(txid_be_hex: str, branch: bytes) -> bytes:
     if len(branch) % 33 != 0:
         raise ValidationError(f"branch length {len(branch)} is not a multiple of 33")
 
-    # Start with leaf in LE (reverse BE display). Validate the txid is real 32-byte
-    # hex BEFORE fromhex — a public boundary function must raise ValidationError
-    # (its documented contract), not leak ValueError on a non-hex/odd-length string
-    # or silently compute a garbage root from a wrong-length-but-hex one.
-    if not isinstance(txid_be_hex, str) or len(txid_be_hex) != 64:
-        raise ValidationError("txid_be_hex must be a 64-char hex string (32-byte txid)")
-    try:
-        leaf_be = bytes.fromhex(txid_be_hex)
-    except ValueError as exc:
-        raise ValidationError(f"txid_be_hex is not valid hex: {exc}") from exc
-    current = leaf_be[::-1]
+    # Start with leaf in LE (reverse BE display).
+    current = _txid_le(txid_be_hex)
 
     depth = len(branch) // 33
     for i in range(depth):
@@ -166,7 +175,7 @@ def verify_tx_in_block(
 
     # Verify the provided raw_tx hashes to the claimed txid.
     computed_txid_le = hash256(raw_tx)
-    claimed_txid_le = bytes.fromhex(txid_be_hex)[::-1]
+    claimed_txid_le = _txid_le(txid_be_hex)
     if computed_txid_le != claimed_txid_le:
         raise SpvVerificationError("hash256(raw_tx) does not match txid")
 
