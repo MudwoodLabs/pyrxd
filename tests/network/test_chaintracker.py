@@ -156,3 +156,39 @@ async def test_merkle_path_verify_integration():
     tracker.is_valid_root_for_height = AsyncMock(return_value=True)
     assert await mp.verify(txid_hash, tracker) is True
     tracker.is_valid_root_for_height.assert_called_once_with(mp.compute_root(txid_hash), 1)
+
+
+# ── Non-mainnet difficulty and malformed nBits ───────────────────────────────
+
+
+def _mine(nbits: int, root: bytes = _REAL_ROOT) -> bytes:
+    """A header with genuine proof of work at an easy target (deterministic: first passing nonce)."""
+    from pyrxd.hash import hash256
+
+    exponent, mantissa = nbits >> 24, nbits & 0x007FFFFF
+    target = mantissa << (8 * (exponent - 3))
+    prefix = (4).to_bytes(4, "little") + b"\x11" * 32 + root + (1_700_000_000).to_bytes(4, "little")
+    for nonce in range(1 << 16):
+        header = prefix + nbits.to_bytes(4, "little") + nonce.to_bytes(4, "little")
+        if int.from_bytes(hash256(header), "little") <= target:
+            return header
+    raise AssertionError("no nonce found")  # pragma: no cover
+
+
+async def test_regtest_difficulty_header_verifies():
+    """Regtest's nBits 0x207fffff has exponent 32; the covenant-mirroring PoW check refuses it."""
+    header = _mine(0x207FFFFF)
+    tracker = ChainTracker(_quorum(header, header))
+    assert await tracker.is_valid_root(Hex32(_REAL_ROOT), BlockHeight(1)) is True
+
+
+@pytest.mark.parametrize(
+    "nbits",
+    [0x20800001, 0x21010000, 0x03000000, 0x01003456],
+    ids=["negative", "overflow", "zero-mantissa", "zero-after-shift"],
+)
+async def test_malformed_nbits_is_refused(nbits):
+    header = _BLOCK_840000[:72] + nbits.to_bytes(4, "little") + _BLOCK_840000[76:]
+    tracker = ChainTracker(_HeaderSource(header), allow_single_source=True)
+    with pytest.raises(ValidationError, match="nBits"):
+        await tracker.is_valid_root(Hex32(_REAL_ROOT), BlockHeight(840000))

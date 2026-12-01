@@ -133,3 +133,23 @@ def test_profile_still_folds_identical_duplicates():
     profile = NetworkProfile(network="mainnet", endpoints=endpoints, genesis_hash=genesis_hash_for("mainnet"))
     assert [e.url for e in profile.endpoints] == ["wss://h.example/", "wss://g.example/"]
     assert set(profile.endpoints[0].spki_pins) == {_PIN_A, _PIN_B}
+
+
+def test_profile_refuses_one_endpoint_with_two_declared_operators():
+    endpoints = (
+        Endpoint("wss://h.example/", operator="op-a"),
+        Endpoint("wss://h.example:443/", operator="op-a"),
+        Endpoint("wss://h.example/", operator="op-b"),
+    )
+    with pytest.raises(ValidationError):
+        NetworkProfile(network="mainnet", endpoints=endpoints, genesis_hash=genesis_hash_for("mainnet"))
+
+
+def test_operator_is_part_of_the_settings_a_duplicate_must_match():
+    """The guard itself, apart from require_one_key_per_host, which may refuse the same input first."""
+    from pyrxd.network.registry import _endpoint_settings
+
+    a = Endpoint("wss://h.example/", operator="op-a")
+    b = Endpoint("wss://h.example/", operator="op-b")
+    assert _endpoint_settings(a) != _endpoint_settings(b)
+    assert _endpoint_settings(a) == _endpoint_settings(Endpoint("wss://h.example:443/", operator="op-a"))

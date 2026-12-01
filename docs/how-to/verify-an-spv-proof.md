@@ -135,9 +135,10 @@ header's length and its proof of work against the header's own `nBits`;
 that catches a garbled header, but it is not a difficulty check, because
 the server chooses `nBits` too.
 
-This path is `bool`-returning rather than raise-on-failure, because it
-delegates the trust decision to the `ChainTracker`'s header source. If
-you want the audit defenses listed above, run the proof through
+This path returns `False` when the proof's root does not match the
+header, and raises when the header itself cannot be trusted (sources
+disagree, a malformed header, failed proof of work). It does not apply
+the audit defenses listed above; for those, run the proof through
 `verify_tx_in_block` instead.
 
 ### From a `BtcDataSource` (mempool.space / blockstream)

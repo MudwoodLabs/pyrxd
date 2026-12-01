@@ -14,14 +14,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `MultiSourceBtcDataSource` over at least two sources, whose majority rule makes distinct
   operators agree on the header bytes; any other source raises `ValidationError` unless
   `allow_single_source=True` is passed. Every header must also be 80 bytes with valid proof of
-  work against its own `nBits` (`ValidationError` / `SpvVerificationError`), which is not a
-  difficulty check. `MultiSourceBtcDataSource.source_count` is new.
+  work against its own `nBits` under Bitcoin's compact-target rule, so regtest and signet headers
+  still verify (`ValidationError` / `SpvVerificationError`); that is not a difficulty check.
+  `MerklePath.verify` with a `ChainTracker` can now raise these as well as return `False`. `MultiSourceBtcDataSource.source_count` is new.
 - **A same-source failover no longer passes over a server's answer.** `SameSourceFailover` tried
   the next URL on any `NetworkError`, including a TLS pin mismatch, a server inconsistency, too few
   confirmations, a fee or policy refusal and "method not found", so a URL that failed its pin check
   was skipped and the next URL's answer returned. Those errors, and every other public
-  `NetworkError` subclass in `pyrxd.security.errors`, are now raised from the URL that gave them;
-  only an unreachable URL (a plain `NetworkError`, `OSError`, `TimeoutError`) fails over.
+  `NetworkError` subclass in `pyrxd.security.errors`, are now raised from the URL that gave them.
+  A plain `NetworkError`, `OSError` or `TimeoutError` still fails over, and a plain `NetworkError`
+  is also what some readers raise for an answer (for example "already spent"), so this does not
+  yet cover every answer.
 - **`NetworkProfile` refuses one endpoint listed twice with different settings.** De-duplication
   kept the first spelling, so a server listed once unpinned and once with `spki_pins` silently
   ended up unpinned. Duplicates whose SPKI pins or declared operator differ now raise

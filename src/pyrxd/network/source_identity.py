@@ -649,9 +649,11 @@ class SameSourceFailover:
     radiant4people servers). Either way they are one vote, and failing over between them is allowed.
 
     Proxies the members' async methods: each call goes to the first member, and on to the next
-    only when a member is unreachable (:data:`_UNREACHABLE`). A typed answer (:data:`_ANSWERS`: a
-    TLS pin mismatch, an inconsistency, too few confirmations, a fee or policy refusal, "method not
-    found") is raised from the member that gave it, never retried on the next. Non-async attributes come from the
+    only on a :data:`_UNREACHABLE` error. A typed answer (:data:`_ANSWERS`: a TLS pin mismatch, an
+    inconsistency, too few confirmations, a fee or policy refusal, "method not found") is raised
+    from the member that gave it, never retried on the next. A plain ``NetworkError`` still fails
+    over, and some readers raise one for an answer too (``MempoolSpaceFundingReader``'s "already
+    SPENT"), so an answer that is not typed can still be passed over. Non-async attributes come from the
     first member. ``close()`` closes every member.
     """
 

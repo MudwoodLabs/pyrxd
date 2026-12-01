@@ -21,10 +21,36 @@ code, that this one server is trusted to tell the truth about headers.
 
 from __future__ import annotations
 
-from ..security.errors import ValidationError
+from ..hash import hash256
+from ..security.errors import SpvVerificationError, ValidationError
 from ..security.types import BlockHeight, Hex32
-from ..spv.pow import verify_header_pow
 from .bitcoin import BtcDataSource, MultiSourceBtcDataSource
+
+
+def _check_header_pow(header: bytes) -> None:
+    """Refuse a header that is not 80 bytes or whose hash exceeds the target its own ``nBits`` states.
+
+    Bitcoin's own compact-target rule (``arith_uint256::SetCompact`` and ``CheckProofOfWork``):
+    a set sign bit, a zero target or one that overflows 256 bits is malformed, and the hash, read
+    as a little-endian integer, must not exceed the target. This is deliberately not
+    :func:`pyrxd.spv.pow.verify_header_pow`, which mirrors the swap covenant and refuses any exponent
+    above ``0x1d``, so it would refuse every regtest (``0x207fffff``) and signet (``0x1e...``) header.
+    Like that function, it is not a difficulty check: the server chose ``nBits`` too.
+    """
+    if len(header) != 80:
+        raise ValidationError(f"header must be 80 bytes, got {len(header)}")
+    compact = int.from_bytes(header[72:76], "little")
+    exponent = compact >> 24
+    mantissa = compact & 0x007FFFFF
+    if compact & 0x00800000:
+        raise ValidationError("header nBits is negative")
+    target = mantissa >> (8 * (3 - exponent)) if exponent <= 3 else mantissa << (8 * (exponent - 3))
+    if target == 0:
+        raise ValidationError("header nBits states a zero target")
+    if target >= 1 << 256:
+        raise ValidationError("header nBits overflows 256 bits")
+    if int.from_bytes(hash256(header), "little") > target:
+        raise SpvVerificationError("header hash exceeds the target its own nBits states")
 
 
 class ChainTracker:
@@ -87,7 +113,8 @@ class ChainTracker:
         Raises
         ------
         ValidationError
-            The source returned a header that is not 80 bytes, or whose ``nBits`` is malformed.
+            The source returned a header that is not 80 bytes, or whose ``nBits`` is negative, zero
+            or overflows.
         SpvVerificationError
             The header's hash does not meet the target its own ``nBits`` states.
         NetworkError
@@ -101,7 +128,7 @@ class ChainTracker:
         header = bytes(await self._source.get_block_header_hex(height))
         # Length and proof of work against the header's own nBits. Raises on failure: a header
         # that fails either is a source misbehaving, not an ordinary "root does not match".
-        verify_header_pow(header)
+        _check_header_pow(header)
         # Merkle root occupies bytes 36–68 (little-endian, 32 bytes).
         extracted_root = header[36:68]
         return extracted_root == bytes(merkle_root)
