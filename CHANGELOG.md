@@ -8,6 +8,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
+- **`pyrxd.swap.rswp.net_position` keys an NFT position `nft:<txid>:<vout>`.** It keyed every
+  token position `ft:<txid>:<vout>`, labelling an NFT as fungible. A lookup by the old `ft:` key for
+  an NFT now misses; use `nft:`. FT and RXD keys are unchanged, and the keys are only returned,
+  never persisted.
 - **`SpvProofBuilder.build` raises `SpvVerificationError` for a malformed raw transaction or
   txid, as its docstring says.** A non-hex `raw_tx_hex` raised `ValueError`, and one that
   `strip_witness` could not parse raised `ValidationError`; a non-hex `txid_be` raised `ValueError`.
@@ -193,6 +197,26 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hold the HTLC rebuild and the output-0 check the leg's resume already used. Known gap: a fund
   that has not engaged (unconfirmed, seen by no source, or confirmed but not yet `min(G, t_btc)` deep)
   is not paged, even near or past t_rxd; the runbook says what to check by hand.
+- **`decode_payload` drops a malformed `creator`, `royalty`, `policy` or `rights` block instead of
+  raising.** These four blocks caught a narrower tuple than the decoder's other optional fields, so
+  a royalty whose `splits` is not a list (`"splits": 5`) raised `TypeError` out of the decoder and
+  the whole token failed to decode. They now catch the same refusals as `crypto` and `timelock`.
+- **`GlyphRef.from_contract_hex` refuses whitespace in the vout half.** It parsed the vout with
+  `bytes.fromhex`, which skips whitespace, so `"<txid> 000004 "` was read as vout 4. The whole
+  72-char id is now matched as lowercase hex; uppercase is refused in the vout half as it already
+  was in the txid half (`Txid` is lowercase only).
+- **`is_commit_script`, `is_commit_nft_script` and `is_commit_ft_script` refuse hex containing
+  whitespace.** They decoded the input with `bytes.fromhex`, which skips whitespace, so a commit
+  script's hex with spaces or a trailing newline was reported as a commit script.
+- **`select_ft_inputs` reads an FT holding's amount from the chain, and counts each outpoint
+  once.** The amount came from the ElectrumX index's `UtxoRecord.value` instead of the fetched
+  output, so a stale or lying index could raise the reported balance and the input amount of the
+  transfer. An outpoint the index listed twice was also counted twice and could be selected twice,
+  building a double-spend instead of raising `InsufficientFundsError`.
+- **`GlyphBuilder.prepare_wave_reveal(..., allow_unregistrable_wave=True)` takes the bare name.**
+  Recovering a commit made by pyrxd 0.24.0 or earlier refused `"alice"` for a payload carrying
+  `attrs.name = "alice.rxd"`, though the method documents the two as the same name. A bare name
+  is now also matched as `<name>.rxd`.
 
 ## [0.28.0] — 2026-11-07
 

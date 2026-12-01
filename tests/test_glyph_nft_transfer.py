@@ -354,6 +354,55 @@ class TestFtSelectionDoesNotRefuseWhatItPicked:
         assert sum(t[0].ft_amount for t in selected) == 100, "raided the large holding"
 
 
+class TestFtHoldingsAreReadOffTheChain:
+    """`select_ft_inputs` promises a holding is never inferred from an index. Two ways it was:
+    the amount came from the index's `UtxoRecord.value` rather than the fetched output, and an
+    outpoint the index listed twice was counted (and selected) twice."""
+
+    @staticmethod
+    def _one_holding(*, chain_value: int, index_value: int, listed: int = 1):
+        from pyrxd.glyph.script import build_ft_locking_script
+
+        ref = GlyphRef(txid="aa" * 32, vout=0)
+        key = PrivateKey()
+        spk = build_ft_locking_script(Hex20(key.public_key().hash160()), ref)
+        txid = "dd" * 32
+        rec = UtxoRecord(tx_hash=txid, tx_pos=0, value=index_value, height=1)
+        wallet = MagicMock()
+        wallet.collect_spendable = AsyncMock(return_value=[(rec, key.address(), key)] * listed)
+        client = MagicMock()
+        client.get_transaction = AsyncMock(side_effect=lambda t: {txid: _src(0, spk, chain_value)}[str(t)])
+        return ref, wallet, client
+
+    @pytest.mark.asyncio
+    async def test_an_index_that_over_reports_does_not_raise_the_balance(self) -> None:
+        from pyrxd.glyph.transfer import select_ft_inputs
+
+        ref, wallet, client = self._one_holding(chain_value=100, index_value=1_000_000)
+        with pytest.raises(InsufficientFundsError, match="have 100"):
+            await select_ft_inputs(wallet, ref, 500, client)
+
+    @pytest.mark.asyncio
+    async def test_the_selected_amount_is_the_on_chain_value(self) -> None:
+        """Honest path, and the build side: the input carries the output's own value."""
+        from pyrxd.glyph.transfer import select_ft_inputs
+
+        ref, wallet, client = self._one_holding(chain_value=100, index_value=7)
+        (ft, _addr, _key), *rest = await select_ft_inputs(wallet, ref, 100, client)
+        assert rest == []
+        assert ft.value == ft.ft_amount == 100
+
+    @pytest.mark.asyncio
+    async def test_an_outpoint_listed_twice_is_counted_once(self) -> None:
+        from pyrxd.glyph.transfer import select_ft_inputs
+
+        ref, wallet, client = self._one_holding(chain_value=300, index_value=300, listed=2)
+        with pytest.raises(InsufficientFundsError, match="have 300"):
+            await select_ft_inputs(wallet, ref, 500, client)
+        selected = await select_ft_inputs(wallet, ref, 300, client)
+        assert len(selected) == 1, "the same outpoint was selected twice: a double-spend"
+
+
 class TestTheDocumentedExceptionIsTheOneRaised:
     """``build_nft_transfer`` promised ``ValidationError`` and raised bare ``ValueError``.
 

@@ -295,6 +295,22 @@ class TestGlyphRefFromContractHex:
         with pytest.raises(ValidationError, match="must be str"):
             GlyphRef.from_contract_hex(b"\x00" * 36)  # type: ignore[arg-type]
 
+    @pytest.mark.parametrize("tail", [" 000004 ", "0000 004", "\t0000004", "000004\n\n"])
+    def test_whitespace_in_vout_raises(self, tail):
+        """`bytes.fromhex` skips whitespace, so ' 000004 ' used to parse as vout 4."""
+        contract = "ab" * 32 + tail
+        assert len(contract) == 72
+        with pytest.raises(ValidationError, match="non-hex"):
+            GlyphRef.from_contract_hex(contract)
+
+    def test_uppercase_is_refused_in_either_half(self):
+        """Lowercase only, like `Txid`: the vout half no longer accepts what the txid half refuses.
+        Callers that take user input lowercase it first (`_inspect_core._classify`)."""
+        for contract in ("AB" * 32 + "00000004", "ab" * 32 + "0000000A"):
+            with pytest.raises(ValidationError):
+                GlyphRef.from_contract_hex(contract)
+        assert GlyphRef.from_contract_hex("ab" * 32 + "0000000a").vout == 10
+
     def test_distinct_from_from_bytes(self):
         """``from_contract_hex`` and ``from_bytes`` parse different formats:
         contract uses display-order txid + big-endian vout; wire uses
@@ -854,6 +870,30 @@ class TestCommitScriptHelpers:
 
         p2pkh = (b"\x76\xa9\x14" + bytes(20) + b"\x88\xac").hex()
         assert not is_commit_script(p2pkh)
+
+    @pytest.mark.parametrize("delegated", [False, True], ids=["bare", "delegate"])
+    @pytest.mark.parametrize("is_nft", [True, False], ids=["nft", "ft"])
+    def test_commit_predicates_refuse_hex_with_whitespace(self, is_nft, delegated):
+        """`bytes.fromhex` skips whitespace, so a spaced-out commit hex used to match."""
+        from pyrxd.glyph.script import (
+            build_commit_locking_script,
+            build_delegate_commit_prefix,
+            is_commit_ft_script,
+            is_commit_nft_script,
+            is_commit_script,
+        )
+
+        s = build_commit_locking_script(self.PAYLOAD_HASH, Hex20(self.OWNER_PKH_BYTES), is_nft=is_nft)
+        if delegated:
+            s = build_delegate_commit_prefix(KNOWN_REF) + s
+        variant = is_commit_nft_script if is_nft else is_commit_ft_script
+        # Honest path: the same script as plain hex, either case, is still a commit.
+        for good in (s.hex(), s.hex().upper()):
+            assert is_commit_script(good) and variant(good)
+        h = s.hex()
+        for bad in (" " + h, h + "\n", h[:10] + " " + h[10:], " ".join(h[i : i + 2] for i in range(0, len(h), 2))):
+            assert not is_commit_script(bad)
+            assert not variant(bad)
 
     def test_extract_payload_hash_round_trips(self):
         from pyrxd.glyph.script import (

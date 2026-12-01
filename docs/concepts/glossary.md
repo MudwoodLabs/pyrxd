@@ -261,7 +261,7 @@ those for depth; use this page to look something up mid-task.
 - **GlyphRef** — the 36-byte wire encoding of a ref inside a locking script:
   reversed (little-endian, on-wire) 32-byte txid + 4-byte little-endian
   vout. The frozen dataclass lives at
-  [`src/pyrxd/glyph/types.py:31`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/glyph/types.py)
+  [`src/pyrxd/glyph/types.py:35`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/glyph/types.py)
   (`txid`, `vout` fields; `to_bytes()` / `from_bytes()`). Contrast with
   **contract_id**, which is the same bytes in a different, human-readable
   display order.
