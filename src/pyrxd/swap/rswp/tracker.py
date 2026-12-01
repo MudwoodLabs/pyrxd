@@ -282,13 +282,15 @@ def save_offers(path: str | Path, offers: Iterable[TrackedOffer]) -> None:
 
 
 def _asset_key(asset: Asset) -> str:
-    """Stable, JSON-friendly per-asset key: ``"rxd"`` or ``"ft:<genesis txid>:<vout>"``."""
+    """Stable, JSON-friendly per-asset key: ``"rxd"``, ``"ft:<genesis txid>:<vout>"`` or
+    ``"nft:<genesis txid>:<vout>"``. The kind is the asset's own, so an NFT is never labelled
+    fungible."""
     if asset.kind == "rxd":
         return "rxd"
     ref = asset.ref
-    if ref is None:  # unreachable: Asset.__post_init__ requires a ref for kind == "ft"
-        raise ValidationError("Ft asset is missing its Ref despite the Asset invariant")
-    return f"ft:{ref.txid}:{ref.vout}"
+    if ref is None:  # unreachable: Asset.__post_init__ requires a ref for kind "ft" and "nft"
+        raise ValidationError(f"{asset.kind} asset is missing its Ref despite the Asset invariant")
+    return f"{asset.kind}:{ref.txid}:{ref.vout}"
 
 
 def net_position(offers: Sequence[TrackedOffer], statuses: Sequence[OfferStatus]) -> dict[str, dict[str, int]]:
