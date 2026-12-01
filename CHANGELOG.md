@@ -78,6 +78,27 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`SpvProofBuilder.build` raises `SpvVerificationError` for a malformed raw transaction or
+  txid, as documented.** A raw tx that was not hex or that `strip_witness` could not parse escaped
+  as `ValueError` or `ValidationError`, and a non-hex txid as `ValueError`, so a caller catching
+  `SpvVerificationError` missed them.
+- **`strip_witness` refuses a segwit transaction with bytes after its locktime.** It dropped them,
+  so a padded transaction was given the genuine transaction's txid. A legacy transaction is still
+  returned unparsed, so its padding stays in the bytes that are hashed.
+- **`verify_tx_in_block` raises `ValidationError` for a malformed txid, as documented**, not a raw
+  `ValueError`. `compute_root` also refuses a 64-character txid that contains whitespace instead of
+  hashing the shorter value `bytes.fromhex` reads from it.
+- **`Script.from_asm` reads back the ref opcodes `to_asm` writes.** `OP_PUSHINPUTREF <ref>` and
+  the other four ref opcodes were read as an opcode followed by a separate 36-byte push, which gave
+  different bytes or raised `ScriptMalformedError`. An operand that is not exactly 36 bytes of
+  lowercase hex now raises `ScriptMalformedError`.
+- **`Script.from_asm("")` returns the empty script**, not `OP_0`, and whitespace between tokens is
+  no longer read as an empty push.
+- **The sighash preimage refuses an output script with a truncated push.** For a push whose size
+  operand or data runs past the end of the script, the `hashOutputHashes` walk raised `IndexError`
+  (a script ending in a bare `OP_PUSHDATA1`) or silently hashed the script. Radiant Core's
+  `GetPushRefs` fails on such a script and the node throws instead of hashing it, so pyrxd now
+  raises `ValidationError`. The preimage of every well-formed script is unchanged.
 - **`glyph transfer-nft`, `transfer-ft`, `airdrop-ft` and `swap take` of an FT demand find the
   wallet's tokens.** They chose the token from `HdWallet.collect_spendable`, which reads each
   address's P2PKH script hash only, and a Radiant ElectrumX lists a token output under the token
