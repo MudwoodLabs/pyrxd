@@ -67,6 +67,9 @@ class Txid(str):
 #: silently widened back to the untyped base.
 _FB = TypeVar("_FB", bound="_FixedBytes")
 
+#: What ``_FixedBytes.from_hex`` accepts: hex digits only, either case, no whitespace or prefix.
+_STRICT_HEX_RE = re.compile(r"[0-9a-fA-F]*")
+
 
 class _FixedBytes(bytes):
     """Base for fixed-length byte types.
@@ -92,6 +95,9 @@ class _FixedBytes(bytes):
         and wrong length. Use when inputs are human-readable (config, CLI)."""
         if not isinstance(value, str):
             raise ValidationError(f"{cls._name}.from_hex requires str, got {type(value).__name__}")
+        # bytes.fromhex skips ASCII whitespace, so it alone let "ab cd" through this "strict" parse.
+        if not _STRICT_HEX_RE.fullmatch(value):
+            raise ValidationError(f"{cls._name}.from_hex: invalid hex (only 0-9 a-f A-F allowed)")
         try:
             raw = bytes.fromhex(value)
         except ValueError as exc:

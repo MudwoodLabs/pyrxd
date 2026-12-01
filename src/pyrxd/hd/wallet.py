@@ -184,6 +184,44 @@ def _validate_coin_type(value: object, *, source: str) -> int:
     return value
 
 
+def _validate_account(value: object, *, source: str) -> int:
+    """Validate a BIP44 account number: a non-bool int in ``[0, 2**31)``.
+
+    The account is appended as a hardened step, ``/{account}'``. ``-1'`` parses to the
+    UNhardened index ``0x7FFFFFFF`` and ``2**31'`` overflows the index, so either would
+    derive keys no other wallet reproduces. Same rule as :func:`_validate_coin_type`.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{source} account must be a non-bool int (got {type(value).__name__})")
+    if not 0 <= value < 2**31:
+        raise ValidationError(f"{source} account {value} out of BIP44 hardened range [0, 2**31)")
+    return value
+
+
+def _out_of_range_account_message(path: Path, account: int, coin_type: int) -> str:
+    """Say what an earlier pyrxd derived for a saved out-of-range *account*, and how to reach it.
+
+    Before the account range was enforced, ``HdWallet`` formatted the account into the hardened
+    step ``/{account}'`` and BIP32 parsing added ``2**31`` to it. For ``-2**31 <= account < 0``
+    that is the UNhardened index ``2**31 + account`` (``-1`` became ``2147483647``), a real
+    derivation that may hold funds. Any other out-of-range value made every derivation raise,
+    so no key was ever derived from it. HdWallet cannot express an unhardened account, so the
+    recovery is a direct BIP32 derivation.
+    """
+    head = f"Wallet file at {path} records account {account}, outside BIP44's hardened range [0, 2**31). "
+    if -(2**31) <= account < 0:
+        index = 2**31 + account
+        return (
+            head + f"Earlier pyrxd accepted it and derived this wallet's keys at the UNHARDENED "
+            f"account index {index}: m/44'/{coin_type}'/{index}/<change>/<index> (not /{account}'). "
+            "HdWallet no longer derives there. To move those funds, derive each key directly with "
+            f"pyrxd.hd.bip32.ckd(master_xprv_from_seed(seed_from_mnemonic(mnemonic, passphrase=...)), "
+            f"\"m/44'/{coin_type}'/{index}/<change>/<index>\").private_key() and sweep them to a "
+            "wallet made with a valid account."
+        )
+    return head + "Earlier pyrxd raised on every derivation from this account, so no key was derived from it."
+
+
 def _resolve_coin_type(coin_type: int | None) -> tuple[str, int]:
     """Resolve a coin_type kwarg to (path_without_account, coin_type).
 
@@ -399,6 +437,7 @@ class HdWallet:
             that point on, any write to ``_coin_type`` raises.
         """
         _validate_coin_type(self._coin_type, source="HdWallet constructor")
+        _validate_account(self.account, source="HdWallet constructor")
         # Seal the field. Other dataclass attributes (external_tip,
         # internal_tip, addresses) remain mutable — gap scanning and
         # next_receive_address need to update them. Only _coin_type
@@ -743,6 +782,8 @@ class HdWallet:
             # load without complaint and silently route the wallet to the wrong
             # path. The persisted value must pass the same gate as a fresh kwarg.
             persisted_coin_type = _validate_coin_type(data["coin_type"], source=f"wallet file at {path}")
+            if not 0 <= account < 2**31:
+                raise ValidationError(_out_of_range_account_message(path, account, persisted_coin_type))
             if coin_type is not None and coin_type != persisted_coin_type:
                 raise ValidationError(
                     f"Wallet file at {path} was saved at coin type {persisted_coin_type} "
@@ -837,7 +878,14 @@ class HdWallet:
         fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=f".{path.name}.", suffix=".tmp")
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, blob)
+            # os.write may write fewer bytes than asked (a filling disk, a signal); the return
+            # value used to be ignored, so a short write was renamed over the good wallet file.
+            view = memoryview(blob)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("os.write wrote no bytes while saving the wallet file")
+                view = view[written:]
             os.fsync(fd)
             os.close(fd)
             fd = -1

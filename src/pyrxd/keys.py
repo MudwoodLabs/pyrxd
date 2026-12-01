@@ -18,6 +18,7 @@ from .curve import curve_multiply as curve_multiply
 from .hash import hash160, hash256, hmac_sha256
 from .security.errors import ValidationError
 from .utils import (
+    decode_address,
     decode_wif,
     deserialize_ecdsa_recoverable,
     serialize_ecdsa_der,
@@ -268,7 +269,11 @@ class PrivateKey:
         R = curve_multiply(k, curve.g)
         if R is None:
             raise ValueError("Invalid R value")
-        r = R.x
+        # ECDSA's r is x(R) mod n, not x(R): the field prime p exceeds n, so an x in [n, p) left
+        # unreduced is an r no verifier accepts. The chance per k is about 2**-128.
+        r = R.x % curve.n
+        if r == 0:
+            raise ValueError("Invalid r value")
 
         # Compute s = k^(-1) * (z + r * d) mod n
         d = int.from_bytes(self.serialize(), "big")
@@ -329,9 +334,15 @@ class PrivateKey:
             raise ValidationError("invalid encrypted length")
         encrypted, mac = message[:-32], message[-32:]
         # encrypted = magic_bytes (4 bytes) + ephemeral_public_key (33 bytes) + cipher_text (16 bytes at least)
-        magic_bytes, ephemeral_public_key, cipher = encrypted[:4], PublicKey(encrypted[4:37]), encrypted[37:]
-        if magic_bytes.decode("utf-8") != "BIE1":
+        magic_bytes, cipher = encrypted[:4], encrypted[37:]
+        # Compare bytes, not a decoded str: non-UTF-8 magic used to escape as UnicodeDecodeError.
+        if magic_bytes != b"BIE1":
             raise ValidationError("invalid magic bytes")
+        try:
+            ephemeral_public_key = PublicKey(encrypted[4:37])
+        except ValueError:
+            # coincurve's ValueError, re-raised as the boundary type without echoing the bytes.
+            raise ValidationError("invalid ephemeral public key") from None
         # restore ECDH key
         ecdh_key = self.derive_shared_secret(ephemeral_public_key)
         # restore iv, key_e, key_m
@@ -421,13 +432,26 @@ def verify_signed_text(
 ) -> bool:
     """
     verify signed arbitrary text
+
+    The network is the one *address* encodes: the signature commits to the key, not to a
+    network, so a testnet address is checked against the testnet encoding of the recovered
+    key. An address that does not decode, or whose prefix names no known network, is ``False``.
     """
+    try:
+        _, network = decode_address(address)
+    except ValidationError:
+        return False
+    if network is None:
+        return False
     serialized_recoverable, compressed = unstringify_ecdsa_recoverable(signature)
     r, s, _ = deserialize_ecdsa_recoverable(serialized_recoverable)
     message: bytes = text_digest(text)
     public_key: PublicKey = recover_public_key(serialized_recoverable, message, hasher)
     der: bytes = serialize_ecdsa_der((r, s))
-    return public_key.verify(der, message, hasher) and public_key.address(compressed=compressed) == address
+    return (
+        public_key.verify(der, message, hasher)
+        and public_key.address(compressed=compressed, network=network) == address
+    )
 
 
 def recover_public_key(
