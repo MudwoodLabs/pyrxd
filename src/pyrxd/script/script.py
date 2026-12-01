@@ -232,9 +232,12 @@ class Script:
     @classmethod
     def from_asm(cls, asm: str) -> Script:
         chunks: [ScriptChunk] = []
-        # split() with no separator: "" is the empty script (no tokens), and a
-        # doubled space is not read as an empty push (OP_0).
-        tokens = asm.split()
+        # Split on single spaces: to_asm renders an empty data push (a
+        # non-minimal 4c00 / 4d0000 / 4e00000000) as an empty token, so an
+        # empty token between separators is a real push and must not be lost.
+        # The one exception is the whole string: "" is what to_asm writes for
+        # the empty script, so it has no tokens rather than one empty push.
+        tokens = asm.split(" ") if asm else []
         i = 0
         while i < len(tokens):
             token = tokens[i]

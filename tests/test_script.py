@@ -155,8 +155,12 @@ def test_from_asm_of_the_empty_string_is_the_empty_script():
     assert Script.from_asm("").hex() == ""
 
 
-def test_from_asm_does_not_turn_extra_whitespace_into_op_0():
-    """Honest path beside the empty-string case: real tokens still parse, and
-    a doubled space between them is not an empty push."""
-    assert Script.from_asm("OP_DUP  OP_HASH160").hex() == "76a9"
-    assert Script.from_asm(" OP_DUP OP_HASH160 ").hex() == "76a9"
+@pytest.mark.parametrize("script_hex", ["4c0051", "4d000051", "4e0000000051", "514c00", "514c0052"])
+def test_from_asm_keeps_an_empty_push_to_asm_writes_as_an_empty_token(script_hex):
+    """to_asm renders a non-minimal empty push as an empty token ("4c0051" is
+    " OP_1"). Reading it back must keep that stack item (as OP_0, its minimal
+    form), not drop it: the empty-string case above is the whole string only."""
+    asm = Script(script_hex).to_asm()
+    expected = Script(script_hex.replace("4e00000000", "00").replace("4d0000", "00").replace("4c00", "00"))
+    assert Script.from_asm(asm).hex() == expected.hex()
+    assert len(Script.from_asm(asm).chunks) == len(Script(script_hex).chunks)
