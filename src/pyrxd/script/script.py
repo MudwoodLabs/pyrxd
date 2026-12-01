@@ -232,7 +232,9 @@ class Script:
     @classmethod
     def from_asm(cls, asm: str) -> Script:
         chunks: [ScriptChunk] = []
-        tokens = asm.split(" ")
+        # split() with no separator: "" is the empty script (no tokens), and a
+        # doubled space is not read as an empty push (OP_0).
+        tokens = asm.split()
         i = 0
         while i < len(tokens):
             token = tokens[i]
@@ -269,6 +271,21 @@ class Script:
                     opcode_value = OpCode.OP_PUSHDATA4
                 chunks.append(ScriptChunk(opcode_value, hex_bytes))
                 i = i + 1
+            elif opcode_value[0] in REF_OPERAND_OPCODES:
+                # to_asm writes a ref opcode as "<OP_NAME> <operand hex>": the
+                # operand is a bare REF_OPERAND_WIDTH-byte immediate, not a push.
+                operand_hex = tokens[i + 1] if i + 1 < len(tokens) else ""
+                try:
+                    operand = bytes.fromhex(operand_hex)
+                except ValueError:
+                    operand = b""
+                if len(operand) != REF_OPERAND_WIDTH or operand.hex() != operand_hex:
+                    raise ScriptMalformedError(
+                        f"{opcode} must be followed by a {REF_OPERAND_WIDTH}-byte operand "
+                        f"as {2 * REF_OPERAND_WIDTH} lowercase hex characters"
+                    )
+                chunks.append(ScriptChunk(opcode_value, operand))
+                i += 2
             elif (
                 opcode_value == OpCode.OP_PUSHDATA1
                 or opcode_value == OpCode.OP_PUSHDATA2
