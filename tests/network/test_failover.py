@@ -897,3 +897,69 @@ async def test_an_endpoint_whose_client_is_discarded_during_every_check_fails_ov
         await asyncio.wait_for(holder["c"].get_tip_height(), timeout=10)
     assert len(built) == 3
     assert all(("get_tip_height", None) not in f.calls for f in built)
+
+
+async def test_a_stale_clients_failure_does_not_discard_its_replacement() -> None:
+    """Call X waits on client 1's chain check. Call Y's fault discards and closes client 1, and
+    call Z builds client 2. Client 1's check then fails (its socket is gone), and X's failure
+    handling discarded the endpoint, which by then meant CLOSING CLIENT 2 under Z. A failure
+    that belongs to a client already discarded must not discard its replacement."""
+    profile = NetworkProfile(network="regtest", endpoints=(Endpoint(url=A),), genesis_hash=_GENESIS)
+    gates: list[asyncio.Event] = []
+    built: list[FakeClient] = []
+
+    class _DiesWhenClosed(FakeClient):
+        async def assert_chain(self, expected: str) -> str:
+            result = await super().assert_chain(expected)
+            if self.closed:
+                raise NetworkError("connection closed")
+            return result
+
+    def factory(endpoint: Endpoint) -> FakeClient:
+        fake = _DiesWhenClosed(endpoint.url)
+        fake.chain_gate = asyncio.Event()
+        fake.tip_value = 10 + len(built)
+        gates.append(fake.chain_gate)
+        built.append(fake)
+        return fake
+
+    client = FailoverElectrumXClient(profile, client_factory=factory, verify_chain=True)  # type: ignore[arg-type]
+    x = asyncio.ensure_future(client.get_tip_height())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    await client._discard(profile.endpoints[0])  # Y's transport fault
+    z = asyncio.ensure_future(client.get_tip_height())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert len(built) == 2 and built[1].chain_checks == 1
+
+    gates[0].set()  # client 1's check now fails
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert built[1].closed == 0, "a failure of the discarded client closed its replacement"
+
+    gates[1].set()
+    assert int(await asyncio.wait_for(z, timeout=10)) == 11
+    with pytest.raises(NetworkError):  # X's own client failed; with one endpoint, X fails
+        await asyncio.wait_for(x, timeout=10)
+    assert built[1].closed == 0
+    assert int(await client.get_tip_height()) == 11  # client 2 is still the endpoint's, and usable
+
+
+async def test_a_broadcast_on_a_stale_client_does_not_discard_its_replacement() -> None:
+    """The broadcast loop discards on a transport failure too, and must only discard the client
+    it used: if that client was already replaced, the replacement stays open."""
+    client, _fakes = build([A, B])
+    first = FakeClient(A)
+    replacement = FakeClient(A)
+    profile_key = client._candidates()[0].key
+    client._clients[profile_key] = first  # type: ignore[assignment]
+
+    async def _broadcast(raw_tx: bytes) -> Txid:
+        client._clients[profile_key] = replacement  # another call replaced the client meanwhile
+        raise NetworkError("connection lost")
+
+    first.broadcast = _broadcast  # type: ignore[method-assign]
+    assert str(await client.broadcast(_RAW_TX)) == _EXPECTED_TXID  # B takes it
+    assert replacement.closed == 0
+    assert client._clients[profile_key] is replacement

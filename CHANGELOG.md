@@ -78,6 +78,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`FailoverElectrumXClient` discards only the client a failing call used.** When another call
+  had already replaced an endpoint's client (for example while a chain check on the old one was
+  still in flight), the old client's failure discarded the endpoint and so closed the
+  replacement under the call that built it. A read or broadcast now discards the endpoint's
+  client only if it is still the one that failed.
 - **`MultiSourceBtcFundingReader` counts a silent source against the winning answer.** A source
   that fails is dropped before the vote, so an above-dust amount or funding output needed only
   `quorum` matching answers among the sources that replied: with five sources at quorum 2, two
