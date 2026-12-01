@@ -724,6 +724,17 @@ class ServerInconsistencyError(NetworkError):
     """
 
 
+class OutputStateAnswer(NetworkError):
+    """The server answered about an output, and its answer refuses the read: the output is already
+    spent, is unconfirmed or unknown to it, or its spender record is unusable.
+
+    An answer, not silence: a same-source failover
+    (:class:`~pyrxd.network.source_identity.SameSourceFailover`) raises it rather than asking the
+    next URL of that source, which might be a lagging mirror that still reports the output unspent.
+    A subclass of :class:`NetworkError`, so every existing handler still catches it.
+    """
+
+
 class FeeRejected(NetworkError):
     """A BTC node refused a broadcast because its fee is too low to relay or to replace
     (#850 PR 9a). ``reason`` is the matched marker from

@@ -8,6 +8,30 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
+- **`ChainTracker` refuses a single header source, and checks each header's proof of work.** It
+  compared the Merkle root in an 80-byte header from one server, so that server could write any
+  root into a header and every `MerklePath.verify` passed. `ChainTracker(source)` now requires a
+  `MultiSourceBtcDataSource` over at least two sources, whose majority rule makes distinct
+  operators agree on the header bytes; any other source raises `ValidationError` unless
+  `allow_single_source=True` is passed. Every header must also be 80 bytes with valid proof of
+  work against its own `nBits` under Bitcoin's compact-target rule, so regtest and signet headers
+  still verify (`ValidationError` / `SpvVerificationError`); that is not a difficulty check.
+  `MerklePath.verify` with a `ChainTracker` can now raise these as well as return `False`. `MultiSourceBtcDataSource.source_count` is new.
+- **A same-source failover no longer passes over a server's answer.** `SameSourceFailover` tried
+  the next URL on any `NetworkError`, including a TLS pin mismatch, a server inconsistency, too few
+  confirmations, a fee or policy refusal and "method not found", so a URL that failed its pin check
+  was skipped and the next URL's answer returned. Those errors, and every other public
+  `NetworkError` subclass in `pyrxd.security.errors`, are now raised from the URL that gave them.
+  A plain `NetworkError`, `OSError` or `TimeoutError` still fails over. `MempoolSpaceFundingReader`
+  now raises the new `OutputStateAnswer` (a `NetworkError`) for "already spent", "unconfirmed or
+  unknown" and an unusable spender record, so for those three answers a lagging mirror of one
+  operator can no longer turn that operator's answer into a friendlier one. Other reads still raise
+  a plain `NetworkError` for some answers (for example, a spender whose bytes cannot be fetched or
+  do not spend the outpoint), and those still fail over.
+- **`NetworkProfile` refuses one endpoint listed twice with different settings.** De-duplication
+  kept the first spelling, so a server listed once unpinned and once with `spki_pins` silently
+  ended up unpinned. Duplicates whose SPKI pins or declared operator differ now raise
+  `ValidationError`; identical duplicates still fold into one.
 - **`pyrxd.swap.rswp.net_position` keys an NFT position `nft:<txid>:<vout>`.** It keyed every
   token position `ft:<txid>:<vout>`, labelling an NFT as fungible. A lookup by the old `ft:` key for
   an NFT now misses; use `nft:`. FT and RXD keys are unchanged, and the keys are only returned,
