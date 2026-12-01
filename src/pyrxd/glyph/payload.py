@@ -462,28 +462,28 @@ def decode_payload(cbor_bytes: bytes) -> GlyphMetadata:
         c = d["creator"]
         try:
             creator = GlyphCreator.from_cbor_dict(c if isinstance(c, dict) else str(c))
-        except (ValidationError, KeyError, ValueError) as e:
+        except _DECODE_REFUSALS as e:
             _log.warning("decode_payload: malformed 'creator' field ignored: %s", e)
 
     royalty = None
     if "royalty" in d and isinstance(d["royalty"], dict):
         try:
             royalty = GlyphRoyalty.from_cbor_dict(d["royalty"])
-        except (ValidationError, KeyError, ValueError) as e:
+        except _DECODE_REFUSALS as e:
             _log.warning("decode_payload: malformed 'royalty' field ignored: %s", e)
 
     policy = None
     if "policy" in d and isinstance(d["policy"], dict):
         try:
             policy = GlyphPolicy.from_cbor_dict(d["policy"])
-        except (ValidationError, KeyError, ValueError) as e:
+        except _DECODE_REFUSALS as e:
             _log.warning("decode_payload: malformed 'policy' field ignored: %s", e)
 
     rights = None
     if "rights" in d and isinstance(d["rights"], dict):
         try:
             rights = GlyphRights.from_cbor_dict(d["rights"])
-        except (ValidationError, KeyError, ValueError) as e:
+        except _DECODE_REFUSALS as e:
             _log.warning("decode_payload: malformed 'rights' field ignored: %s", e)
 
     # CBOR ``crypto.timelock`` (#556). Defensive in the same shape as creator/royalty/policy/rights

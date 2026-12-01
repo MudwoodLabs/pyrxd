@@ -8,6 +8,31 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
+- **`pyrxd.swap.rswp.net_position` keys an NFT position `nft:<txid>:<vout>`.** It keyed every
+  token position `ft:<txid>:<vout>`, labelling an NFT as fungible. A lookup by the old `ft:` key for
+  an NFT now misses; use `nft:`. FT and RXD keys are unchanged, and the keys are only returned,
+  never persisted.
+- **`SpvProofBuilder.build` raises `SpvVerificationError` for a malformed raw transaction or
+  txid, as its docstring says.** A non-hex `raw_tx_hex` raised `ValueError`, and one that
+  `strip_witness` could not parse raised `ValidationError`; a non-hex `txid_be` raised `ValueError`.
+  All three now raise `SpvVerificationError`. Code that caught `ValueError` or `ValidationError`
+  around `build` for these must catch `SpvVerificationError`.
+- **`verify_tx_in_block` raises `ValidationError` for a malformed txid.** A non-hex 64-character
+  txid raised `ValueError`; a hex txid of the wrong length, or one containing whitespace, raised
+  `SpvVerificationError` ("does not match txid"). All now raise `ValidationError`, before any
+  hashing. `compute_root` already raised `ValidationError` for a non-hex or wrong-length txid; a
+  64-character txid containing whitespace, which it used to hash as the shorter value
+  `bytes.fromhex` reads from it, now raises `ValidationError` too.
+- **`strip_witness` raises `ValidationError` for a segwit transaction with bytes after its
+  locktime.** It returned the stripped transaction without them, so a padded transaction got the
+  genuine one's txid. A legacy transaction is still returned unparsed, so its padding stays in the
+  bytes that are hashed.
+- **The sighash preimage raises `ValidationError` for an output script with a truncated push**
+  (a push whose size operand or data runs past the end of the script). A script ending in a bare
+  `OP_PUSHDATA1` raised `IndexError`; every other such script was hashed without error. Radiant
+  Core's `GetPushRefs` fails on such a script and the node throws instead of hashing it, so there
+  is no consensus value to sign. `Transaction.preimage`, `tx_preimage` and `tx_preimages` raise it
+  whenever they walk that output. The preimage of every well-formed script is unchanged.
 - **`RadiantChainIO.broadcast` raises a broadcast echo mismatch as itself, not as `NetworkError`
   (#789).** When the broadcast client's reply names a txid other than the one hashed from the
   bytes sent, it raises the new `pyrxd.gravity.radiant_leg.RadiantEchoMismatch`, a
@@ -111,6 +136,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`Script.from_asm` reads back the ref opcodes `to_asm` writes.** `OP_PUSHINPUTREF <ref>` and
+  the other four ref opcodes were read as an opcode followed by a separate 36-byte push, which gave
+  different bytes or raised `ScriptMalformedError`. An operand that is not exactly 36 bytes of
+  lowercase hex now raises `ScriptMalformedError`.
+- **`Script.from_asm("")` returns the empty script**, which is what `to_asm` writes for it, not
+  `OP_0`. Any other input is split on single spaces as before, so the empty token `to_asm` writes
+  for a non-minimal empty push still reads back as a push.
 - **`glyph transfer-nft`, `transfer-ft`, `airdrop-ft` and `swap take` of an FT demand find the
   wallet's tokens.** They chose the token from `HdWallet.collect_spendable`, which reads each
   address's P2PKH script hash only, and a Radiant ElectrumX lists a token output under the token
@@ -207,6 +239,26 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`PrivateKey.sign(..., k=...)` reduces `r` mod n.** An unreduced `x(R)` in `[n, p)` gave a
   signature no verifier accepts; the chance per nonce is about 2^-128.
 - **`bytes_to_bits(b"")` returns `""`,** not `"0"`, and `bits_to_bytes("")` returns `b""`.
+- **`decode_payload` drops a malformed `creator`, `royalty`, `policy` or `rights` block instead of
+  raising.** These four blocks caught a narrower tuple than the decoder's other optional fields, so
+  a royalty whose `splits` is not a list (`"splits": 5`) raised `TypeError` out of the decoder and
+  the whole token failed to decode. They now catch the same refusals as `crypto` and `timelock`.
+- **`GlyphRef.from_contract_hex` refuses whitespace in the vout half.** It parsed the vout with
+  `bytes.fromhex`, which skips whitespace, so `"<txid> 000004 "` was read as vout 4. The whole
+  72-char id is now matched as lowercase hex; uppercase is refused in the vout half as it already
+  was in the txid half (`Txid` is lowercase only).
+- **`is_commit_script`, `is_commit_nft_script` and `is_commit_ft_script` refuse hex containing
+  whitespace.** They decoded the input with `bytes.fromhex`, which skips whitespace, so a commit
+  script's hex with spaces or a trailing newline was reported as a commit script.
+- **`select_ft_inputs` reads an FT holding's amount from the chain, and counts each outpoint
+  once.** The amount came from the ElectrumX index's `UtxoRecord.value` instead of the fetched
+  output, so a stale or lying index could raise the reported balance and the input amount of the
+  transfer. An outpoint the index listed twice was also counted twice and could be selected twice,
+  building a double-spend instead of raising `InsufficientFundsError`.
+- **`GlyphBuilder.prepare_wave_reveal(..., allow_unregistrable_wave=True)` takes the bare name.**
+  Recovering a commit made by pyrxd 0.24.0 or earlier refused `"alice"` for a payload carrying
+  `attrs.name = "alice.rxd"`, though the method documents the two as the same name. A bare name
+  is now also matched as `<name>.rxd`.
 
 ## [0.28.0] — 2026-11-07
 
