@@ -280,3 +280,38 @@ async def test_esplora_merkle_proof_reads_the_json_endpoint(source_cls, base):
     assert (branch, pos) == (["11" * 32, "22" * 32], 3)
     assert len(requested) == 1
     assert _PATH_RE.match(requested[0]).group(1) == "merkle-proof"
+
+
+# ── Bitcoin Core JSON-RPC envelope shape ──────────────────────────────────────
+#
+# `_rpc` read `data.get("error")` and `data["result"]` from whatever JSON the endpoint sent.
+# `[]` and `null` raised AttributeError and `{}` raised KeyError, none of them a NetworkError,
+# so they escaped every caller that contains a bad source with `except NetworkError`.
+
+
+def _core_source_answering(body: bytes):
+    from pyrxd.network.bitcoin import BitcoinCoreRpcSource
+
+    source = BitcoinCoreRpcSource("http://127.0.0.1:18443/", "user", "pass")
+    session = MagicMock()
+    session.closed = False
+    session.post = MagicMock(return_value=_make_response(200, body))
+    source._session = session
+    return source
+
+
+@pytest.mark.parametrize("body", [b"[]", b"{}", b"null", b'"ok"', b"7", b'{"error": null}', b'{"id": 1}'])
+async def test_core_rpc_refuses_a_reply_that_is_not_a_json_rpc_envelope(body):
+    with pytest.raises(NetworkError):
+        await _core_source_answering(body)._rpc("getblockcount", [])
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (b'{"result": 840000, "error": null, "id": 1}', 840000),
+        (b'{"result": null, "error": null, "id": 1}', None),  # gettxout's answer for a spent output
+    ],
+)
+async def test_core_rpc_still_returns_the_result_of_a_well_formed_reply(body, expected):
+    assert await _core_source_answering(body)._rpc("getblockcount", []) == expected

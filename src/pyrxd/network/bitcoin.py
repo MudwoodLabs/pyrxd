@@ -680,10 +680,16 @@ class BitcoinCoreRpcSource(BtcDataSource):
                     data = json.loads(body, parse_float=Decimal)
                 except json.JSONDecodeError:
                     raise NetworkError("Bitcoin Core returned non-JSON response")
+                # The envelope is untrusted too: `[]`/`null` raised AttributeError and `{}` raised
+                # KeyError, neither a NetworkError, past every caller's fail-closed handler.
+                if not isinstance(data, dict):
+                    raise NetworkError("Bitcoin Core returned a JSON-RPC reply that is not an object")
                 if data.get("error") is not None:
                     err = data["error"]
                     msg = err.get("message", "Unknown RPC error") if isinstance(err, dict) else "RPC error"
                     raise NetworkError(f"Bitcoin Core RPC error: {msg}")
+                if "result" not in data:
+                    raise NetworkError("Bitcoin Core JSON-RPC reply has neither a result nor an error")
                 return data["result"]
         except aiohttp.ClientError as exc:
             raise NetworkError("HTTP request to Bitcoin Core failed") from exc

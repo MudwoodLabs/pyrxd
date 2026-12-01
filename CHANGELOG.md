@@ -78,6 +78,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`BitcoinCoreRpcSource` raises `NetworkError` for a reply that is not a JSON-RPC envelope.** A
+  reply of `[]` or `null` raised `AttributeError`, and `{}` raised `KeyError`, past every caller
+  that contains a bad source with `except NetworkError`. A reply must now be an object carrying
+  `result` or `error`.
 - **`MempoolSpaceSource.get_merkle_proof` asks the JSON proof endpoint.** It requested
   `/tx/{txid}/merkleblock-proof`, which the Esplora API documents as a hex-encoded merkleblock in
   plain text, and parsed the answer as the JSON proof, so it could not succeed. It now requests
