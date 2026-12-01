@@ -295,6 +295,22 @@ class TestGlyphRefFromContractHex:
         with pytest.raises(ValidationError, match="must be str"):
             GlyphRef.from_contract_hex(b"\x00" * 36)  # type: ignore[arg-type]
 
+    @pytest.mark.parametrize("tail", [" 000004 ", "0000 004", "\t0000004", "000004\n\n"])
+    def test_whitespace_in_vout_raises(self, tail):
+        """`bytes.fromhex` skips whitespace, so ' 000004 ' used to parse as vout 4."""
+        contract = "ab" * 32 + tail
+        assert len(contract) == 72
+        with pytest.raises(ValidationError, match="non-hex"):
+            GlyphRef.from_contract_hex(contract)
+
+    def test_uppercase_is_refused_in_either_half(self):
+        """Lowercase only, like `Txid`: the vout half no longer accepts what the txid half refuses.
+        Callers that take user input lowercase it first (`_inspect_core._classify`)."""
+        for contract in ("AB" * 32 + "00000004", "ab" * 32 + "0000000A"):
+            with pytest.raises(ValidationError):
+                GlyphRef.from_contract_hex(contract)
+        assert GlyphRef.from_contract_hex("ab" * 32 + "0000000a").vout == 10
+
     def test_distinct_from_from_bytes(self):
         """``from_contract_hex`` and ``from_bytes`` parse different formats:
         contract uses display-order txid + big-endian vout; wire uses
