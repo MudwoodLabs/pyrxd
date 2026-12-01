@@ -78,6 +78,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`MultiSourceBtcFundingReader` counts a silent source against the winning answer.** A source
+  that fails is dropped before the vote, so an above-dust amount or funding output needed only
+  `quorum` matching answers among the sources that replied: with five sources at quorum 2, two
+  colluding sources outvoted one honest source once the other two were unreachable, or won alone
+  with three unreachable. Such an answer must now also be backed by a majority of the configured
+  sources, as `MultiSourceBtcDataSource` already requires. The default 2-of-3 with one source
+  down still passes.
 - **`RxinDexerClient` raises `RxinDexerError` for indexer answers it cannot use, instead of a bare
   `TypeError` or a garbled name.** `IndexerStats.from_response` read `total_names` and
   `tip_height` with `int()`, so `null` raised `TypeError`, `"x"` raised `ValueError`, and `1.9`

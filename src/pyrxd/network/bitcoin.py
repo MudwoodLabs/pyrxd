@@ -1766,7 +1766,8 @@ class MultiSourceBtcFundingReader:
         raise it, and one under-reporter cannot hold it down while a quorum of others answers.
         With exactly ``quorum`` answers it is their minimum.
       * :meth:`read_output_amount_sats` requires >= ``quorum`` sources to agree on the
-        EXACT amount (a deterministic value; disagreement fails closed).
+        EXACT amount, and a majority of the CONFIGURED sources (a silent source is not
+        agreement); disagreement fails closed unless that rule picks one answer alone.
 
     Satisfies the same duck-typed reader Protocol as :class:`MempoolSpaceFundingReader`,
     so it is a drop-in for the reorg gate / funding read-back on above-dust swaps. A
@@ -1871,23 +1872,36 @@ class MultiSourceBtcFundingReader:
         return tuple(self._readers), self._quorum
 
     def _agreed(self, answers: list, *, value_of: Callable[[Any], int], what: str) -> tuple[Any, int]:
-        """The answer the responding sources back, and how many back it.
+        """The answer the sources back, refusing whenever a quorum is needed and not met.
 
-        When every source that answered gave the same answer, it is returned with its count and
-        the caller applies the dust-cap rule (one answer at or below the cap is the documented
-        dust posture). When they DISAGREE, ``Counter.most_common`` would break a tie by list
-        order, so the first reader's answer won: a lying primary that reported a below-dust
-        value won a 1-1 split with one vote and moved the rest of the read into single-source
-        dust mode. One endpoint must not choose what the others verify, so on disagreement an
-        answer is taken only when a quorum backs it and no other answer is backed as often.
+        The documented dust posture holds only while no source disagrees: one or more answers,
+        all the same and at or below ``dust_cap_sats``, are accepted. Every other answer needs
+        the quorum, judged by three rules:
+
+        * ``count >= quorum``;
+        * on disagreement, no other answer is backed as often. ``Counter.most_common`` broke a
+          tie by list order, so a lying primary's below-dust value won a 1-1 split with one vote
+          and moved the read into single-source dust mode. One endpoint must not choose what the
+          others verify;
+        * SILENCE IS NOT CORROBORATION: the winner must outvote every CONFIGURED source that did
+          not back it, the silent ones included (the rule ``MultiSourceBtcDataSource.
+          _require_quorum`` applies). ``_gather`` drops failed sources, so counting responders
+          let two colluders of five win once the honest sources were made unreachable.
         """
         ranked = Counter(answers).most_common()
         agreed, count = ranked[0]
-        if len(ranked) > 1 and (count < self._quorum or ranked[1][1] == count):
+        disagree = len(ranked) > 1
+        if not disagree and value_of(agreed) <= self._dust_cap_sats:
+            return agreed, count
+        configured = len(self._readers)
+        if count < self._quorum or (disagree and ranked[1][1] == count) or count <= configured - count:
+            reason = "sources disagree" if disagree else "above-dust answer"
             raise NetworkError(
-                f"sources disagree on the {what}: the most-backed answer ({value_of(agreed)} sats) is "
-                f"corroborated by only {count} source(s) of {len(answers)}, with {len(ranked)} distinct "
-                f"answers, and needs quorum={self._quorum} backing it alone. Fail-closed."
+                f"{reason} on the {what}: the most-backed answer ({value_of(agreed)} sats) is "
+                f"corroborated by only {count} source(s) ({len(answers)} answered, {len(ranked)} distinct) "
+                f"of {configured} configured; it needs quorum={self._quorum} backing it alone and a "
+                "majority of the configured sources, since a source that did not answer is not "
+                "agreement. Fail-closed."
             )
         return agreed, count
 
@@ -1926,12 +1940,7 @@ class MultiSourceBtcFundingReader:
         ]
         if not amounts:
             raise NetworkError("no source returned the output amount (F-17 fail-closed)")
-        agreed, count = self._agreed(amounts, value_of=lambda a: a, what="output amount")
-        if agreed > self._dust_cap_sats and count < self._quorum:
-            raise NetworkError(
-                f"above-dust output amount {agreed} sats corroborated by only {count} source(s); "
-                f"need quorum={self._quorum} (sources disagree). Fail-closed."
-            )
+        agreed, _count = self._agreed(amounts, value_of=lambda a: a, what="output amount")
         confs = await self.confirmations(txid, value_sats=agreed)
         if confs < min_confirmations:
             raise InsufficientConfirmationsError(have=confs, required=min_confirmations)
@@ -1950,14 +1959,9 @@ class MultiSourceBtcFundingReader:
         if not pairs:
             raise NetworkError("no source returned a confirmed unspent output (F-17 fail-closed)")
         normalized = [(bytes(spk), int(value)) for spk, value in pairs]
-        (agreed_spk, agreed_value), count = self._agreed(
+        (agreed_spk, agreed_value), _count = self._agreed(
             normalized, value_of=lambda p: p[1], what="confirmed unspent output (scriptPubKey/value)"
         )
-        if agreed_value > self._dust_cap_sats and count < self._quorum:
-            raise NetworkError(
-                f"above-dust funding output corroborated by only {count} source(s); "
-                f"need quorum={self._quorum} (sources disagree on scriptPubKey/value). Fail-closed."
-            )
         return agreed_spk, agreed_value
 
     async def txid_of(self, raw_tx: bytes) -> str:
