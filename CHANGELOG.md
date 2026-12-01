@@ -186,6 +186,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   output, so a stale or lying index could raise the reported balance and the input amount of the
   transfer. An outpoint the index listed twice was also counted twice and could be selected twice,
   building a double-spend instead of raising `InsufficientFundsError`.
+- **`GlyphBuilder.prepare_wave_reveal(..., allow_unregistrable_wave=True)` takes the bare name.**
+  Recovering a commit made by pyrxd 0.24.0 or earlier refused `"alice"` for a payload carrying
+  `attrs.name = "alice.rxd"`, though the method documents the two as the same name. A bare name
+  is now also matched as `<name>.rxd`.
 
 ## [0.28.0] — 2026-11-07
 
