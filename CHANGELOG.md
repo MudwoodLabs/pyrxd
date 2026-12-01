@@ -78,6 +78,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`MempoolSpaceSource.get_merkle_proof` asks the JSON proof endpoint.** It requested
+  `/tx/{txid}/merkleblock-proof`, which the Esplora API documents as a hex-encoded merkleblock in
+  plain text, and parsed the answer as the JSON proof, so it could not succeed. It now requests
+  `/tx/{txid}/merkle-proof`, as `BlockstreamSource` does. Settled from the Esplora API
+  documentation; not yet checked against the live service.
 - **An ElectrumX frame nested past the recursion limit fails the calls in flight at once.** Such
   a frame, well inside the size cap, raised `RecursionError` in the reader task, which no handler
   named: the task died and every pending call on the connection waited out its full timeout. The

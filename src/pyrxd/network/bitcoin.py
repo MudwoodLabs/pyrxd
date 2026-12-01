@@ -437,7 +437,9 @@ class MempoolSpaceSource(BtcDataSource):
         if not isinstance(height, BlockHeight):
             height = BlockHeight(height)
         session = await self._get_session()
-        url = self._url(f"tx/{_safe_txid_path(txid)}/merkleblock-proof")
+        # `/merkle-proof` is Esplora's JSON proof; `/merkleblock-proof` is a hex merkleblock
+        # in plain text, which `_get_json` cannot read, so this never worked against the real API.
+        url = self._url(f"tx/{_safe_txid_path(txid)}/merkle-proof")
         data = await _get_json(session, url)
         return _esplora_merkle_proof(data, height)
 

@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from pyrxd.network.bitcoin import (
+    BlockstreamSource,
     MempoolSpaceSource,
     MultiSourceBtcDataSource,
 )
@@ -231,3 +233,50 @@ async def test_multi_source_one_failing_still_reaches_quorum():
     multi = MultiSourceBtcDataSource([s1, s2, sf], quorum=2)
     result = await multi.get_tip_height()
     assert result == 840000
+
+
+# ── Esplora merkle-proof endpoint ─────────────────────────────────────────────
+#
+# The Esplora HTTP API (which mempool.space and blockstream.info both serve) has two proof
+# endpoints: `GET /tx/:txid/merkle-proof` answers JSON `{block_height, merkle, pos}`, and
+# `GET /tx/:txid/merkleblock-proof` answers a HEX-encoded `merkleblock`, as plain text.
+# `MempoolSpaceSource.get_merkle_proof` asked the second and parsed it as the first, so it
+# could never succeed against a real server. Settled from the API documentation and from the
+# sibling `BlockstreamSource`; not checked against the live service from this suite.
+
+_PROOF_JSON = json.dumps({"block_height": 840000, "merkle": ["11" * 32, "22" * 32], "pos": 3}).encode()
+_PATH_RE = re.compile(r"^https://[^/]+/api/tx/[0-9a-f]{64}/(merkle-proof|merkleblock-proof)$")
+
+
+def _esplora_session(requested: list[str]):
+    """Answer each Esplora proof endpoint with the body shape the API documents for it."""
+
+    def _get(url, **_kwargs):
+        requested.append(url)
+        m = _PATH_RE.match(url)
+        if m is None:
+            return _make_response(404, b"not found", "text/plain")
+        if m.group(1) == "merkle-proof":
+            return _make_response(200, _PROOF_JSON, "application/json")
+        return _make_response(200, ("00" * 200).encode(), "text/plain")  # a hex merkleblock
+
+    session = MagicMock()
+    session.closed = False
+    session.get = MagicMock(side_effect=_get)
+    return session
+
+
+@pytest.mark.parametrize(
+    "source_cls,base",
+    [(MempoolSpaceSource, "https://mempool.space/api"), (BlockstreamSource, "https://blockstream.info/api")],
+)
+async def test_esplora_merkle_proof_reads_the_json_endpoint(source_cls, base):
+    source = source_cls(base_url=base)
+    requested: list[str] = []
+    source._session = _esplora_session(requested)
+
+    branch, pos = await source.get_merkle_proof(Txid(_VALID_TXID), BlockHeight(840000))
+
+    assert (branch, pos) == (["11" * 32, "22" * 32], 3)
+    assert len(requested) == 1
+    assert _PATH_RE.match(requested[0]).group(1) == "merkle-proof"
