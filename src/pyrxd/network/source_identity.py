@@ -87,7 +87,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..security.errors import NetworkError, ValidationError
+from ..security.errors import (
+    CounterLegDispositionUnknown,
+    CounterLegSingleSourceAnswer,
+    FeeRejected,
+    InsufficientConfirmationsError,
+    NetworkError,
+    PolicyRejection,
+    RpcMethodNotFound,
+    ServerInconsistencyError,
+    TlsPinMismatchError,
+    ValidationError,
+)
 from .redaction import redact_endpoint_secrets
 
 __all__ = [
@@ -611,6 +622,25 @@ def group_by_source(urls: Iterable[str]) -> list[tuple[SourceKey, list[str]]]:
 #: next URL of one source until it says something more convenient is not failover.
 _UNREACHABLE = (NetworkError, OSError, TimeoutError)
 
+#: :class:`NetworkError` subclasses that are ANSWERS, not silence, and so are raised as-is by a
+#: same-source failover even though :data:`_UNREACHABLE` would otherwise catch them as their base
+#: class. A pin mismatch says this URL is not the server that was pinned; an inconsistency, a depth
+#: below the requirement, a fee or policy refusal and "method not found" are each what the server
+#: said. Moving on to the next URL until one says something friendlier would turn a substituted
+#: server, or a stale one, into a silent success. Every public ``NetworkError`` subclass in
+#: :mod:`pyrxd.security.errors` must be listed here (a test enumerates them), so a new verdict
+#: type cannot fall through to failover unnoticed.
+_ANSWERS: tuple[type[NetworkError], ...] = (
+    TlsPinMismatchError,
+    ServerInconsistencyError,
+    InsufficientConfirmationsError,
+    FeeRejected,
+    PolicyRejection,
+    RpcMethodNotFound,
+    CounterLegSingleSourceAnswer,
+    CounterLegDispositionUnknown,
+)
+
 
 class SameSourceFailover:
     """ONE source reachable at several URLs with ONE :func:`source_key`: tried in order, counted once.
@@ -619,7 +649,9 @@ class SameSourceFailover:
     radiant4people servers). Either way they are one vote, and failing over between them is allowed.
 
     Proxies the members' async methods: each call goes to the first member, and on to the next
-    only when a member is unreachable (:data:`_UNREACHABLE`). Non-async attributes come from the
+    only when a member is unreachable (:data:`_UNREACHABLE`). A typed answer (:data:`_ANSWERS`: a
+    TLS pin mismatch, an inconsistency, too few confirmations, a fee or policy refusal, "method not
+    found") is raised from the member that gave it, never retried on the next. Non-async attributes come from the
     first member. ``close()`` closes every member.
     """
 
@@ -656,6 +688,8 @@ class SameSourceFailover:
             for member in self._members:
                 try:
                     return await getattr(member, name)(*args, **kwargs)
+                except _ANSWERS:
+                    raise  # an answer, not silence: asking the next URL would shop for a friendlier one
                 except _UNREACHABLE as exc:
                     last = exc
             if last is None:  # unreachable: __init__ refuses an empty member list

@@ -979,6 +979,11 @@ class MultiSourceBtcDataSource(BtcDataSource):
         self._sources = sources
         self._quorum = quorum
 
+    @property
+    def source_count(self) -> int:
+        """How many distinct sources this composite reads (each one operator, enforced at construction)."""
+        return len(self._sources)
+
     async def close(self) -> None:
         """Close all underlying sources."""
         for source in self._sources:
