@@ -181,6 +181,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`is_commit_script`, `is_commit_nft_script` and `is_commit_ft_script` refuse hex containing
   whitespace.** They decoded the input with `bytes.fromhex`, which skips whitespace, so a commit
   script's hex with spaces or a trailing newline was reported as a commit script.
+- **`select_ft_inputs` reads an FT holding's amount from the chain, and counts each outpoint
+  once.** The amount came from the ElectrumX index's `UtxoRecord.value` instead of the fetched
+  output, so a stale or lying index could raise the reported balance and the input amount of the
+  transfer. An outpoint the index listed twice was also counted twice and could be selected twice,
+  building a double-spend instead of raising `InsufficientFundsError`.
 
 ## [0.28.0] — 2026-11-07
 
