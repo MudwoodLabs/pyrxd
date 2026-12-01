@@ -78,6 +78,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`ElectrumXClient.get_balance` accepts a negative unconfirmed balance.** The Electrum
+  protocol's `unconfirmed` is the mempool delta, negative while an unmined transaction spends
+  confirmed coins. It was read as a non-negative amount, so every such wallet got "Malformed
+  balance response" and `FailoverElectrumXClient` discarded a healthy endpoint for it. The value
+  is now a signed `int`, bounded so that `confirmed + unconfirmed` lies in `[0, MAX_MONEY]`.
 - **`glyph transfer-nft`, `transfer-ft`, `airdrop-ft` and `swap take` of an FT demand find the
   wallet's tokens.** They chose the token from `HdWallet.collect_spendable`, which reads each
   address's P2PKH script hash only, and a Radiant ElectrumX lists a token output under the token

@@ -550,7 +550,10 @@ async def test_electrumx_get_balance_fails_closed(field: str, shape: str, value:
     result = with_field({"confirmed": 1000, "unconfirmed": 0}, field, value)
     coro = electrum_client(result).get_balance(b"\x11" * 32)
 
-    if is_acceptable(value):
+    # `unconfirmed` is the signed mempool delta: a negative value down to minus the
+    # confirmed balance (here 1000) is a truthful answer, not a hostile one.
+    acceptable = is_acceptable(value) or (field == "unconfirmed" and is_finite_number(value) and -1000 <= value < 0)
+    if acceptable:
         confirmed, unconfirmed = await coro
         assert int({"confirmed": confirmed, "unconfirmed": unconfirmed}[field]) == int(value)
         return

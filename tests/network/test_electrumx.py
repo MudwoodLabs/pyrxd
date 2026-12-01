@@ -1643,3 +1643,48 @@ async def test_aexit_closes_the_socket() -> None:
     async with client:
         await asyncio.sleep(0)
     ws.close.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# `unconfirmed` is the MEMPOOL DELTA, and it is signed. A wallet that has spent confirmed
+# coins in a transaction not yet mined gets a negative value from every honest ElectrumX
+# server (the Electrum protocol documents this). It was read through `nonneg_int`, so the
+# truthful answer raised "Malformed balance response", and `FailoverElectrumXClient`
+# discarded a healthy endpoint for it. The bound that still holds: the mempool cannot spend
+# more than is confirmed, so `confirmed + unconfirmed` is a balance in `[0, MAX_MONEY]`.
+# ---------------------------------------------------------------------------
+
+
+async def _balance_from(result: dict):
+    ws = _make_ws_mock({"id": 1, "result": result})
+    with _patch_connect(ws):
+        async with ElectrumXClient(["wss://example.com"]) as client:
+            return await client.get_balance(b"\x11" * 32)
+
+
+async def test_get_balance_accepts_a_negative_unconfirmed_delta():
+    confirmed, unconfirmed = await _balance_from({"confirmed": 100_000, "unconfirmed": -40_000})
+    assert int(confirmed) == 100_000
+    assert int(unconfirmed) == -40_000
+
+
+async def test_get_balance_accepts_a_mempool_spend_of_the_whole_confirmed_balance():
+    confirmed, unconfirmed = await _balance_from({"confirmed": 100_000, "unconfirmed": -100_000})
+    assert int(confirmed) + int(unconfirmed) == 0
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"confirmed": 100_000, "unconfirmed": -100_001},  # spends more than is confirmed
+        {"confirmed": 0, "unconfirmed": -1},
+        {"confirmed": RADIANT_MAX_PHOTONS, "unconfirmed": 1},  # total past MAX_MONEY
+        {"confirmed": 0, "unconfirmed": 1.5},
+        {"confirmed": 0, "unconfirmed": True},
+        {"confirmed": 0, "unconfirmed": None},
+        {"confirmed": -1, "unconfirmed": 0},
+    ],
+)
+async def test_get_balance_still_refuses_a_balance_no_node_can_produce(result):
+    with pytest.raises(NetworkError, match="Malformed balance"):
+        await _balance_from(result)
