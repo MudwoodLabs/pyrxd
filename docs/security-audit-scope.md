@@ -221,7 +221,7 @@ pre-existing — none was in the release diff being reviewed.**
    the wrong owner. The walk could report a phantom ref while the real one stayed invisible —
    and these classifiers decide whether a UTXO is safe to burn as a fee input. Fixed to a single
    shared `REF_OPCODES` (`glyph/script.py:1102`), locked by a differential against a port of
-   Radiant's `GetScriptOp` (`tests/test_glyph.py:1624 TestRefWalkerConsensusDifferential`).
+   Radiant's `GetScriptOp` (`tests/test_glyph.py:1664 TestRefWalkerConsensusDifferential`).
 3. **A malformed WIF was echoed back**, disclosing the key it failed to decode: one non-base58
    character printed 51 of 52 characters to stderr. Fixed at the *decoder* (every input treated
    as secret; static messages; `from None` cause suppression), because by the time a string
