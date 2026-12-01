@@ -127,12 +127,12 @@ rejects a valid script or — when the byte it resumes on happens to be a valid
 single-byte opcode — silently resynchronizes, reporting a **phantom** ref and
 dropping the real one. Implementations MUST use the five-opcode set.
 
-pyrxd's walker is `iter_input_refs` (`src/pyrxd/glyph/script.py:1144-1166`) over
+pyrxd's walker is `iter_input_refs` (`src/pyrxd/glyph/script.py:1147-1169`) over
 the constant `REF_OPCODES` (`:1099`); the differential test against a port of the
 consensus rule is `TestRefWalkerConsensusDifferential` in `tests/test_glyph.py`.
 A script that ends mid-push or mid-ref-operand has ambiguous length;
 implementations MUST refuse it rather than guess (`TruncatedScriptError`,
-`src/pyrxd/glyph/script.py:1102-1108`).
+`src/pyrxd/glyph/script.py:1105-1111`).
 
 ## 3. Identifiers
 
@@ -144,8 +144,8 @@ A ref is an outpoint encoded for embedding in a script:
 <txid in wire order:32> || <vout as uint32 little-endian:4>     = 36 bytes
 ```
 
-`src/pyrxd/glyph/types.py:48-59`. The txid bytes are the reverse of the display
-form. `vout` MUST be in `[0, 2^32-1]` (`src/pyrxd/glyph/types.py:44-46`).
+`src/pyrxd/glyph/types.py:52-63`. The txid bytes are the reverse of the display
+form. `vout` MUST be in `[0, 2^32-1]` (`src/pyrxd/glyph/types.py:48-50`).
 
 ### 3.2 Contract id — the 72-hex display form
 
@@ -155,7 +155,7 @@ Wallets and explorers display a token's genesis ref as:
 <txid in DISPLAY order:64 hex> || <vout as uint32 BIG-endian:8 hex>   = 72 hex chars
 ```
 
-`src/pyrxd/glyph/types.py:99-137`. Both halves are in human-readable order, so the
+`src/pyrxd/glyph/types.py:103-141`. Both halves are in human-readable order, so the
 trailing `00000004` reads as `4`. This form is **not** the wire form: the txid is
 not reversed and the vout is big-endian. Confusing the two silently produces a
 wrong-vout ref; `tests/test_glyph.py:299` pins that the two encodings differ.
@@ -242,7 +242,7 @@ Three normative consequences follow:
 All fields are OPTIONAL except `p`. Unknown fields MUST be ignored by a decoder
 rather than treated as an error (see §16.1 for what pyrxd does with them today).
 Field names, decoder types, and limits are from
-`src/pyrxd/glyph/payload.py:96-271` and `src/pyrxd/glyph/types.py:314-408`.
+`src/pyrxd/glyph/payload.py:96-271` and `src/pyrxd/glyph/types.py:318-412`.
 
 | Key | CBOR type | Required | Max length | Meaning |
 |---|---|---|---|---|
@@ -397,7 +397,7 @@ produce an output carrying exactly that ref, at the required ref type. pyrxd
 builds the matching locking script by constructing
 `GlyphRef(commit_txid, commit_vout)` and embedding it
 (`src/pyrxd/glyph/builder.py` `GlyphBuilder.prepare_reveal`), and reads it back with
-`extract_ref_from_{nft,ft}_script` (`src/pyrxd/glyph/script.py:921-932`).
+`extract_ref_from_{nft,ft}_script` (`src/pyrxd/glyph/script.py:924-935`).
 
 **Requirements.**
 
@@ -568,8 +568,8 @@ d8 <mutable_ref:36>        OP_PUSHINPUTREFSINGLETON <ref>
 <body:102>                 fixed body
 ```
 
-`src/pyrxd/glyph/script.py:1021-1045`. The 102-byte body is a fixed constant
-(`src/pyrxd/glyph/script.py:979-1003`) derived from Photonic Wallet's
+`src/pyrxd/glyph/script.py:1024-1048`. The 102-byte body is a fixed constant
+(`src/pyrxd/glyph/script.py:982-1006`) derived from Photonic Wallet's
 `parseMutableScript` regex with the `gly` magic bytes substituted, and pinned at
 `tests/test_glyph_v2.py:112-121`.
 
@@ -590,7 +590,7 @@ contract). Index integers use minimal push encoding
 This specification reproduces the body as a constant and does not restate a
 stack-level derivation of it. Note that pyrxd's own size constant is **174**
 bytes, while Photonic Wallet documents 175; pyrxd's value is the one that matches
-the regex and the built script (`src/pyrxd/glyph/script.py:1007-1008`).
+the regex and the built script (`src/pyrxd/glyph/script.py:1010-1011`).
 
 ### 7.5 CONTAINER
 
@@ -801,7 +801,7 @@ Total 72 bytes (4-byte nonce) or 76 bytes (8-byte nonce).
 
 ### 8.1 Protocol markers
 
-`p` is an array of integers drawn from `src/pyrxd/glyph/types.py:18-29`:
+`p` is an array of integers drawn from `src/pyrxd/glyph/types.py:22-33`:
 
 | Value | Name | Meaning |
 |---|---|---|
@@ -818,7 +818,7 @@ Total 72 bytes (4-byte nonce) or 76 bytes (8-byte nonce).
 | 11 | `WAVE` | On-chain naming |
 
 Producer-side combination rules enforced by pyrxd
-(`src/pyrxd/glyph/types.py:344-365`):
+(`src/pyrxd/glyph/types.py:348-369`):
 
 - `p` MUST be non-empty and every value MUST be one of the above.
 - `FT` and `NFT` are mutually exclusive.
@@ -1027,7 +1027,7 @@ following as guarantees:
 5. Store the DER hex in `creator.sig`.
 
 `creator.pubkey` MUST be a 33-byte compressed secp256k1 public key, hex-encoded
-with an `02` or `03` prefix (`src/pyrxd/glyph/types.py:207-215`).
+with an `02` or `03` prefix (`src/pyrxd/glyph/types.py:211-219`).
 
 ### 10.2 The canonicalisation rule
 
@@ -1049,13 +1049,13 @@ For a pyrxd-minted token the bytes produced by step 3 are canonical, because the
 published bytes were.
 
 An implementation MUST NOT rebuild the map in pyrxd's source-declaration order.
-`to_cbor_dict` emits `p, name, desc, …` (`src/pyrxd/glyph/types.py:506-575`)
+`to_cbor_dict` emits `p, name, desc, …` (`src/pyrxd/glyph/types.py:510-579`)
 whereas the signed and published form is canonical `p, desc, name, …`; the two
 differ for any token carrying more than one optional field, so reconstructing
 declaration order yields a different message and a **false forgery verdict**.
 
 The `creator` sub-map used for signing is derived from the same rule as the
-published one (`src/pyrxd/glyph/types.py:170-176`): `sig` present with an empty
+published one (`src/pyrxd/glyph/types.py:174-180`): `sig` present with an empty
 value, `algo` omitted when it equals the default. Measured: the signed key set
 equals the published key set, so the only difference between the signed map and
 the published map is the *value* of `sig`.
@@ -1398,7 +1398,7 @@ behaviour stay on chain and a reader still has to handle them.
 | Royalty residue | Flooring loss and any uncovered bps are dropped | Routed to the top-level address; `sum(payouts) == due` exactly | Same reason. |
 | Royalty `enforced` flag | Returns *no* outputs when `enforced` is false — making an advisory royalty mean "never paid" | No branch on the flag; passing a royalty is the decision to pay it | The flag is display/policy metadata, not a payment switch (`src/pyrxd/glyph/royalty.py:70-74`). |
 | `dmint.premine` consistency | No bounds or consistency checks at all | Deploy refused if the advertised premine ≠ the emitted premine | A mismatch is a permanently mis-reported supply and it is silent (`src/pyrxd/glyph/builder.py` `_assert_declared_dmint_matches`). |
-| Mutable NFT script size | Documented as 175 bytes | 174 bytes | 174 is what the regex and the built script actually are (`src/pyrxd/glyph/script.py:1007-1008`). |
+| Mutable NFT script size | Documented as 175 bytes | 174 bytes | 174 is what the regex and the built script actually are (`src/pyrxd/glyph/script.py:1010-1011`). |
 | V2 dMint Part A | Older shape prefixed `51 75` (`OP_1 OP_DROP`) | Opens directly at `c0 c8`, matching the post-2026-05-26 canonical redesign | Byte-matched to the current canonical source and validated by golden vector (`src/pyrxd/glyph/dmint/builders.py` `_PART_A`). |
 | V2 dMint deploy target, BLAKE3/K12 | `dMintDiffToTarget`: `MAX_TARGET / difficulty` for every algorithm | The same, since 2026-09-23. Before then pyrxd deployed BLAKE3/K12 with `(2^256 - 1) // difficulty`, wider than the 8 bytes Part B2 reads as a number, so those contracts could never be minted | Part B1 compares the same 8-byte hash window whatever the hash opcode (`src/pyrxd/glyph/dmint/types.py` `target_for_difficulty`; the BLAKE3/K12 mainnet deploys rebuild byte for byte in `tests/test_dmint_deploy_bounds.py`). |
 | V2 dMint numeric deploy parameters | `dMintScript` bounds none of `maxHeight`, `reward`, `targetTime`, `halfLife`, `epochLength` or schedule heights above, and `pushMinimal` emits any width (the Mint form's inputs carry min/max hints) | Refused: a number wider than 8 bytes, a reward above Radiant's money supply, a difficulty whose target is 0, and, in ASERT/LWMA/EPOCH, a target time above 0xFFFFFFFF s. FIXED and SCHEDULE only carry the target time as bytes, so there it is held only to pyrxd's 8-byte encoder limit. In-range bytes are identical | Past those bounds a deploy builds a number the covenant cannot read, a reward no transaction can pay, a target only an all-zero hash meets, or a target spacing no mint can meet (the retarget compares it with the gap between two timestamps, each below 2^31 in any mint the covenant accepts) (`src/pyrxd/glyph/dmint/types.py` `check_v2_numeric_bounds`, `DAA_MODES_READING_TARGET_TIME`). |
