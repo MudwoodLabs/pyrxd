@@ -78,6 +78,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`SameSourceFailover.close` closes every member when one fails to close.** It stopped at the
+  first member whose `close` raised, leaving the remaining members' sessions open. It now closes
+  them all and then raises the first failure.
 - **`FailoverElectrumXClient` never runs a call on a client it closed during that client's chain
   check.** The check is awaited outside the creation lock; when another call's transport fault
   discarded and closed the endpoint's client in that window, the waiting call still ran on the

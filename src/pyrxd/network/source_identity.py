@@ -637,12 +637,20 @@ class SameSourceFailover:
         self.source_key: SourceKey = keys.pop()
 
     async def close(self) -> None:
+        # Every member is closed even when one fails: stopping at the first failure left the
+        # rest (each its own session) open. The first failure is raised once all have run.
+        first: Exception | None = None
         for member in self._members:
             close = getattr(member, "close", None)
             if close is not None:
-                result = close()
-                if inspect.isawaitable(result):
-                    await result
+                try:
+                    result = close()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as exc:
+                    first = first or exc
+        if first is not None:
+            raise first
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
