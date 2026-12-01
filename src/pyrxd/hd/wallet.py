@@ -184,6 +184,20 @@ def _validate_coin_type(value: object, *, source: str) -> int:
     return value
 
 
+def _validate_account(value: object, *, source: str) -> int:
+    """Validate a BIP44 account number: a non-bool int in ``[0, 2**31)``.
+
+    The account is appended as a hardened step, ``/{account}'``. ``-1'`` parses to the
+    UNhardened index ``0x7FFFFFFF`` and ``2**31'`` overflows the index, so either would
+    derive keys no other wallet reproduces. Same rule as :func:`_validate_coin_type`.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{source} account must be a non-bool int (got {type(value).__name__})")
+    if not 0 <= value < 2**31:
+        raise ValidationError(f"{source} account {value} out of BIP44 hardened range [0, 2**31)")
+    return value
+
+
 def _resolve_coin_type(coin_type: int | None) -> tuple[str, int]:
     """Resolve a coin_type kwarg to (path_without_account, coin_type).
 
@@ -399,6 +413,7 @@ class HdWallet:
             that point on, any write to ``_coin_type`` raises.
         """
         _validate_coin_type(self._coin_type, source="HdWallet constructor")
+        _validate_account(self.account, source="HdWallet constructor")
         # Seal the field. Other dataclass attributes (external_tip,
         # internal_tip, addresses) remain mutable — gap scanning and
         # next_receive_address need to update them. Only _coin_type
@@ -837,7 +852,14 @@ class HdWallet:
         fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=f".{path.name}.", suffix=".tmp")
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, blob)
+            # os.write may write fewer bytes than asked (a filling disk, a signal); the return
+            # value used to be ignored, so a short write was renamed over the good wallet file.
+            view = memoryview(blob)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("os.write wrote no bytes while saving the wallet file")
+                view = view[written:]
             os.fsync(fd)
             os.close(fd)
             fd = -1
