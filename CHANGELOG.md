@@ -32,6 +32,31 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   kept the first spelling, so a server listed once unpinned and once with `spki_pins` silently
   ended up unpinned. Duplicates whose SPKI pins or declared operator differ now raise
   `ValidationError`; identical duplicates still fold into one.
+- **`pyrxd.swap.rswp.net_position` keys an NFT position `nft:<txid>:<vout>`.** It keyed every
+  token position `ft:<txid>:<vout>`, labelling an NFT as fungible. A lookup by the old `ft:` key for
+  an NFT now misses; use `nft:`. FT and RXD keys are unchanged, and the keys are only returned,
+  never persisted.
+- **`SpvProofBuilder.build` raises `SpvVerificationError` for a malformed raw transaction or
+  txid, as its docstring says.** A non-hex `raw_tx_hex` raised `ValueError`, and one that
+  `strip_witness` could not parse raised `ValidationError`; a non-hex `txid_be` raised `ValueError`.
+  All three now raise `SpvVerificationError`. Code that caught `ValueError` or `ValidationError`
+  around `build` for these must catch `SpvVerificationError`.
+- **`verify_tx_in_block` raises `ValidationError` for a malformed txid.** A non-hex 64-character
+  txid raised `ValueError`; a hex txid of the wrong length, or one containing whitespace, raised
+  `SpvVerificationError` ("does not match txid"). All now raise `ValidationError`, before any
+  hashing. `compute_root` already raised `ValidationError` for a non-hex or wrong-length txid; a
+  64-character txid containing whitespace, which it used to hash as the shorter value
+  `bytes.fromhex` reads from it, now raises `ValidationError` too.
+- **`strip_witness` raises `ValidationError` for a segwit transaction with bytes after its
+  locktime.** It returned the stripped transaction without them, so a padded transaction got the
+  genuine one's txid. A legacy transaction is still returned unparsed, so its padding stays in the
+  bytes that are hashed.
+- **The sighash preimage raises `ValidationError` for an output script with a truncated push**
+  (a push whose size operand or data runs past the end of the script). A script ending in a bare
+  `OP_PUSHDATA1` raised `IndexError`; every other such script was hashed without error. Radiant
+  Core's `GetPushRefs` fails on such a script and the node throws instead of hashing it, so there
+  is no consensus value to sign. `Transaction.preimage`, `tx_preimage` and `tx_preimages` raise it
+  whenever they walk that output. The preimage of every well-formed script is unchanged.
 - **`RadiantChainIO.broadcast` raises a broadcast echo mismatch as itself, not as `NetworkError`
   (#789).** When the broadcast client's reply names a txid other than the one hashed from the
   bytes sent, it raises the new `pyrxd.gravity.radiant_leg.RadiantEchoMismatch`, a
@@ -59,6 +84,39 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `FeePoolExhaustedError` and returns `FAILED` (kind `fee_pool_exhausted`) with the pool's cap,
   dispensed and remaining photons, instead of letting it escape as a generic `FAILED`. The claim is
   not marked seen, so a funded pool claims on the next tick.
+- **`HdWallet` refuses an account outside `[0, 2**31)`, and `HdWallet.load` refuses a file that
+  records one.** Old: `account=-1` was accepted and formatted as the step `/-1'`, which BIP32
+  parsing turned into the UNhardened index `2**31 - 1`, so the wallet derived at
+  `m/44'/<coin>'/2147483647/...`, keys no other wallet reproduces (any `-2**31 <= account < 0`
+  derived at index `2**31 + account`; other out-of-range values raised on every derivation). The
+  CLI already refused a negative `--account`, so only the Python API could save such a file. New:
+  the constructor, `from_mnemonic` and `load` raise `ValidationError`. For a saved negative
+  account, `load`'s message names the file's account and the exact path its keys were at; recover
+  them with `pyrxd.hd.bip32.ckd(master_xprv_from_seed(seed_from_mnemonic(mnemonic)),
+  "m/44'/<coin>'/<2**31 + account>/<change>/<index>")` and sweep them to a valid wallet.
+- **`bip32_derive_xkeys_from_xkey` derives below a relative base path, and refuses a path with no
+  root.** Old: `path="./0'"` was replaced by `.`, so keys came from `xkey/<change>/i` instead of
+  `xkey/0'/<change>/i`, and a path without an `m` or `.` root was silently dropped the same way.
+  New: every level is kept, and an unrooted path raises `ValidationError`. A bare `m`, `m/` (the
+  default) or `.` still derives from the key itself.
+- **`verify_signed_text` returns `True` for a valid testnet signature.** Old: the address was
+  rebuilt with the mainnet prefix whatever the address said, so a testnet key's own `sign_text`
+  output returned `False`. New: the network comes from the address; an address that does not
+  decode, or names no known network, returns `False` without raising.
+- **`RxdWallet.send_max` sweeps confirmed UTXOs only, as documented, and refuses when none is
+  confirmed.** Old: mempool UTXOs (height 0) were swept too. New: they are left in place, and
+  with no confirmed UTXO it raises `ValidationError` and broadcasts nothing.
+- **`PrivateKey.decrypt` raises `ValidationError` for malformed magic bytes and a malformed
+  ephemeral public key.** Old: non-UTF-8 magic raised `UnicodeDecodeError` and a bad ephemeral key
+  raised coincurve's `ValueError`. `ValidationError` is not a `ValueError` subclass, so a caller
+  catching `ValueError` around `decrypt` must catch `ValidationError` too.
+- **`Hex32.from_hex` and `Hex20.from_hex` refuse whitespace,** as their docstring said. Old:
+  `bytes.fromhex` skipped spaces and newlines, so `"ab cd..."` was accepted.
+- **`redact`, and so every SDK exception argument, redacts more.** A `bytearray` or `memoryview`
+  over 8 bytes (old: printed verbatim) and a string of `0x` plus more than 8 hex digits (old:
+  printed verbatim, as the prefix failed the all-hex test) become `<redacted:Nb>` and
+  `<redacted>`. So a lone `0x` ETH address or tx hash passed as a whole exception argument is now
+  redacted, as an unprefixed one already was; `0x` plus at most 8 hex digits is kept.
 
 ### Changed
 
@@ -102,6 +160,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`Script.from_asm` reads back the ref opcodes `to_asm` writes.** `OP_PUSHINPUTREF <ref>` and
+  the other four ref opcodes were read as an opcode followed by a separate 36-byte push, which gave
+  different bytes or raised `ScriptMalformedError`. An operand that is not exactly 36 bytes of
+  lowercase hex now raises `ScriptMalformedError`.
+- **`Script.from_asm("")` returns the empty script**, which is what `to_asm` writes for it, not
+  `OP_0`. Any other input is split on single spaces as before, so the empty token `to_asm` writes
+  for a non-minimal empty push still reads back as a push.
 - **`glyph transfer-nft`, `transfer-ft`, `airdrop-ft` and `swap take` of an FT demand find the
   wallet's tokens.** They chose the token from `HdWallet.collect_spendable`, which reads each
   address's P2PKH script hash only, and a Radiant ElectrumX lists a token output under the token
@@ -189,6 +254,35 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hold the HTLC rebuild and the output-0 check the leg's resume already used. Known gap: a fund
   that has not engaged (unconfirmed, seen by no source, or confirmed but not yet `min(G, t_btc)` deep)
   is not paged, even near or past t_rxd; the runbook says what to check by hand.
+- **`Xprv.from_seed` accepts any seed BIP32 allows, 16 to 64 bytes.** It refused every seed that
+  was not 64 bytes, so BIP32 test vector 1 could not be loaded.
+- **`step_to_index` accepts `0xFFFFFFFF`,** the hardened index `2147483647'`.
+- **`HdWallet.save` writes the whole file before replacing the old one.** It ignored the count
+  `os.write` returned, so a short write (a disk filling partway) replaced the wallet file with a
+  truncated one. A write that makes no progress raises and leaves the old file in place.
+- **`PrivateKey.sign(..., k=...)` reduces `r` mod n.** An unreduced `x(R)` in `[n, p)` gave a
+  signature no verifier accepts; the chance per nonce is about 2^-128.
+- **`bytes_to_bits(b"")` returns `""`,** not `"0"`, and `bits_to_bytes("")` returns `b""`.
+- **`decode_payload` drops a malformed `creator`, `royalty`, `policy` or `rights` block instead of
+  raising.** These four blocks caught a narrower tuple than the decoder's other optional fields, so
+  a royalty whose `splits` is not a list (`"splits": 5`) raised `TypeError` out of the decoder and
+  the whole token failed to decode. They now catch the same refusals as `crypto` and `timelock`.
+- **`GlyphRef.from_contract_hex` refuses whitespace in the vout half.** It parsed the vout with
+  `bytes.fromhex`, which skips whitespace, so `"<txid> 000004 "` was read as vout 4. The whole
+  72-char id is now matched as lowercase hex; uppercase is refused in the vout half as it already
+  was in the txid half (`Txid` is lowercase only).
+- **`is_commit_script`, `is_commit_nft_script` and `is_commit_ft_script` refuse hex containing
+  whitespace.** They decoded the input with `bytes.fromhex`, which skips whitespace, so a commit
+  script's hex with spaces or a trailing newline was reported as a commit script.
+- **`select_ft_inputs` reads an FT holding's amount from the chain, and counts each outpoint
+  once.** The amount came from the ElectrumX index's `UtxoRecord.value` instead of the fetched
+  output, so a stale or lying index could raise the reported balance and the input amount of the
+  transfer. An outpoint the index listed twice was also counted twice and could be selected twice,
+  building a double-spend instead of raising `InsufficientFundsError`.
+- **`GlyphBuilder.prepare_wave_reveal(..., allow_unregistrable_wave=True)` takes the bare name.**
+  Recovering a commit made by pyrxd 0.24.0 or earlier refused `"alice"` for a payload carrying
+  `attrs.name = "alice.rxd"`, though the method documents the two as the same name. A bare name
+  is now also matched as `<name>.rxd`.
 
 ## [0.28.0] — 2026-11-07
 

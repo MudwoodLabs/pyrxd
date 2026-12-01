@@ -204,7 +204,8 @@ def redact(value: Any) -> Any:
     """Return a redacted representation of ``value`` if it looks sensitive.
 
     * ``str`` longer than 8 chars that looks like key material -> ``"<redacted>"``
-    * ``bytes`` longer than 8 bytes -> ``"<redacted:Nb>"``
+    * ``str`` of ``0x`` + more than 8 hex digits -> ``"<redacted>"``
+    * ``bytes``, ``bytearray`` or ``memoryview`` longer than 8 bytes -> ``"<redacted:Nb>"``
     * other types -> returned unchanged
 
     .. warning::
@@ -224,12 +225,20 @@ def redact(value: Any) -> Any:
        discipline this module documents, enforced by
        ``tests/security/test_key_material_never_echoed.py`` — not a wider heuristic here.
     """
-    if isinstance(value, bytes):
-        if len(value) > 8:
-            return f"<redacted:{len(value)}b>"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        # A key is as often held in a mutable bytearray (so it can be zeroed) or viewed through a
+        # memoryview as in bytes; those used to fall through to "other types" and print verbatim.
+        nbytes = value.nbytes if isinstance(value, memoryview) else len(value)
+        if nbytes > 8:
+            return f"<redacted:{nbytes}b>"
         return value
     if isinstance(value, str):
         if len(value) > 8 and _looks_like_key_material(value):
+            return "<redacted>"
+        # "0x" + hex is how the SDK's own EVM side and most tooling write a key. The prefix made
+        # the value fail the all-hex test, so it passed through whole. The threshold applies to
+        # the hex digits, as it does unprefixed: "0x" + 8 hex digits is kept, + 9 is redacted.
+        if value.strip()[:2] in ("0x", "0X") and len(value.strip()) > 10 and _HEX_RE.match(value.strip()[2:]):
             return "<redacted>"
         return value
     return value

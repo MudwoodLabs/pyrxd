@@ -127,12 +127,12 @@ rejects a valid script or — when the byte it resumes on happens to be a valid
 single-byte opcode — silently resynchronizes, reporting a **phantom** ref and
 dropping the real one. Implementations MUST use the five-opcode set.
 
-pyrxd's walker is `iter_input_refs` (`src/pyrxd/glyph/script.py:1144-1166`) over
-the constant `REF_OPCODES` (`:1099`); the differential test against a port of the
+pyrxd's walker is `iter_input_refs` (`src/pyrxd/glyph/script.py:1147-1169`) over
+the constant `REF_OPCODES` (`:1102`); the differential test against a port of the
 consensus rule is `TestRefWalkerConsensusDifferential` in `tests/test_glyph.py`.
 A script that ends mid-push or mid-ref-operand has ambiguous length;
 implementations MUST refuse it rather than guess (`TruncatedScriptError`,
-`src/pyrxd/glyph/script.py:1102-1108`).
+`src/pyrxd/glyph/script.py:1105-1111`).
 
 ## 3. Identifiers
 
@@ -144,8 +144,8 @@ A ref is an outpoint encoded for embedding in a script:
 <txid in wire order:32> || <vout as uint32 little-endian:4>     = 36 bytes
 ```
 
-`src/pyrxd/glyph/types.py:48-59`. The txid bytes are the reverse of the display
-form. `vout` MUST be in `[0, 2^32-1]` (`src/pyrxd/glyph/types.py:44-46`).
+`src/pyrxd/glyph/types.py:52-63`. The txid bytes are the reverse of the display
+form. `vout` MUST be in `[0, 2^32-1]` (`src/pyrxd/glyph/types.py:48-50`).
 
 ### 3.2 Contract id — the 72-hex display form
 
@@ -155,10 +155,10 @@ Wallets and explorers display a token's genesis ref as:
 <txid in DISPLAY order:64 hex> || <vout as uint32 BIG-endian:8 hex>   = 72 hex chars
 ```
 
-`src/pyrxd/glyph/types.py:99-137`. Both halves are in human-readable order, so the
+`src/pyrxd/glyph/types.py:103-141`. Both halves are in human-readable order, so the
 trailing `00000004` reads as `4`. This form is **not** the wire form: the txid is
 not reversed and the vout is big-endian. Confusing the two silently produces a
-wrong-vout ref; `tests/test_glyph.py:299` pins that the two encodings differ.
+wrong-vout ref; `tests/test_glyph.py:315` pins that the two encodings differ.
 
 ## 4. The metadata envelope
 
@@ -189,7 +189,7 @@ The push opcode for the CBOR body MUST be selected by length
 
 `OP_PUSHDATA4` is not hypothetical: the mainnet Glyph Protocol reveal
 `b965b32dba8628c339bc39a3369d0c46d645a77828aeb941904c77323bb99dd6` carries a
-65,569-byte body and uses it (`tests/test_glyph.py:507-525`).
+65,569-byte body and uses it (`tests/test_glyph.py:523-541`).
 
 A parser MUST locate the envelope by walking the scriptSig's pushes and taking the
 push immediately **after** a push equal to `gly`
@@ -242,7 +242,7 @@ Three normative consequences follow:
 All fields are OPTIONAL except `p`. Unknown fields MUST be ignored by a decoder
 rather than treated as an error (see §16.1 for what pyrxd does with them today).
 Field names, decoder types, and limits are from
-`src/pyrxd/glyph/payload.py:96-271` and `src/pyrxd/glyph/types.py:314-408`.
+`src/pyrxd/glyph/payload.py:96-271` and `src/pyrxd/glyph/types.py:318-412`.
 
 | Key | CBOR type | Required | Max length | Meaning |
 |---|---|---|---|---|
@@ -397,7 +397,7 @@ produce an output carrying exactly that ref, at the required ref type. pyrxd
 builds the matching locking script by constructing
 `GlyphRef(commit_txid, commit_vout)` and embedding it
 (`src/pyrxd/glyph/builder.py` `GlyphBuilder.prepare_reveal`), and reads it back with
-`extract_ref_from_{nft,ft}_script` (`src/pyrxd/glyph/script.py:921-932`).
+`extract_ref_from_{nft,ft}_script` (`src/pyrxd/glyph/script.py:924-935`).
 
 **Requirements.**
 
@@ -568,8 +568,8 @@ d8 <mutable_ref:36>        OP_PUSHINPUTREFSINGLETON <ref>
 <body:102>                 fixed body
 ```
 
-`src/pyrxd/glyph/script.py:1021-1045`. The 102-byte body is a fixed constant
-(`src/pyrxd/glyph/script.py:979-1003`) derived from Photonic Wallet's
+`src/pyrxd/glyph/script.py:1024-1048`. The 102-byte body is a fixed constant
+(`src/pyrxd/glyph/script.py:982-1006`) derived from Photonic Wallet's
 `parseMutableScript` regex with the `gly` magic bytes substituted, and pinned at
 `tests/test_glyph_v2.py:112-121`.
 
@@ -590,7 +590,7 @@ contract). Index integers use minimal push encoding
 This specification reproduces the body as a constant and does not restate a
 stack-level derivation of it. Note that pyrxd's own size constant is **174**
 bytes, while Photonic Wallet documents 175; pyrxd's value is the one that matches
-the regex and the built script (`src/pyrxd/glyph/script.py:1007-1008`).
+the regex and the built script (`src/pyrxd/glyph/script.py:1010-1011`).
 
 ### 7.5 CONTAINER
 
@@ -801,7 +801,7 @@ Total 72 bytes (4-byte nonce) or 76 bytes (8-byte nonce).
 
 ### 8.1 Protocol markers
 
-`p` is an array of integers drawn from `src/pyrxd/glyph/types.py:18-29`:
+`p` is an array of integers drawn from `src/pyrxd/glyph/types.py:22-33`:
 
 | Value | Name | Meaning |
 |---|---|---|
@@ -818,7 +818,7 @@ Total 72 bytes (4-byte nonce) or 76 bytes (8-byte nonce).
 | 11 | `WAVE` | On-chain naming |
 
 Producer-side combination rules enforced by pyrxd
-(`src/pyrxd/glyph/types.py:344-365`):
+(`src/pyrxd/glyph/types.py:348-369`):
 
 - `p` MUST be non-empty and every value MUST be one of the above.
 - `FT` and `NFT` are mutually exclusive.
@@ -1027,7 +1027,7 @@ following as guarantees:
 5. Store the DER hex in `creator.sig`.
 
 `creator.pubkey` MUST be a 33-byte compressed secp256k1 public key, hex-encoded
-with an `02` or `03` prefix (`src/pyrxd/glyph/types.py:207-215`).
+with an `02` or `03` prefix (`src/pyrxd/glyph/types.py:211-219`).
 
 ### 10.2 The canonicalisation rule
 
@@ -1049,13 +1049,13 @@ For a pyrxd-minted token the bytes produced by step 3 are canonical, because the
 published bytes were.
 
 An implementation MUST NOT rebuild the map in pyrxd's source-declaration order.
-`to_cbor_dict` emits `p, name, desc, …` (`src/pyrxd/glyph/types.py:506-575`)
+`to_cbor_dict` emits `p, name, desc, …` (`src/pyrxd/glyph/types.py:510-579`)
 whereas the signed and published form is canonical `p, desc, name, …`; the two
 differ for any token carrying more than one optional field, so reconstructing
 declaration order yields a different message and a **false forgery verdict**.
 
 The `creator` sub-map used for signing is derived from the same rule as the
-published one (`src/pyrxd/glyph/types.py:170-176`): `sig` present with an empty
+published one (`src/pyrxd/glyph/types.py:174-180`): `sig` present with an empty
 value, `algo` omitted when it equals the default. Measured: the signed key set
 equals the published key set, so the only difference between the signed map and
 the published map is the *value* of `sig`.
@@ -1295,7 +1295,7 @@ the live scriptSig:
 ```
 
 Reproduced by `build_reveal_scriptsig_suffix(fixture)`, which yields 65,578 bytes
-beginning `03676c794e21000100`. Pinned at `tests/test_glyph.py:507-525`.
+beginning `03676c794e21000100`. Pinned at `tests/test_glyph.py:523-541`.
 
 **Step 5 — ref derivation.** The commit's FT commit output is
 `a443d9df…878b:0`, so the token's genesis ref is that outpoint. In wire form:
@@ -1398,7 +1398,7 @@ behaviour stay on chain and a reader still has to handle them.
 | Royalty residue | Flooring loss and any uncovered bps are dropped | Routed to the top-level address; `sum(payouts) == due` exactly | Same reason. |
 | Royalty `enforced` flag | Returns *no* outputs when `enforced` is false — making an advisory royalty mean "never paid" | No branch on the flag; passing a royalty is the decision to pay it | The flag is display/policy metadata, not a payment switch (`src/pyrxd/glyph/royalty.py:70-74`). |
 | `dmint.premine` consistency | No bounds or consistency checks at all | Deploy refused if the advertised premine ≠ the emitted premine | A mismatch is a permanently mis-reported supply and it is silent (`src/pyrxd/glyph/builder.py` `_assert_declared_dmint_matches`). |
-| Mutable NFT script size | Documented as 175 bytes | 174 bytes | 174 is what the regex and the built script actually are (`src/pyrxd/glyph/script.py:1007-1008`). |
+| Mutable NFT script size | Documented as 175 bytes | 174 bytes | 174 is what the regex and the built script actually are (`src/pyrxd/glyph/script.py:1010-1011`). |
 | V2 dMint Part A | Older shape prefixed `51 75` (`OP_1 OP_DROP`) | Opens directly at `c0 c8`, matching the post-2026-05-26 canonical redesign | Byte-matched to the current canonical source and validated by golden vector (`src/pyrxd/glyph/dmint/builders.py` `_PART_A`). |
 | V2 dMint deploy target, BLAKE3/K12 | `dMintDiffToTarget`: `MAX_TARGET / difficulty` for every algorithm | The same, since 2026-09-23. Before then pyrxd deployed BLAKE3/K12 with `(2^256 - 1) // difficulty`, wider than the 8 bytes Part B2 reads as a number, so those contracts could never be minted | Part B1 compares the same 8-byte hash window whatever the hash opcode (`src/pyrxd/glyph/dmint/types.py` `target_for_difficulty`; the BLAKE3/K12 mainnet deploys rebuild byte for byte in `tests/test_dmint_deploy_bounds.py`). |
 | V2 dMint numeric deploy parameters | `dMintScript` bounds none of `maxHeight`, `reward`, `targetTime`, `halfLife`, `epochLength` or schedule heights above, and `pushMinimal` emits any width (the Mint form's inputs carry min/max hints) | Refused: a number wider than 8 bytes, a reward above Radiant's money supply, a difficulty whose target is 0, and, in ASERT/LWMA/EPOCH, a target time above 0xFFFFFFFF s. FIXED and SCHEDULE only carry the target time as bytes, so there it is held only to pyrxd's 8-byte encoder limit. In-range bytes are identical | Past those bounds a deploy builds a number the covenant cannot read, a reward no transaction can pay, a target only an all-zero hash meets, or a target spacing no mint can meet (the retarget compares it with the gap between two timestamps, each below 2^31 in any mint the covenant accepts) (`src/pyrxd/glyph/dmint/types.py` `check_v2_numeric_bounds`, `DAA_MODES_READING_TARGET_TIME`). |
@@ -1406,7 +1406,7 @@ behaviour stay on chain and a reader still has to handle them.
 | V2 EPOCH difficulty adjustment | Pre-fix bytecode overflows int64 and bricks the contract at a boundary mint | Divide-first with a 2^48 clamp on both sides of the multiply | Upstream fix (Radiant-Core/Photonic-Wallet#2), which pyrxd byte-matches (`src/pyrxd/glyph/dmint/builders.py` `_build_epoch_daa`). |
 | V2 ASERT / LWMA difficulty adjustment (history) | Integer power-of-2 ASERT stepper (unrolled `OP_2MUL`/`OP_2DIV` after an earlier `OP_LSHIFT`/`OP_RSHIFT` shape that was wrong for the little-endian target); unity-gain LWMA `target × timeDelta / targetTime`, later floored at `timeDelta ≥ 0` (#2). Replaced upstream by the fractional, damped ASERT-v2 (`ed53cd41`, 2026-06-19) and LWMA-v2 (`c90e6506`, 2026-06-20). | Same as current Photonic for every NEW deploy (byte-matched at `becf41a7`, `_build_asert_daa_v2` / `_build_linear_daa_v2`). The retired builders are kept frozen (`_build_asert_daa_legacy`, `_build_linear_daa_legacy`, `_build_linear_daa_legacy_prefloor`) and `detect_contract_daa_bytecode` reads which generation a deployed contract bakes, so the mint builder recomputes the target with the matching formula. | pyrxd resynced on 2026-09-16 after three months on the retired formulas; a covenant's bytecode is immutable, so contracts deployed in between — including the mainnet LWMA deploy `dea3beb9…`, whose on-chain mint `e7b52f16…` the builder recreates byte-for-byte — must keep mining under the formula they bake (`tests/test_dmint_daa_v2_resync.py`). A contract matching no known generation is refused before the PoW grind. |
 | WAVE name location | Bare label in `attrs.name`, domain in `attrs.domain`, qualified name at top-level `name`, plus `v: 2` and `type: "wave_name"` (`createWaveNameMetadata`, `packages/lib/src/wave.ts`). Its `validateWaveName` refuses a label under 3 characters (`packages/lib/src/wave.ts:32`) | The same fields since #728 (`attrs.expires` only when asked). The bytes equal those of mainnet claim `f644794b…`, which the public indexer resolves; that claim is canonical CBOR and was not encoded by Photonic's `cbor-x`, so this is a field-level match with Photonic, not a byte-level one (`tests/test_wave_claim_registers_with_the_indexer.py`). **Through 0.24.0 pyrxd put the qualified name in `attrs.name` and left top-level `name` empty.** RXinDexer's `validate_wave_name` refuses the `.`, so by its source no claim `build_wave_metadata` built from a qualified name was indexed; given a bare label (`"alice"`) it wrote `attrs.name = "alice"`, which registers `alice.rxd` (both checked by running the indexer's own code at `ca8a6a4e`, `tests/test_wave_fee_matches_the_pinned_indexer.py`; no pyrxd-built claim has been checked against a live indexer). Readers still accept that shape and report it verbatim. Every write door now holds a WAVE claim to one rule (`src/pyrxd/glyph/wave_rules.py`): a 3-63 character label of lowercase `a-z`, `0-9` and `-`, no leading or trailing `-`, `--` only after `xn--`, domain exactly `rxd`, a name in `attrs.name`, and no top-level or `app.data` name naming another claim. A top-level-only `name` (older pyrxd) is refused: RXinDexer's LIVE claim path skips it (`electrumx/server/wave_index.py:719-721`), and only a backfill of an empty index would register it. `allow_unregistrable_wave=True` on the reveal paths reveals a commit pyrxd ≤0.24.0 already broadcast; that claim registers only if the indexer's own rule accepts it (the dotted `alice.rxd` does not; a bare `ab` or `Alice` does, and owes the fee) | RXinDexer registers from `attrs.name` and rebuilds from the top-level name on a backfill; pyrxd's shape was checked against neither until #728. The label rule is the intersection of the WAVE protocol (Radiant-Core/WAVE-Protocol `ANNOUNCEMENT.md:65`, 3-63), Photonic, and RXinDexer (whose own minimum, 1, is the outlier). Photonic always writes `attrs.expires` (now + 2 years); pyrxd writes it only when given, since RXinDexer takes the term from the block time. |
-| Delegate base parsing | `parseDelegateBaseScript` matches `/^((d1[0-9a-f]{72}75)+).*/`; the trailing `.*` ignores everything after the ref run, so an authority-gated NFT parses as a base authorising the very authority it is gated on | Walks the opcode stream and refuses a tail that CARRIES a ref (`0xd0`/`0xd8`) | A gated item opens with the same `OP_REQUIREINPUTREF <ref> OP_DROP` pair, so under the regex it is byte-indistinguishable from a genuine base — a provenance forgery, reported as **H15**. A real base holds no token, so refusing a pushed ref costs honest callers nothing, and unlike a pinned P2PKH tail it does not refuse bases paying to other script shapes. An opcode walk rather than a regex so a `0xd0` byte inside pushdata cannot be misread (`src/pyrxd/glyph/script.py:731-748`, `:1111-1141`). |
+| Delegate base parsing | `parseDelegateBaseScript` matches `/^((d1[0-9a-f]{72}75)+).*/`; the trailing `.*` ignores everything after the ref run, so an authority-gated NFT parses as a base authorising the very authority it is gated on | Walks the opcode stream and refuses a tail that CARRIES a ref (`0xd0`/`0xd8`) | A gated item opens with the same `OP_REQUIREINPUTREF <ref> OP_DROP` pair, so under the regex it is byte-indistinguishable from a genuine base — a provenance forgery, reported as **H15**. A real base holds no token, so refusing a pushed ref costs honest callers nothing, and unlike a pinned P2PKH tail it does not refuse bases paying to other script shapes. An opcode walk rather than a regex so a `0xd0` byte inside pushdata cannot be misread (`src/pyrxd/glyph/script.py:731-748`, `:1114-1144`). |
 | Burn proof verification | `validateBurn` checks the proof's shape and that the ref is ABSENT from the transaction's outputs | `verify_burn` additionally REQUIRES the spent output scripts, and checks one of them carried the ref under `0xd0`/`0xd8` | Absence from the outputs is a condition every unrelated transaction on the chain satisfies, so the weaker check calls a transaction that never held the token a valid burn of it — reported as **M27**. pyrxd makes the spent scripts a required argument rather than an optional one, so there is no call shape that reaches the weak answer (`src/pyrxd/glyph/burn.py:262`). |
 | `by` authority claims | `verifyAuthorityChain` compares the token's `by` field against a candidate authority's ref and reports success on a match; a `hasPermission` helper reads the same `attrs` | `verify_authority_claim` takes relationship VERDICTS, not metadata; pyrxd ships no `has_permission` | `by` is operator-supplied CBOR that anyone can write, so ref-equality distinguishes "claims X" from nothing at all — a forger copying a real issuer's ref passes it. Whether the claim was AUTHORISED is answerable only from the reveal transaction's refs or a resolved delegate burn. Reported as **M26**; the same reasoning removes `has_permission`, which read permissions off the unauthenticated claim (`src/pyrxd/glyph/authority.py:313`). |
 
@@ -1505,7 +1505,7 @@ transaction in CI. The anchors:
 | FT lock (75 B) | `ac7f1f70…0ae4` vout 0 (RBG transfer) | `tests/test_dmint_module.py:632+` |
 | NFT lock (63 B) | `27390efa…be7e` vout 0 | `tests/test_glyph.py:130-196` |
 | Commit script, both variants (75 B) | `a443d9df…878b` vouts 0 and 33 | `tests/test_glyph_dmint.py:171-240` |
-| CBOR envelope + reveal framing (65,569 B) | `b965b32d…9dd6` vin 0 | `tests/test_glyph.py:436-525` |
+| CBOR envelope + reveal framing (65,569 B) | `b965b32d…9dd6` vin 0 | `tests/test_glyph.py:452-541` |
 | dMint V1 contract (241 B) | `b965b32d…9dd6` vout 0 | `tests/test_dmint_v1_deploy.py` `TestV1GoldenVectorGlyphPattern` |
 | dMint V1 mint reward output (75 B) | `146a4d68…f3c` vout 1 | `tests/test_dmint_v1_mint.py` `TestBuildDmintV1FtOutputScript` |
 | dMint V2 contract, FIXED (380 B) | `95335028…bb16fb09` vout 0 | `tests/test_dmint_v2_mainnet_golden.py:23-68` |

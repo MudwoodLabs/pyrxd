@@ -480,11 +480,17 @@ class RxdWallet:
     async def send_max(self, to_address: str) -> str:
         """Sweep all confirmed UTXOs to *to_address* minus fee.
 
-        Returns the transaction id on success.
+        Returns the transaction id on success. A mempool UTXO (``height == 0``,
+        see :class:`~pyrxd.network.electrumx.UtxoRecord`) is left in place, as this
+        docstring has always promised; it used to be swept along with the rest.
+        Raises :class:`ValidationError` if no UTXO is confirmed.
         """
         script_hash = self._script_hash()
         async with self._make_client() as client:
             utxos = await client.get_utxos(script_hash)
-            tx = self.build_send_max_tx(utxos, to_address)
+            confirmed = [u for u in utxos if u.height > 0]
+            if not confirmed:
+                raise ValidationError("Insufficient funds: no confirmed UTXOs to sweep")
+            tx = self.build_send_max_tx(confirmed, to_address)
             txid = await client.broadcast(tx.serialize())
         return str(txid)
