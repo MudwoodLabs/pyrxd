@@ -1688,3 +1688,48 @@ async def test_get_balance_accepts_a_mempool_spend_of_the_whole_confirmed_balanc
 async def test_get_balance_still_refuses_a_balance_no_node_can_produce(result):
     with pytest.raises(NetworkError, match="Malformed balance"):
         await _balance_from(result)
+
+
+# ---------------------------------------------------------------------------
+# A frame nested deeper than the interpreter's recursion limit made `json.loads` raise
+# `RecursionError`, which no `except` in `_reader_loop` named. The reader task died, and every
+# call in flight on the connection hung until its own timeout instead of failing at once.
+# ---------------------------------------------------------------------------
+
+
+def _ws_answering_once(frame: str):
+    ws = AsyncMock()
+    sent: list[dict] = []
+    state = {"delivered": False}
+
+    async def _send(payload: str) -> None:
+        sent.append(json.loads(payload))
+
+    async def _recv() -> str:
+        if not state["delivered"] and sent:
+            state["delivered"] = True
+            return frame
+        await asyncio.sleep(0.01)
+        return json.dumps({"method": "noise"})  # a push with no id: dropped, keeps the loop polling
+
+    ws.send = _send
+    ws.recv = _recv
+    ws.close = AsyncMock(return_value=None)
+    return ws
+
+
+async def test_a_deeply_nested_frame_fails_the_calls_in_flight_at_once():
+    depth = 200_000  # far past the recursion limit, far under the response size cap
+    client = ElectrumXClient(["wss://example.com"], timeout=60)
+    client._ws = _ws_answering_once("[" * depth + "]" * depth)
+    with pytest.raises(NetworkError):
+        # Bounded well below the client timeout: a hang here is the defect.
+        await asyncio.wait_for(client._call("server.ping", []), timeout=5)
+    await client.close()
+
+
+async def test_an_ordinary_frame_still_answers_after_the_nesting_guard():
+    client = ElectrumXClient(["wss://example.com"], timeout=60)
+    client._ws = _ws_answering_once(json.dumps({"id": 1, "result": None}))
+    assert await asyncio.wait_for(client._call("server.ping", []), timeout=5) is None
+    await client.close()

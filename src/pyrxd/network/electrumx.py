@@ -1174,6 +1174,14 @@ class ElectrumXClient:
                     # but it does mean we can't dispatch this one. Continue.
                     logger.debug("ElectrumX reader skipped non-JSON message")
                     continue
+                except RecursionError:
+                    # A frame nested past the recursion limit (`[[[[...]]]]`, well inside the
+                    # size cap). Nothing honest sends one, and its id cannot be read, so the call
+                    # it answers would wait out its whole timeout. It also escaped every handler
+                    # here and killed this task, leaving EVERY in-flight call to time out. Treat
+                    # it like an oversized frame: fail the calls now and drop the connection.
+                    self._fail_all_pending(NetworkError("ElectrumX response is nested too deeply to parse"))
+                    return
 
                 if not isinstance(data, dict):
                     logger.debug("ElectrumX reader skipped non-dict message")

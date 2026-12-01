@@ -78,6 +78,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **An ElectrumX frame nested past the recursion limit fails the calls in flight at once.** Such
+  a frame, well inside the size cap, raised `RecursionError` in the reader task, which no handler
+  named: the task died and every pending call on the connection waited out its full timeout. The
+  reader now fails the pending calls with `NetworkError` and drops the connection, as it does for
+  an oversized frame.
 - **`ElectrumXClient.get_balance` accepts a negative unconfirmed balance.** The Electrum
   protocol's `unconfirmed` is the mempool delta, negative while an unmined transaction spends
   confirmed coins. It was read as a non-negative amount, so every such wallet got "Malformed
