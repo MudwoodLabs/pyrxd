@@ -93,6 +93,7 @@ from ..security.errors import (
     FeeRejected,
     InsufficientConfirmationsError,
     NetworkError,
+    OutputStateAnswer,
     PolicyRejection,
     RpcMethodNotFound,
     ServerInconsistencyError,
@@ -634,6 +635,7 @@ _ANSWERS: tuple[type[NetworkError], ...] = (
     TlsPinMismatchError,
     ServerInconsistencyError,
     InsufficientConfirmationsError,
+    OutputStateAnswer,
     FeeRejected,
     PolicyRejection,
     RpcMethodNotFound,
@@ -652,8 +654,9 @@ class SameSourceFailover:
     only on a :data:`_UNREACHABLE` error. A typed answer (:data:`_ANSWERS`: a TLS pin mismatch, an
     inconsistency, too few confirmations, a fee or policy refusal, "method not found") is raised
     from the member that gave it, never retried on the next. A plain ``NetworkError`` still fails
-    over, and some readers raise one for an answer too (``MempoolSpaceFundingReader``'s "already
-    SPENT"), so an answer that is not typed can still be passed over. Non-async attributes come from the
+    over: an answer must be typed to be kept (``MempoolSpaceFundingReader`` raises
+    :class:`~pyrxd.security.errors.OutputStateAnswer` for "already spent" and "unconfirmed or
+    unknown" for this reason). Non-async attributes come from the
     first member. ``close()`` closes every member.
     """
 

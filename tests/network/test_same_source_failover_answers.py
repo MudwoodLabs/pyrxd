@@ -153,3 +153,47 @@ def test_operator_is_part_of_the_settings_a_duplicate_must_match():
     b = Endpoint("wss://h.example/", operator="op-b")
     assert _endpoint_settings(a) != _endpoint_settings(b)
     assert _endpoint_settings(a) == _endpoint_settings(Endpoint("wss://h.example:443/", operator="op-a"))
+
+
+# ── The shipped member: MempoolSpaceFundingReader's output-state answers ─────
+
+
+def _funding_reader(*, spent: bool, confirmed: bool = True):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from pyrxd.network.bitcoin import MempoolSpaceFundingReader
+
+    http = MagicMock()
+    http.source_key = source_key(_URL)
+    tx = {
+        "txid": "33" * 32,
+        "status": {"confirmed": confirmed, "block_height": 100},
+        "vout": [{"scriptpubkey": "76a914" + "11" * 20 + "88ac", "value": 50_000}],
+    }
+    http.tx_json = AsyncMock(return_value=tx)
+    http.tx_status = AsyncMock(return_value=tx["status"])
+    http.tip_height = AsyncMock(return_value=200)
+    http.outspend = AsyncMock(return_value={"spent": spent, "txid": "22" * 32} if spent else {"spent": False})
+    return MempoolSpaceFundingReader(client=http)
+
+
+async def test_a_fresh_url_saying_spent_is_not_overruled_by_a_lagging_mirror():
+    """One operator, two URLs: the first says the outpoint is spent, a lagging mirror says unspent.
+    The source's answer is "spent", not the mirror's friendlier one."""
+    fresh, lagging = _funding_reader(spent=True), _funding_reader(spent=False)
+    failover = SameSourceFailover([fresh, lagging])
+    with pytest.raises(errors_module.OutputStateAnswer, match="SPENT"):
+        await failover.read_confirmed_unspent_output("33" * 32, 0)
+    assert lagging._http.outspend.await_count == 0
+
+
+async def test_an_unconfirmed_answer_is_not_overruled_by_another_url():
+    first, second = _funding_reader(spent=False, confirmed=False), _funding_reader(spent=False)
+    with pytest.raises(errors_module.OutputStateAnswer, match="unconfirmed or unknown"):
+        await SameSourceFailover([first, second]).read_confirmed_unspent_output("33" * 32, 0)
+
+
+async def test_an_unspent_confirmed_output_still_reads():
+    """Honest path through the same reader."""
+    script, value = await SameSourceFailover([_funding_reader(spent=False)]).read_confirmed_unspent_output("33" * 32, 0)
+    assert value == 50_000 and script.hex().startswith("76a914")

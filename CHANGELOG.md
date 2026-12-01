@@ -22,9 +22,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   confirmations, a fee or policy refusal and "method not found", so a URL that failed its pin check
   was skipped and the next URL's answer returned. Those errors, and every other public
   `NetworkError` subclass in `pyrxd.security.errors`, are now raised from the URL that gave them.
-  A plain `NetworkError`, `OSError` or `TimeoutError` still fails over, and a plain `NetworkError`
-  is also what some readers raise for an answer (for example "already spent"), so this does not
-  yet cover every answer.
+  A plain `NetworkError`, `OSError` or `TimeoutError` still fails over. `MempoolSpaceFundingReader`
+  now raises the new `OutputStateAnswer` (a `NetworkError`) for "already spent", "unconfirmed or
+  unknown" and an unusable spender record, so a lagging mirror of one operator can no longer turn
+  that operator's "spent" into "unspent" for `MultiSourceBtcFundingReader`.
 - **`NetworkProfile` refuses one endpoint listed twice with different settings.** De-duplication
   kept the first spelling, so a server listed once unpinned and once with `spki_pins` silently
   ended up unpinned. Duplicates whose SPKI pins or declared operator differ now raise
