@@ -400,6 +400,16 @@ def _assert_uniform_posture(network: str, endpoints: Sequence[Endpoint]) -> None
         )
 
 
+def _endpoint_settings(endpoint: Endpoint) -> tuple[frozenset[str], str | None]:
+    """What two spellings of one endpoint must agree on before one of them may be dropped.
+
+    The SPKI pins (as a set: their order carries nothing) and the declared operator. The scheme
+    is part of :attr:`Endpoint.key`, so two entries with one key are both ``wss://`` or both
+    ``ws://``, and ``allow_insecure`` is already forced by that.
+    """
+    return frozenset(endpoint.spki_pins), endpoint.operator
+
+
 @dataclass(frozen=True)
 class NetworkProfile:
     """An ordered endpoint list bound to one network, plus its chain fingerprint.
@@ -439,11 +449,21 @@ class NetworkProfile:
             (endpoint.source for endpoint in self.endpoints), what=f"network {self.network!r} profile"
         )
         deduped: list[Endpoint] = []
-        seen: set[str] = set()
+        seen: dict[str, Endpoint] = {}
         for endpoint in self.endpoints:
-            if endpoint.key in seen:
+            kept = seen.get(endpoint.key)
+            if kept is not None:
+                # A repeat is dropped only when it says the same thing. One spelling pinned and
+                # another not (or two pin sets, or two security postures) is a contradiction, and
+                # keeping whichever came first silently dropped the pins the operator configured.
+                if _endpoint_settings(kept) != _endpoint_settings(endpoint):
+                    raise ValidationError(
+                        f"network {self.network!r} profile lists one endpoint twice with different "
+                        f"settings ({redacted_url(kept.url)}): SPKI pins and operator must match, or "
+                        "the entry is given once"
+                    )
                 continue
-            seen.add(endpoint.key)
+            seen[endpoint.key] = endpoint
             deduped.append(endpoint)
         object.__setattr__(self, "endpoints", tuple(deduped))
         _assert_uniform_posture(self.network, deduped)

@@ -239,7 +239,15 @@ async def select_ft_inputs(
         triples = await collect_spendable_with_tokens(wallet, client)
     ft_inputs: list[tuple[FtUtxo, str, PrivateKey]] = []
     total_ft = 0
+    # One outpoint is one holding. The same UTXO listed twice (an index answering for it
+    # under two script hashes) was counted twice and could be selected twice — a
+    # double-spend the node rejects, built in place of an honest InsufficientFundsError.
+    seen: set[tuple[str, int]] = set()
     for utxo, addr, pk in triples:
+        outpoint = (str(utxo.tx_hash), utxo.tx_pos)
+        if outpoint in seen:
+            continue
+        seen.add(outpoint)
         try:
             raw = await client.get_transaction(Txid(utxo.tx_hash))
         except NetworkError:
@@ -253,11 +261,14 @@ async def select_ft_inputs(
         if ft_ref_or_none(out_script) != ref:
             continue
         # 1 photon = 1 FT unit — ``from_output`` takes the number once so a future
-        # edit cannot reintroduce a second, divergent quantity.
+        # edit cannot reintroduce a second, divergent quantity. The number is the
+        # fetched OUTPUT's, not the index's `utxo.value`: a stale or lying index
+        # must not raise the balance or the input amount the spend is signed with.
+        # (`get_transaction` binds the bytes to the txid: `hash256(raw)` is checked.)
         ft_utxo = FtUtxo.from_output(
             txid=utxo.tx_hash,
             vout=utxo.tx_pos,
-            value=utxo.value,
+            value=tx.outputs[utxo.tx_pos].satoshis,
             ft_script=out_script,
         )
         ft_inputs.append((ft_utxo, addr, pk))

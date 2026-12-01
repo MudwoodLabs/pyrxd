@@ -39,8 +39,8 @@ def recipient_address() -> str:
     return pk.public_key().address()
 
 
-def _utxo(txid_hex: str, vout: int, value: int) -> UtxoRecord:
-    return UtxoRecord(tx_hash=txid_hex, tx_pos=vout, value=value, height=0)
+def _utxo(txid_hex: str, vout: int, value: int, height: int = 0) -> UtxoRecord:
+    return UtxoRecord(tx_hash=txid_hex, tx_pos=vout, value=value, height=height)
 
 
 # ── Construction / properties ────────────────────────────────────────────────
@@ -390,7 +390,7 @@ class TestSend:
         client.broadcast.assert_not_called()
 
     async def test_send_max_broadcasts_single_output_tx(self, wallet: RxdWallet, recipient_address: str) -> None:
-        utxos = [_utxo("aa" * 32, 0, 10_000_000)]
+        utxos = [_utxo("aa" * 32, 0, 10_000_000, height=100)]
         client = _fake_client(
             {
                 "get_utxos": utxos,
@@ -405,6 +405,30 @@ class TestSend:
         decoded = Transaction.from_hex(raw_tx_bytes)
         assert decoded is not None
         assert len(decoded.outputs) == 1
+
+    async def test_send_max_leaves_a_mempool_utxo_in_place(self, wallet: RxdWallet, recipient_address: str) -> None:
+        """The docstring promises a sweep of CONFIRMED UTXOs; height 0 is a mempool UTXO."""
+        confirmed = _utxo("aa" * 32, 0, 10_000_000, height=100)
+        mempool = _utxo("dd" * 32, 1, 20_000_000, height=0)
+        client = _fake_client({"get_utxos": [confirmed, mempool], "broadcast": Txid("cc" * 32)})
+        with patch("pyrxd.wallet.ElectrumXClient", return_value=client):
+            await wallet.send_max(recipient_address)
+        (raw_tx_bytes,), _ = client.broadcast.call_args
+        decoded = Transaction.from_hex(raw_tx_bytes)
+        assert decoded is not None
+        spent = {(i.source_txid, i.source_output_index) for i in decoded.inputs}
+        assert spent == {("aa" * 32, 0)}
+
+    async def test_send_max_with_only_mempool_utxos_does_not_broadcast(
+        self, wallet: RxdWallet, recipient_address: str
+    ) -> None:
+        client = _fake_client({"get_utxos": [_utxo("dd" * 32, 1, 20_000_000, height=0)], "broadcast": Txid("cc" * 32)})
+        with (
+            patch("pyrxd.wallet.ElectrumXClient", return_value=client),
+            pytest.raises(ValidationError, match="confirmed"),
+        ):
+            await wallet.send_max(recipient_address)
+        client.broadcast.assert_not_called()
 
     async def test_send_network_error_propagates(self, wallet: RxdWallet, recipient_address: str) -> None:
         utxos = [_utxo("aa" * 32, 0, 10_000_000)]

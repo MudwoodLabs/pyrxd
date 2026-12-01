@@ -33,7 +33,13 @@ from urllib.parse import quote, urljoin
 import aiohttp
 
 from ..hash import hash256
-from ..security.errors import FeeRejected, InsufficientConfirmationsError, NetworkError, ValidationError
+from ..security.errors import (
+    FeeRejected,
+    InsufficientConfirmationsError,
+    NetworkError,
+    OutputStateAnswer,
+    ValidationError,
+)
 from ..security.secrets import SecretBytes
 from ..security.types import BlockHeight, Hex32, RawTx, Satoshis, Txid
 from ._guards import finite_int, merkle_branch, nonneg_int, require_bool
@@ -987,8 +993,13 @@ class MultiSourceBtcDataSource(BtcDataSource):
         # by a typo, which is the failure this class exists to prevent.
         if not isinstance(quorum, int) or isinstance(quorum, bool) or quorum < 1:
             raise ValidationError("quorum must be an int >= 1")
-        self._sources = sources
+        self._sources = list(sources)  # a copy: the caller's list cannot change the count after checks
         self._quorum = quorum
+
+    @property
+    def source_count(self) -> int:
+        """How many distinct sources this composite reads (each one operator, enforced at construction)."""
+        return len(self._sources)
 
     async def close(self) -> None:
         """Close all underlying sources."""
@@ -1487,7 +1498,7 @@ class MempoolSpaceFundingReader:
         tx = txid if isinstance(txid, Txid) else Txid(txid)
         index = _output_index(vout)  # `int(vout)` read 1.9 and True as output 1
         if await self.confirmations(tx) < 1:
-            raise NetworkError(f"output {str(tx)[:16]}…:{index} is unconfirmed or unknown; fail-closed")
+            raise OutputStateAnswer(f"output {str(tx)[:16]}…:{index} is unconfirmed or unknown; fail-closed")
         data = await self._http.tx_json(tx)
         _assert_tx_identity(data, tx)
         try:
@@ -1511,7 +1522,7 @@ class MempoolSpaceFundingReader:
                     f"output {str(tx)[:16]}…:{index} has an uninterpretable 'spent' field "
                     f"({type(spent_flag).__name__}); refusing to read it as UNSPENT — fail-closed"
                 )
-            raise NetworkError(f"output {str(tx)[:16]}…:{index} is already SPENT; fail-closed")
+            raise OutputStateAnswer(f"output {str(tx)[:16]}…:{index} is already SPENT; fail-closed")
         return spk, value
 
     async def outpoint_spender(self, txid: str, vout: int) -> RawTx | None:
@@ -1528,7 +1539,9 @@ class MempoolSpaceFundingReader:
             return None
         spender = spend.get("txid")
         if not isinstance(spender, str) or not _is_hex64(spender):
-            raise NetworkError(f"outspend for {str(tx)[:16]}…:{index} says spent but names no usable txid; fail-closed")
+            raise OutputStateAnswer(
+                f"outspend for {str(tx)[:16]}…:{index} says spent but names no usable txid; fail-closed"
+            )
         s = await self._http.session()
         raw = await _get_hex_bytes(s, self._http.url(f"tx/{_safe_txid_path(Txid(spender))}/hex"))
         return BitcoinCoreRpcSource._spender_bytes(
