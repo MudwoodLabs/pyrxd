@@ -24,8 +24,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `NetworkError` subclass in `pyrxd.security.errors`, are now raised from the URL that gave them.
   A plain `NetworkError`, `OSError` or `TimeoutError` still fails over. `MempoolSpaceFundingReader`
   now raises the new `OutputStateAnswer` (a `NetworkError`) for "already spent", "unconfirmed or
-  unknown" and an unusable spender record, so a lagging mirror of one operator can no longer turn
-  that operator's "spent" into "unspent" for `MultiSourceBtcFundingReader`.
+  unknown" and an unusable spender record, so for those three answers a lagging mirror of one
+  operator can no longer turn that operator's answer into a friendlier one. Other reads still raise
+  a plain `NetworkError` for some answers (for example, a spender whose bytes cannot be fetched or
+  do not spend the outpoint), and those still fail over.
 - **`NetworkProfile` refuses one endpoint listed twice with different settings.** De-duplication
   kept the first spelling, so a server listed once unpinned and once with `spki_pins` silently
   ended up unpinned. Duplicates whose SPKI pins or declared operator differ now raise

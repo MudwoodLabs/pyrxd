@@ -197,3 +197,30 @@ async def test_an_unspent_confirmed_output_still_reads():
     """Honest path through the same reader."""
     script, value = await SameSourceFailover([_funding_reader(spent=False)]).read_confirmed_unspent_output("33" * 32, 0)
     assert value == 50_000 and script.hex().startswith("76a914")
+
+
+async def test_a_spent_record_naming_no_spender_is_an_answer():
+    from pyrxd.security.errors import OutputStateAnswer
+
+    reader = _funding_reader(spent=True)
+    reader._http.outspend.return_value = {"spent": True, "txid": "not-a-txid"}
+    lagging = _funding_reader(spent=False)
+    with pytest.raises(OutputStateAnswer, match="no usable txid"):
+        await SameSourceFailover([reader, lagging]).outpoint_spender("33" * 32, 0)
+    assert lagging._http.outspend.await_count == 0
+
+
+def test_multi_source_keeps_its_own_copy_of_the_source_list():
+    """A caller mutating its list after construction cannot shrink the count ChainTracker checked."""
+    from pyrxd.network.bitcoin import MempoolSpaceSource, MultiSourceBtcDataSource
+    from tests._source_hosts import distinct_host
+
+    def _src():
+        s = MempoolSpaceSource()
+        s.source_key = distinct_host()
+        return s
+
+    sources = [_src(), _src()]
+    multi = MultiSourceBtcDataSource(sources, quorum=2)
+    sources.pop()
+    assert multi.source_count == 2
