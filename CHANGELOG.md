@@ -8,6 +8,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
+- **`pyrxd.swap.rswp.net_position` keys an NFT position `nft:<txid>:<vout>`.** It keyed every
+  token position `ft:<txid>:<vout>`, labelling an NFT as fungible. A lookup by the old `ft:` key for
+  an NFT now misses; use `nft:`. FT and RXD keys are unchanged, and the keys are only returned,
+  never persisted.
 - **`RadiantChainIO.broadcast` raises a broadcast echo mismatch as itself, not as `NetworkError`
   (#789).** When the broadcast client's reply names a txid other than the one hashed from the
   bytes sent, it raises the new `pyrxd.gravity.radiant_leg.RadiantEchoMismatch`, a
@@ -185,9 +189,6 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Recovering a commit made by pyrxd 0.24.0 or earlier refused `"alice"` for a payload carrying
   `attrs.name = "alice.rxd"`, though the method documents the two as the same name. A bare name
   is now also matched as `<name>.rxd`.
-- **`pyrxd.swap.rswp.net_position` keys an NFT position `nft:<txid>:<vout>`.** It keyed every
-  token position `ft:<txid>:<vout>`, labelling an NFT as fungible. FT and RXD keys are unchanged;
-  the keys are only returned, never persisted.
 
 ## [0.28.0] — 2026-11-07
 
