@@ -27,7 +27,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     sources. Failed sources were dropped before the vote, so with five sources at quorum 2, two
     colluding sources outvoted one honest source once the other two were unreachable, or won
     alone with three unreachable. `MultiSourceBtcDataSource` already applied this rule. The
-    default 2-of-3 with one source down still passes.
+    default 2-of-3 with one source down still passes. In effect a `quorum` below a majority of the
+    configured readers (`len(readers) // 2 + 1`) no longer lowers the bar for an above-dust or
+    disputed answer: for example `quorum=1` of two readers with one down now raises. This rule
+    covers the amount and the output read; the confirmation depth (`confirmations()`) still
+    counts only the sources that answered, at `quorum`.
 - **`RxinDexerClient`: `IndexerStats.from_response` raises `RxinDexerError`, not `TypeError` or
   `ValueError`, and `wave_get_subdomains` refuses any entry that is not a string.** A stats field
   that is present must be a non-negative whole number (`null`, `"x"`, `1.9` and `true` used to
