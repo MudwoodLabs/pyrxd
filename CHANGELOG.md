@@ -8,6 +8,45 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
+- **`ElectrumXClient.get_balance` (and `FailoverElectrumXClient.get_balance`) return
+  `tuple[Photons, int]`, not `tuple[Photons, Photons]`; the unconfirmed value may be negative.**
+  The Electrum protocol's `unconfirmed` is the mempool delta, negative while an unmined
+  transaction spends confirmed coins. It was read as a non-negative amount, so every such wallet
+  got "Malformed balance response" and the failover client discarded a healthy endpoint for it.
+  The value is bounded so that `confirmed + unconfirmed` lies in `[0, MAX_MONEY]`. Code that
+  treated the second value as a non-negative `Photons` must allow a negative `int`.
+- **`MultiSourceBtcFundingReader` fails closed in two cases it used to accept.**
+  `read_output_amount_sats` and `read_confirmed_unspent_output` now raise `NetworkError`:
+  - when the sources disagree and no single answer is backed by the quorum and by more sources
+    than any other answer. A tie used to go to the first reader in the list, so a first source
+    that reported a below-dust value against another source's above-dust one won with one vote
+    (a below-dust value needs no quorum), and the confirmation read that followed ran in
+    single-source dust mode. A single answer at or below the dust cap, with no source
+    disagreeing, is still accepted;
+  - when an answer that needs the quorum is not also backed by a majority of the CONFIGURED
+    sources. Failed sources were dropped before the vote, so with five sources at quorum 2, two
+    colluding sources outvoted one honest source once the other two were unreachable, or won
+    alone with three unreachable. `MultiSourceBtcDataSource` already applied this rule. The
+    default 2-of-3 with one source down still passes. In effect a `quorum` below a majority of the
+    configured readers (`len(readers) // 2 + 1`) no longer lowers the bar for an above-dust or
+    disputed answer: for example `quorum=1` of two readers with one down now raises. This rule
+    covers the amount and the output read; the confirmation depth (`confirmations()`) still
+    counts only the sources that answered, at `quorum`.
+- **`RxinDexerClient`: `IndexerStats.from_response` raises `RxinDexerError`, not `TypeError` or
+  `ValueError`, and `wave_get_subdomains` refuses any entry that is not a string.** A stats field
+  that is present must be a non-negative whole number (`null`, `"x"`, `1.9` and `true` used to
+  raise a bare error or read as 1). Pinned RXinDexer's `wave.get_subdomains` answers with
+  prefix-tree branches (`{"char", "ref"}`), which do not name the subdomains, and each was
+  returned as the printed dict. That shape now raises `RxinDexerError`, so
+  `wave_get_subdomains` returns nothing usable from a real upstream RXinDexer; it returns names
+  only from an indexer that answers with name strings.
+- **`wait_for_confirmation` refuses `max_iterations=0` and a boolean `max_iterations`.** The bound
+  is tested after each poll, so `0` still polled once, and `True` passed as 1. Both now raise
+  `ValidationError`; the bound must be an int of at least 1, or `None`.
+- **`BitcoinCoreRpcSource` raises `NetworkError` for a reply that is not a JSON-RPC envelope,
+  where it raised `AttributeError` or `KeyError`.** A reply of `[]` or `null` raised
+  `AttributeError` and `{}` raised `KeyError`, past every caller that contains a bad source with
+  `except NetworkError`. A reply must now be an object carrying `result` or `error`.
 - **`ChainTracker` refuses a single header source, and checks each header's proof of work.** It
   compared the Merkle root in an 80-byte header from one server, so that server could write any
   root into a header and every `MerklePath.verify` passed. `ChainTracker(source)` now requires a
@@ -160,6 +199,44 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`wait_for_confirmation` reads a fractional confirmation depth as zero.** A server's
+  `{"confirmations": 1.5}` was floored to 1 and satisfied a threshold of 1, though
+  `_confirmations_of` documents that such a value never counts. A whole-number float such as
+  `2.0` still counts.
+- **`FailoverElectrumXClient` discards only the client a failing call used.** When another call
+  had already replaced an endpoint's client (for example while a chain check on the old one was
+  still in flight), the old client's failure discarded the endpoint and so closed the
+  replacement under the call that built it. A read or broadcast now discards the endpoint's
+  client only if it is still the one that failed.
+- **`SameSourceFailover.close` closes every member when one fails to close.** It stopped at the
+  first member whose `close` raised, leaving the remaining members' sessions open. It now closes
+  them all and then raises the first failure.
+- **`FailoverElectrumXClient` never runs a call on a client it closed during that client's chain
+  check.** The check is awaited outside the creation lock; when another call's transport fault
+  discarded and closed the endpoint's client in that window, the waiting call still ran on the
+  closed client. It now takes the endpoint's current client, chain-checked as usual, and treats
+  three discards in a row as a failure of that endpoint.
+- **Three BTC funding reads refuse a non-integral or boolean output index.**
+  `MempoolSpaceFundingReader.read_confirmed_unspent_output`,
+  `BitcoinCoreFundingReader.read_confirmed_unspent_output` and
+  `BitcoinCoreFundingReader.outpoint_spender` coerced the index with `int()`, so `1.9` and `True`
+  named output 1. They now raise `ValidationError` before any request, as the module's other
+  reads do.
+- **The Esplora sources return a mempool transaction from `get_raw_tx(min_confirmations=0)`.**
+  `MempoolSpaceSource` and `BlockstreamSource` raised "0 confirmations, required 0" for it, where
+  `BitcoinCoreRpcSource` returns it, so `GravityTrade.wait_confirmations`' visibility probe read a
+  mempool transaction as not found. Any depth of 1 or more still refuses an unconfirmed
+  transaction, and the wait's depth probe still never reports one as confirmed.
+- **`MempoolSpaceSource.get_merkle_proof` asks the JSON proof endpoint.** It requested
+  `/tx/{txid}/merkleblock-proof`, which the Esplora API documents as a hex-encoded merkleblock in
+  plain text, and parsed the answer as the JSON proof, so it could not succeed. It now requests
+  `/tx/{txid}/merkle-proof`, as `BlockstreamSource` does. Settled from the Esplora API
+  documentation; not yet checked against the live service.
+- **An ElectrumX frame nested past the recursion limit fails the calls in flight at once.** Such
+  a frame, well inside the size cap, raised `RecursionError` in the reader task, which no handler
+  named: the task died and every pending call on the connection waited out its full timeout. The
+  reader now fails the pending calls with `NetworkError` and drops the connection, as it does for
+  an oversized frame.
 - **`Script.from_asm` reads back the ref opcodes `to_asm` writes.** `OP_PUSHINPUTREF <ref>` and
   the other four ref opcodes were read as an opcode followed by a separate 36-byte push, which gave
   different bytes or raised `ScriptMalformedError`. An operand that is not exactly 36 bytes of

@@ -25,7 +25,7 @@ import json
 import logging
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, cast
 from urllib.parse import quote, urljoin
@@ -361,10 +361,13 @@ class MempoolSpaceSource(BtcDataSource):
         status_url = self._url(f"tx/{_safe_txid_path(txid)}/status")
         status = await _get_json(session, status_url)
         block_height = _esplora_status_height(status)
-        if block_height is None:
+        # A mempool tx has depth 0, which satisfies `min_confirmations=0` (Bitcoin Core's
+        # sibling returns it too). This raised "0 confirmations, required 0", so a visibility
+        # probe at 0 read a mempool tx as not found. Any depth >= 1 still refuses it here.
+        if block_height is None and min_confirmations > 0:
             raise InsufficientConfirmationsError(have=0, required=min_confirmations)
 
-        if min_confirmations > 0:
+        if block_height is not None and min_confirmations > 0:
             # To check confirmations we need the tip height.
             tip = await self.get_tip_height()
             # Audit 2026-05-29 F-17: floor block_height to [1, tip]. A source that
@@ -443,7 +446,9 @@ class MempoolSpaceSource(BtcDataSource):
         if not isinstance(height, BlockHeight):
             height = BlockHeight(height)
         session = await self._get_session()
-        url = self._url(f"tx/{_safe_txid_path(txid)}/merkleblock-proof")
+        # `/merkle-proof` is Esplora's JSON proof; `/merkleblock-proof` is a hex merkleblock
+        # in plain text, which `_get_json` cannot read, so this never worked against the real API.
+        url = self._url(f"tx/{_safe_txid_path(txid)}/merkle-proof")
         data = await _get_json(session, url)
         return _esplora_merkle_proof(data, height)
 
@@ -538,10 +543,10 @@ class BlockstreamSource(BtcDataSource):
         status_url = self._url(f"tx/{_safe_txid_path(txid)}/status")
         status = await _get_json(session, status_url)
         block_height = _esplora_status_height(status)
-        if block_height is None:
+        if block_height is None and min_confirmations > 0:  # see MempoolSpaceSource.get_raw_tx
             raise InsufficientConfirmationsError(have=0, required=min_confirmations)
 
-        if min_confirmations > 0:
+        if block_height is not None and min_confirmations > 0:
             tip = await self.get_tip_height()
             # Audit 2026-05-29 F-17: floor block_height to [1, tip] (see above).
             if block_height < 1 or block_height > int(tip):
@@ -684,10 +689,16 @@ class BitcoinCoreRpcSource(BtcDataSource):
                     data = json.loads(body, parse_float=Decimal)
                 except json.JSONDecodeError:
                     raise NetworkError("Bitcoin Core returned non-JSON response")
+                # The envelope is untrusted too: `[]`/`null` raised AttributeError and `{}` raised
+                # KeyError, neither a NetworkError, past every caller's fail-closed handler.
+                if not isinstance(data, dict):
+                    raise NetworkError("Bitcoin Core returned a JSON-RPC reply that is not an object")
                 if data.get("error") is not None:
                     err = data["error"]
                     msg = err.get("message", "Unknown RPC error") if isinstance(err, dict) else "RPC error"
                     raise NetworkError(f"Bitcoin Core RPC error: {msg}")
+                if "result" not in data:
+                    raise NetworkError("Bitcoin Core JSON-RPC reply has neither a result nor an error")
                 return data["result"]
         except aiohttp.ClientError as exc:
             raise NetworkError("HTTP request to Bitcoin Core failed") from exc
@@ -1485,9 +1496,7 @@ class MempoolSpaceFundingReader:
         whether to lock its own asset against this output, so "probably fine" is not an answer.
         Single-source: for real value wrap several in :class:`MultiSourceBtcFundingReader`."""
         tx = txid if isinstance(txid, Txid) else Txid(txid)
-        index = int(vout)
-        if index < 0:
-            raise ValidationError("vout must be a non-negative int")
+        index = _output_index(vout)  # `int(vout)` read 1.9 and True as output 1
         if await self.confirmations(tx) < 1:
             raise OutputStateAnswer(f"output {str(tx)[:16]}…:{index} is unconfirmed or unknown; fail-closed")
         data = await self._http.tx_json(tx)
@@ -1690,10 +1699,11 @@ class BitcoinCoreFundingReader:
         locator's own ``scriptpubkey()`` is attacker-supplied and proves nothing about the outpoint.
         """
         tx = str(txid if isinstance(txid, Txid) else Txid(txid))
-        res = await self._rpc("gettxout", [tx, int(vout), False])  # False: confirmed UTXO set only
+        index = _output_index(vout)  # `int(vout)` read 1.9 and True as output 1
+        res = await self._rpc("gettxout", [tx, index, False])  # False: confirmed UTXO set only
         if not isinstance(res, dict):
             raise NetworkError(
-                f"gettxout for {tx[:16]}…:{vout} returned null — the output is spent, unconfirmed, or "
+                f"gettxout for {tx[:16]}…:{index} returned null — the output is spent, unconfirmed, or "
                 "unknown; fail-closed"
             )
         spk_hex = (res.get("scriptPubKey") or {}).get("hex") if isinstance(res.get("scriptPubKey"), dict) else None
@@ -1721,7 +1731,7 @@ class BitcoinCoreFundingReader:
                 "this BitcoinCoreFundingReader was not built on a BitcoinCoreRpcSource, so it cannot read "
                 "an outpoint's spender; fail-closed"
             )
-        return cast("RawTx | None", await read(Txid(str(txid)), int(vout)))
+        return cast("RawTx | None", await read(Txid(str(txid)), _output_index(vout)))
 
     async def tx_block(self, txid: str) -> tuple[int, str] | None:
         """``(height, block hash)`` of the block holding *txid*, or ``None`` while it is in no block.
@@ -1769,7 +1779,8 @@ class MultiSourceBtcFundingReader:
         raise it, and one under-reporter cannot hold it down while a quorum of others answers.
         With exactly ``quorum`` answers it is their minimum.
       * :meth:`read_output_amount_sats` requires >= ``quorum`` sources to agree on the
-        EXACT amount (a deterministic value; disagreement fails closed).
+        EXACT amount, and a majority of the CONFIGURED sources (a silent source is not
+        agreement); disagreement fails closed unless that rule picks one answer alone.
 
     Satisfies the same duck-typed reader Protocol as :class:`MempoolSpaceFundingReader`,
     so it is a drop-in for the reorg gate / funding read-back on above-dust swaps. A
@@ -1873,6 +1884,40 @@ class MultiSourceBtcFundingReader:
         as the constructor enforces."""
         return tuple(self._readers), self._quorum
 
+    def _agreed(self, answers: list, *, value_of: Callable[[Any], int], what: str) -> tuple[Any, int]:
+        """The answer the sources back, refusing whenever a quorum is needed and not met.
+
+        The documented dust posture holds only while no source disagrees: one or more answers,
+        all the same and at or below ``dust_cap_sats``, are accepted. Every other answer needs
+        the quorum, judged by three rules:
+
+        * ``count >= quorum``;
+        * on disagreement, no other answer is backed as often. ``Counter.most_common`` broke a
+          tie by list order, so a lying primary's below-dust value won a 1-1 split with one vote
+          and moved the read into single-source dust mode. One endpoint must not choose what the
+          others verify;
+        * SILENCE IS NOT CORROBORATION: the winner must outvote every CONFIGURED source that did
+          not back it, the silent ones included (the rule ``MultiSourceBtcDataSource.
+          _require_quorum`` applies). ``_gather`` drops failed sources, so counting responders
+          let two colluders of five win once the honest sources were made unreachable.
+        """
+        ranked = Counter(answers).most_common()
+        agreed, count = ranked[0]
+        disagree = len(ranked) > 1
+        if not disagree and value_of(agreed) <= self._dust_cap_sats:
+            return agreed, count
+        configured = len(self._readers)
+        if count < self._quorum or (disagree and ranked[1][1] == count) or count <= configured - count:
+            reason = "sources disagree" if disagree else "above-dust answer"
+            raise NetworkError(
+                f"{reason} on the {what}: the most-backed answer ({value_of(agreed)} sats) is "
+                f"corroborated by only {count} source(s) ({len(answers)} answered, {len(ranked)} distinct) "
+                f"of {configured} configured; it needs quorum={self._quorum} backing it alone and a "
+                "majority of the configured sources, since a source that did not answer is not "
+                "agreement. Fail-closed."
+            )
+        return agreed, count
+
     async def _gather(self, coro_fn) -> list:
         """Run ``coro_fn`` on every reader; return only the successful (non-Exception)
         results. A failing source is dropped — it never fails the whole read."""
@@ -1908,12 +1953,7 @@ class MultiSourceBtcFundingReader:
         ]
         if not amounts:
             raise NetworkError("no source returned the output amount (F-17 fail-closed)")
-        agreed, count = Counter(amounts).most_common(1)[0]
-        if agreed > self._dust_cap_sats and count < self._quorum:
-            raise NetworkError(
-                f"above-dust output amount {agreed} sats corroborated by only {count} source(s); "
-                f"need quorum={self._quorum} (sources disagree). Fail-closed."
-            )
+        agreed, _count = self._agreed(amounts, value_of=lambda a: a, what="output amount")
         confs = await self.confirmations(txid, value_sats=agreed)
         if confs < min_confirmations:
             raise InsufficientConfirmationsError(have=confs, required=min_confirmations)
@@ -1932,12 +1972,9 @@ class MultiSourceBtcFundingReader:
         if not pairs:
             raise NetworkError("no source returned a confirmed unspent output (F-17 fail-closed)")
         normalized = [(bytes(spk), int(value)) for spk, value in pairs]
-        (agreed_spk, agreed_value), count = Counter(normalized).most_common(1)[0]
-        if agreed_value > self._dust_cap_sats and count < self._quorum:
-            raise NetworkError(
-                f"above-dust funding output corroborated by only {count} source(s); "
-                f"need quorum={self._quorum} (sources disagree on scriptPubKey/value). Fail-closed."
-            )
+        (agreed_spk, agreed_value), _count = self._agreed(
+            normalized, value_of=lambda p: p[1], what="confirmed unspent output (scriptPubKey/value)"
+        )
         return agreed_spk, agreed_value
 
     async def txid_of(self, raw_tx: bytes) -> str:

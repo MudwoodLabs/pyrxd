@@ -1643,3 +1643,93 @@ async def test_aexit_closes_the_socket() -> None:
     async with client:
         await asyncio.sleep(0)
     ws.close.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# `unconfirmed` is the MEMPOOL DELTA, and it is signed. A wallet that has spent confirmed
+# coins in a transaction not yet mined gets a negative value from every honest ElectrumX
+# server (the Electrum protocol documents this). It was read through `nonneg_int`, so the
+# truthful answer raised "Malformed balance response", and `FailoverElectrumXClient`
+# discarded a healthy endpoint for it. The bound that still holds: the mempool cannot spend
+# more than is confirmed, so `confirmed + unconfirmed` is a balance in `[0, MAX_MONEY]`.
+# ---------------------------------------------------------------------------
+
+
+async def _balance_from(result: dict):
+    ws = _make_ws_mock({"id": 1, "result": result})
+    with _patch_connect(ws):
+        async with ElectrumXClient(["wss://example.com"]) as client:
+            return await client.get_balance(b"\x11" * 32)
+
+
+async def test_get_balance_accepts_a_negative_unconfirmed_delta():
+    confirmed, unconfirmed = await _balance_from({"confirmed": 100_000, "unconfirmed": -40_000})
+    assert int(confirmed) == 100_000
+    assert int(unconfirmed) == -40_000
+
+
+async def test_get_balance_accepts_a_mempool_spend_of_the_whole_confirmed_balance():
+    confirmed, unconfirmed = await _balance_from({"confirmed": 100_000, "unconfirmed": -100_000})
+    assert int(confirmed) + int(unconfirmed) == 0
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"confirmed": 100_000, "unconfirmed": -100_001},  # spends more than is confirmed
+        {"confirmed": 0, "unconfirmed": -1},
+        {"confirmed": RADIANT_MAX_PHOTONS, "unconfirmed": 1},  # total past MAX_MONEY
+        {"confirmed": 0, "unconfirmed": 1.5},
+        {"confirmed": 0, "unconfirmed": True},
+        {"confirmed": 0, "unconfirmed": None},
+        {"confirmed": -1, "unconfirmed": 0},
+    ],
+)
+async def test_get_balance_still_refuses_a_balance_no_node_can_produce(result):
+    with pytest.raises(NetworkError, match="Malformed balance"):
+        await _balance_from(result)
+
+
+# ---------------------------------------------------------------------------
+# A frame nested deeper than the interpreter's recursion limit made `json.loads` raise
+# `RecursionError`, which no `except` in `_reader_loop` named. The reader task died, and every
+# call in flight on the connection hung until its own timeout instead of failing at once.
+# ---------------------------------------------------------------------------
+
+
+def _ws_answering_once(frame: str):
+    ws = AsyncMock()
+    sent: list[dict] = []
+    state = {"delivered": False}
+
+    async def _send(payload: str) -> None:
+        sent.append(json.loads(payload))
+
+    async def _recv() -> str:
+        if not state["delivered"] and sent:
+            state["delivered"] = True
+            return frame
+        await asyncio.sleep(0.01)
+        return json.dumps({"method": "noise"})  # a push with no id: dropped, keeps the loop polling
+
+    ws.send = _send
+    ws.recv = _recv
+    ws.close = AsyncMock(return_value=None)
+    return ws
+
+
+async def test_a_deeply_nested_frame_fails_the_calls_in_flight_at_once():
+    depth = 200_000  # far past the recursion limit, far under the response size cap
+    client = ElectrumXClient(["wss://example.com"], timeout=60)
+    client._ws = _ws_answering_once("[" * depth + "]" * depth)
+    with pytest.raises(NetworkError):
+        # Bounded well below the client timeout: a hang here is the defect.
+        await asyncio.wait_for(client._call("server.ping", []), timeout=5)
+    await client.close()
+
+
+async def test_an_ordinary_frame_still_answers_after_the_nesting_guard():
+    client = ElectrumXClient(["wss://example.com"], timeout=60)
+    client._ws = _ws_answering_once(json.dumps({"id": 1, "result": None}))
+    assert await asyncio.wait_for(client._call("server.ping", []), timeout=5) is None
+    await client.close()
