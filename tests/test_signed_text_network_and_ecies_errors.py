@@ -112,3 +112,10 @@ def test_custom_k_signature_still_verifies() -> None:
     key = PrivateKey()
     signature = key.sign(b"msg", k=123456789)
     assert key.verify(signature, b"msg")
+
+
+def test_custom_k_refuses_r_of_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mocked: x(R) == n reduces to r == 0, which is no signature."""
+    monkeypatch.setattr(keys_module, "curve_multiply", lambda k, g: Point(curve.n, 1))
+    with pytest.raises(ValueError, match="Invalid r value"):
+        PrivateKey().sign(b"msg", k=7)

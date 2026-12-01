@@ -14,7 +14,8 @@ from pathlib import Path
 import pytest
 
 from pyrxd.hd import wallet as hd_wallet_module
-from pyrxd.hd.bip39 import mnemonic_from_entropy
+from pyrxd.hd.bip32 import ckd, master_xprv_from_seed
+from pyrxd.hd.bip39 import mnemonic_from_entropy, seed_from_mnemonic
 from pyrxd.hd.wallet import HdWallet
 from pyrxd.security.errors import ValidationError
 
@@ -39,7 +40,43 @@ def test_an_account_in_range_is_accepted(mnemonic: str, account: int) -> None:
     assert wallet.account_path.endswith(f"/{account}'")
 
 
+# ----------------------------------------------------------------------- loading an old file
+
+
+def _save_with_account(mnemonic: str, path: Path, account: int) -> None:
+    """Write a file as an earlier pyrxd could: the account is set after construction."""
+    wallet = HdWallet.from_mnemonic(mnemonic, coin_type=512)
+    wallet.account = account
+    wallet.save(path)
+
+
+def test_loading_an_old_negative_account_names_the_derivation_it_used(mnemonic: str, tmp_path: Path) -> None:
+    path = tmp_path / "wallet.dat"
+    _save_with_account(mnemonic, path, -1)
+    with pytest.raises(ValidationError) as excinfo:
+        HdWallet.load(path, mnemonic)
+    message = str(excinfo.value)
+    assert "records account -1" in message
+    assert "m/44'/512'/2147483647/<change>/<index>" in message
+    # The path the message names is the one the old "/-1'" step parsed to (2**31 - 1, unhardened),
+    # so following it reaches the keys the earlier wallet used.
+    master = master_xprv_from_seed(seed_from_mnemonic(mnemonic))
+    old = ckd(master, "m/44'/512'/-1'/0/0")
+    named = ckd(master, "m/44'/512'/2147483647/0/0")
+    assert old.address() == named.address()
+
+
+@pytest.mark.parametrize("account", [2**31, -(2**31) - 1])
+def test_loading_an_account_that_never_derived_says_so(mnemonic: str, tmp_path: Path, account: int) -> None:
+    path = tmp_path / "wallet.dat"
+    _save_with_account(mnemonic, path, account)
+    with pytest.raises(ValidationError, match="no key was derived"):
+        HdWallet.load(path, mnemonic)
+
+
 # ----------------------------------------------------------------------- short writes
+
+_MAX_WRITE_CALLS = 10_000
 
 
 def _short_writes(monkeypatch: pytest.MonkeyPatch, chunk: int) -> list[int]:
@@ -48,6 +85,9 @@ def _short_writes(monkeypatch: pytest.MonkeyPatch, chunk: int) -> list[int]:
     counts: list[int] = []
 
     def short_write(fd: int, data: bytes) -> int:
+        # Bounded: a save loop that never gives up on zero-byte writes must fail here, not hang.
+        if len(counts) >= _MAX_WRITE_CALLS:
+            raise RuntimeError("save kept calling os.write after it stopped making progress")
         written = real_write(fd, bytes(data)[:chunk])
         counts.append(written)
         return written

@@ -50,6 +50,12 @@ def test_a_0x_prefixed_private_key_is_redacted(prefix: str) -> None:
     assert key[2:] not in str(KeyMaterialError(key))
 
 
+@pytest.mark.parametrize("pad", [" ", "\n", "\t "])
+def test_a_0x_key_with_surrounding_whitespace_is_redacted(pad: str) -> None:
+    key = pad + "0x" + os.urandom(32).hex() + pad
+    assert redact(key) == "<redacted>"
+
+
 @pytest.mark.parametrize(("digits", "should_redact"), [(8, False), (9, True), (40, True)])
 def test_the_0x_threshold_counts_hex_digits_like_the_bare_form(digits: int, should_redact: bool) -> None:
     value = "0x" + os.urandom(32).hex()[:digits]

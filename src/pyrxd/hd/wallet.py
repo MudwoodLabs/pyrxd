@@ -198,6 +198,30 @@ def _validate_account(value: object, *, source: str) -> int:
     return value
 
 
+def _out_of_range_account_message(path: Path, account: int, coin_type: int) -> str:
+    """Say what an earlier pyrxd derived for a saved out-of-range *account*, and how to reach it.
+
+    Before the account range was enforced, ``HdWallet`` formatted the account into the hardened
+    step ``/{account}'`` and BIP32 parsing added ``2**31`` to it. For ``-2**31 <= account < 0``
+    that is the UNhardened index ``2**31 + account`` (``-1`` became ``2147483647``), a real
+    derivation that may hold funds. Any other out-of-range value made every derivation raise,
+    so no key was ever derived from it. HdWallet cannot express an unhardened account, so the
+    recovery is a direct BIP32 derivation.
+    """
+    head = f"Wallet file at {path} records account {account}, outside BIP44's hardened range [0, 2**31). "
+    if -(2**31) <= account < 0:
+        index = 2**31 + account
+        return (
+            head + f"Earlier pyrxd accepted it and derived this wallet's keys at the UNHARDENED "
+            f"account index {index}: m/44'/{coin_type}'/{index}/<change>/<index> (not /{account}'). "
+            "HdWallet no longer derives there. To move those funds, derive each key directly with "
+            f"pyrxd.hd.bip32.ckd(master_xprv_from_seed(seed_from_mnemonic(mnemonic, passphrase=...)), "
+            f"\"m/44'/{coin_type}'/{index}/<change>/<index>\").private_key() and sweep them to a "
+            "wallet made with a valid account."
+        )
+    return head + "Earlier pyrxd raised on every derivation from this account, so no key was derived from it."
+
+
 def _resolve_coin_type(coin_type: int | None) -> tuple[str, int]:
     """Resolve a coin_type kwarg to (path_without_account, coin_type).
 
@@ -758,6 +782,8 @@ class HdWallet:
             # load without complaint and silently route the wallet to the wrong
             # path. The persisted value must pass the same gate as a fresh kwarg.
             persisted_coin_type = _validate_coin_type(data["coin_type"], source=f"wallet file at {path}")
+            if not 0 <= account < 2**31:
+                raise ValidationError(_out_of_range_account_message(path, account, persisted_coin_type))
             if coin_type is not None and coin_type != persisted_coin_type:
                 raise ValidationError(
                     f"Wallet file at {path} was saved at coin type {persisted_coin_type} "

@@ -35,6 +35,39 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `FeePoolExhaustedError` and returns `FAILED` (kind `fee_pool_exhausted`) with the pool's cap,
   dispensed and remaining photons, instead of letting it escape as a generic `FAILED`. The claim is
   not marked seen, so a funded pool claims on the next tick.
+- **`HdWallet` refuses an account outside `[0, 2**31)`, and `HdWallet.load` refuses a file that
+  records one.** Old: `account=-1` was accepted and formatted as the step `/-1'`, which BIP32
+  parsing turned into the UNhardened index `2**31 - 1`, so the wallet derived at
+  `m/44'/<coin>'/2147483647/...`, keys no other wallet reproduces (any `-2**31 <= account < 0`
+  derived at index `2**31 + account`; other out-of-range values raised on every derivation). The
+  CLI already refused a negative `--account`, so only the Python API could save such a file. New:
+  the constructor, `from_mnemonic` and `load` raise `ValidationError`. For a saved negative
+  account, `load`'s message names the file's account and the exact path its keys were at; recover
+  them with `pyrxd.hd.bip32.ckd(master_xprv_from_seed(seed_from_mnemonic(mnemonic)),
+  "m/44'/<coin>'/<2**31 + account>/<change>/<index>")` and sweep them to a valid wallet.
+- **`bip32_derive_xkeys_from_xkey` derives below a relative base path, and refuses a path with no
+  root.** Old: `path="./0'"` was replaced by `.`, so keys came from `xkey/<change>/i` instead of
+  `xkey/0'/<change>/i`, and a path without an `m` or `.` root was silently dropped the same way.
+  New: every level is kept, and an unrooted path raises `ValidationError`. A bare `m`, `m/` (the
+  default) or `.` still derives from the key itself.
+- **`verify_signed_text` returns `True` for a valid testnet signature.** Old: the address was
+  rebuilt with the mainnet prefix whatever the address said, so a testnet key's own `sign_text`
+  output returned `False`. New: the network comes from the address; an address that does not
+  decode, or names no known network, returns `False` without raising.
+- **`RxdWallet.send_max` sweeps confirmed UTXOs only, as documented, and refuses when none is
+  confirmed.** Old: mempool UTXOs (height 0) were swept too. New: they are left in place, and
+  with no confirmed UTXO it raises `ValidationError` and broadcasts nothing.
+- **`PrivateKey.decrypt` raises `ValidationError` for malformed magic bytes and a malformed
+  ephemeral public key.** Old: non-UTF-8 magic raised `UnicodeDecodeError` and a bad ephemeral key
+  raised coincurve's `ValueError`. `ValidationError` is not a `ValueError` subclass, so a caller
+  catching `ValueError` around `decrypt` must catch `ValidationError` too.
+- **`Hex32.from_hex` and `Hex20.from_hex` refuse whitespace,** as their docstring said. Old:
+  `bytes.fromhex` skipped spaces and newlines, so `"ab cd..."` was accepted.
+- **`redact`, and so every SDK exception argument, redacts more.** A `bytearray` or `memoryview`
+  over 8 bytes (old: printed verbatim) and a string of `0x` plus more than 8 hex digits (old:
+  printed verbatim, as the prefix failed the all-hex test) become `<redacted:Nb>` and
+  `<redacted>`. So a lone `0x` ETH address or tx hash passed as a whole exception argument is now
+  redacted, as an unprefixed one already was; `0x` plus at most 8 hex digits is kept.
 
 ### Changed
 
@@ -165,30 +198,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hold the HTLC rebuild and the output-0 check the leg's resume already used. Known gap: a fund
   that has not engaged (unconfirmed, seen by no source, or confirmed but not yet `min(G, t_btc)` deep)
   is not paged, even near or past t_rxd; the runbook says what to check by hand.
-- **`bip32_derive_xkeys_from_xkey` keeps a relative base path.** `path="./0'"` was replaced by
-  `.`, so the keys came from `xkey/<change>/i` instead of `xkey/0'/<change>/i`, with no error. A
-  bare `m` or `.` (the default is `m/`) still derives from the key itself; a path with no `m` or
-  `.` root now raises `ValidationError` instead of being dropped.
 - **`Xprv.from_seed` accepts any seed BIP32 allows, 16 to 64 bytes.** It refused every seed that
   was not 64 bytes, so BIP32 test vector 1 could not be loaded.
 - **`step_to_index` accepts `0xFFFFFFFF`,** the hardened index `2147483647'`.
-- **`verify_signed_text` verifies a testnet signature.** It rebuilt the address with the mainnet
-  prefix whatever the address said, so a testnet key's own `sign_text` output returned `False`.
-  The network now comes from the address; an address that does not decode returns `False`.
-- **`RxdWallet.send_max` sweeps confirmed UTXOs only, as documented.** A mempool UTXO (height 0)
-  was swept too. With no confirmed UTXO it raises `ValidationError` and broadcasts nothing.
-- **`HdWallet` refuses an account outside `[0, 2**31)`.** `account=-1` derived at the unhardened
-  index `0x7FFFFFFF`, keys no other wallet reproduces.
 - **`HdWallet.save` writes the whole file before replacing the old one.** It ignored the count
   `os.write` returned, so a short write (a disk filling partway) replaced the wallet file with a
   truncated one. A write that makes no progress raises and leaves the old file in place.
-- **`redact`, and so every SDK exception, hides key material in a `bytearray` or `memoryview`, and
-  a `0x`-prefixed hex key.** Both were printed verbatim. `0x` plus at most 8 hex digits is kept,
-  the same threshold as unprefixed hex.
-- **`Hex32.from_hex` and `Hex20.from_hex` reject whitespace,** as documented; `bytes.fromhex`
-  skipped it.
-- **`PrivateKey.decrypt` raises `ValidationError` for non-UTF-8 magic bytes and a malformed
-  ephemeral public key,** not `UnicodeDecodeError` and `ValueError`.
 - **`PrivateKey.sign(..., k=...)` reduces `r` mod n.** An unreduced `x(R)` in `[n, p)` gave a
   signature no verifier accepts; the chance per nonce is about 2^-128.
 - **`bytes_to_bits(b"")` returns `""`,** not `"0"`, and `bits_to_bytes("")` returns `b""`.
