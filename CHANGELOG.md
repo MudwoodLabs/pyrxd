@@ -165,6 +165,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hold the HTLC rebuild and the output-0 check the leg's resume already used. Known gap: a fund
   that has not engaged (unconfirmed, seen by no source, or confirmed but not yet `min(G, t_btc)` deep)
   is not paged, even near or past t_rxd; the runbook says what to check by hand.
+- **`decode_payload` drops a malformed `creator`, `royalty`, `policy` or `rights` block instead of
+  raising.** These four blocks caught a narrower tuple than the decoder's other optional fields, so
+  a royalty whose `splits` is not a list (`"splits": 5`) raised `TypeError` out of the decoder and
+  the whole token failed to decode. They now catch the same refusals as `crypto` and `timelock`.
 
 ## [0.28.0] — 2026-11-07
 
