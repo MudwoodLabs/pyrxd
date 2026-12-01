@@ -178,6 +178,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `bytes.fromhex`, which skips whitespace, so `"<txid> 000004 "` was read as vout 4. The whole
   72-char id is now matched as lowercase hex; uppercase is refused in the vout half as it already
   was in the txid half (`Txid` is lowercase only).
+- **`is_commit_script`, `is_commit_nft_script` and `is_commit_ft_script` refuse hex containing
+  whitespace.** They decoded the input with `bytes.fromhex`, which skips whitespace, so a commit
+  script's hex with spaces or a trailing newline was reported as a commit script.
 
 ## [0.28.0] — 2026-11-07
 

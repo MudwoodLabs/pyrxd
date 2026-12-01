@@ -871,6 +871,30 @@ class TestCommitScriptHelpers:
         p2pkh = (b"\x76\xa9\x14" + bytes(20) + b"\x88\xac").hex()
         assert not is_commit_script(p2pkh)
 
+    @pytest.mark.parametrize("delegated", [False, True], ids=["bare", "delegate"])
+    @pytest.mark.parametrize("is_nft", [True, False], ids=["nft", "ft"])
+    def test_commit_predicates_refuse_hex_with_whitespace(self, is_nft, delegated):
+        """`bytes.fromhex` skips whitespace, so a spaced-out commit hex used to match."""
+        from pyrxd.glyph.script import (
+            build_commit_locking_script,
+            build_delegate_commit_prefix,
+            is_commit_ft_script,
+            is_commit_nft_script,
+            is_commit_script,
+        )
+
+        s = build_commit_locking_script(self.PAYLOAD_HASH, Hex20(self.OWNER_PKH_BYTES), is_nft=is_nft)
+        if delegated:
+            s = build_delegate_commit_prefix(KNOWN_REF) + s
+        variant = is_commit_nft_script if is_nft else is_commit_ft_script
+        # Honest path: the same script as plain hex, either case, is still a commit.
+        for good in (s.hex(), s.hex().upper()):
+            assert is_commit_script(good) and variant(good)
+        h = s.hex()
+        for bad in (" " + h, h + "\n", h[:10] + " " + h[10:], " ".join(h[i : i + 2] for i in range(0, len(h), 2))):
+            assert not is_commit_script(bad)
+            assert not variant(bad)
+
     def test_extract_payload_hash_round_trips(self):
         from pyrxd.glyph.script import (
             build_commit_locking_script,
