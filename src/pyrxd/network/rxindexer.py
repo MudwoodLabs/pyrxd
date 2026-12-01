@@ -27,6 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ..security.json_guards import nonneg_int
 from .failover import FailoverElectrumXClient
 
 if TYPE_CHECKING:
@@ -52,10 +53,22 @@ class IndexerStats:
     @classmethod
     def from_response(cls, data: dict[str, Any]) -> IndexerStats:
         return cls(
-            total_names=int(data.get("total_names", 0)),
-            tip_height=int(data.get("tip_height", 0)),
+            total_names=_count(data, "total_names"),
+            tip_height=_count(data, "tip_height"),
             raw=dict(data),
         )
+
+
+def _count(data: dict[str, Any], field: str) -> int:
+    """A missing field reads as 0; anything present must be a whole, non-negative number.
+
+    A bare ``int()`` raised TypeError for ``null`` and ValueError for ``"x"``, neither the
+    :class:`RxinDexerError` a caller catches, and read ``1.9`` as 1 and ``true`` as 1.
+    """
+    try:
+        return nonneg_int(data.get(field, 0))
+    except ValueError as exc:
+        raise RxinDexerError(f"indexer stats field {field!r} is not a non-negative whole number") from exc
 
 
 def _token_page(method: str, result: Any) -> dict[str, Any]:
@@ -188,13 +201,31 @@ class RxinDexerClient:
         return names
 
     async def wave_get_subdomains(self, name: str) -> list[str]:
-        """Subdomains of `name`. Returns empty list if none."""
+        """Subdomains of `name`, from an indexer that answers with names. Empty list if none.
+
+        Pinned RXinDexer (``wave_index.py``, ``get_subdomains``) does NOT answer with names: it
+        returns prefix-tree branches, ``[{"char": "a", "ref": "<txid>_<vout>"}, ...]``, one per
+        first character of a child label, and a multi-character label's branch points at an
+        intermediate node, not at the name. Each was returned as ``str(dict)``, a "name" no
+        resolver can use. There is no name to derive from a branch, so that shape is refused.
+        """
         result = await self._call("wave.get_subdomains", [name])
         if result is None:
             return []
         if not isinstance(result, list):
             raise RxinDexerError(f"wave.get_subdomains returned {type(result).__name__}, expected list")
-        return [str(s) for s in result]
+        names: list[str] = []
+        for item in result:
+            if isinstance(item, str):
+                names.append(item)
+            elif isinstance(item, dict) and "char" in item:
+                raise RxinDexerError(
+                    "wave.get_subdomains answered with prefix-tree branches ({'char', 'ref'}), which do "
+                    "not name the subdomains; refusing to return them as names"
+                )
+            else:
+                raise RxinDexerError(f"wave.get_subdomains entry has unexpected shape: {type(item).__name__}")
+        return names
 
     async def wave_stats(self) -> IndexerStats:
         """Indexer-level WAVE stats — useful for health checks."""

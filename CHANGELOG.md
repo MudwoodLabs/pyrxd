@@ -78,6 +78,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`RxinDexerClient` raises `RxinDexerError` for indexer answers it cannot use, instead of a bare
+  `TypeError` or a garbled name.** `IndexerStats.from_response` read `total_names` and
+  `tip_height` with `int()`, so `null` raised `TypeError`, `"x"` raised `ValueError`, and `1.9`
+  and `true` read as 1; a field present must now be a non-negative whole number. RXinDexer's
+  `wave.get_subdomains` answers with prefix-tree branches (`{"char", "ref"}`), which do not name
+  the subdomains, and `wave_get_subdomains` returned each as the printed dict; that shape and any
+  other non-string entry are now refused.
 - **`SameSourceFailover.close` closes every member when one fails to close.** It stopped at the
   first member whose `close` raised, leaving the remaining members' sessions open. It now closes
   them all and then raises the first failure.
