@@ -42,7 +42,9 @@ DEFAULT_IDLE_TIMEOUT_S = 900.0
 
 #: Max time to RECEIVE a complete request frame from an accepted peer, so a same-uid
 #: client that connects then stalls cannot wedge the serial accept loop (security-panel
-#: M3). It bounds only the recv of the request — the post-recv confirmation wait (which
+#: M3). It is a deadline for the whole frame, not a per-recv timeout, so trickling one
+#: byte at a time cannot hold the loop (and postpone the idle auto-lock) indefinitely.
+#: It bounds only the recv of the request — the post-recv confirmation wait (which
 #: blocks on the human at the tty) is not a socket op and is unaffected.
 _CONN_TIMEOUT_S = 30.0
 
@@ -199,14 +201,18 @@ class AgentDaemon:
         if uid is None or not self._peer_authorized(uid):
             self._safe_send(conn, {"ok": False, "kind": "error", "error": "peer not authorized"})
             return
-        # Bound the request recv so a stalled same-uid client cannot wedge the loop (M3).
+        # Bound the whole request recv so a stalled or trickling same-uid client cannot
+        # wedge the loop (M3) or postpone the idle auto-lock past idle + _CONN_TIMEOUT_S.
         conn.settimeout(_CONN_TIMEOUT_S)
         try:
-            req = recv_frame(conn)
+            req = recv_frame(conn, deadline=time.monotonic() + _CONN_TIMEOUT_S)
         except (SignerError, OSError) as exc:
             # OSError covers a recv timeout (TimeoutError) / reset from a slow or gone peer.
             self._safe_send(conn, {"ok": False, "kind": "error", "error": str(exc)})
             return
+        # recv_frame shrank the socket timeout toward its deadline; restore it so the
+        # reply (sent after a possibly long confirmation) gets the full window.
+        conn.settimeout(_CONN_TIMEOUT_S)
         self._safe_send(conn, self._dispatch(req))
 
     def _read_peer_uid(self, conn: socket.socket) -> int | None:

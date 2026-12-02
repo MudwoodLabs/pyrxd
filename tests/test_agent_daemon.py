@@ -22,6 +22,7 @@ import pytest
 from pyrxd.agent import (
     AgentClient,
     AgentDaemon,
+    SignerBusyError,
     SignerDeclined,
     SignerError,
     SignerUnavailableError,
@@ -635,3 +636,129 @@ def test_real_activity_still_holds_the_agent_unlocked(tmp_path) -> None:
     finally:
         daemon.lock()
         t.join(timeout=3)
+
+
+# ─────────────── fix round: busy agent is not "absent"; whole-frame deadline ───────────────
+
+
+class _BlockedConfirm:
+    """A confirm callback that parks the (single-threaded) daemon until released."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, _summary: SpendSummary) -> bool:
+        self.entered.set()
+        self.release.wait(timeout=10)
+        return True
+
+
+def _start_busy_daemon(sock_path):
+    confirm = _BlockedConfirm()
+    daemon = AgentDaemon(_wallet(), socket_path=sock_path, confirm=confirm, harden=False)
+    t = _start(daemon)
+    signer = threading.Thread(
+        target=lambda: AgentClient(sock_path).sign(_signing_request(_wallet())),
+        daemon=True,
+    )
+    signer.start()
+    assert confirm.entered.wait(timeout=5)
+    return daemon, t, confirm, signer
+
+
+def test_busy_agent_reports_busy_and_lock_is_not_silently_lost(tmp_path) -> None:
+    # Review finding: with is_live False while the agent waited on a confirmation,
+    # `agent lock` said "nothing to lock" and left the seed unlocked.
+    sock_path = tmp_path / "agent.sock"
+    daemon, t, confirm, signer = _start_busy_daemon(sock_path)
+    try:
+        client = AgentClient(sock_path, connect_timeout_s=0.3)
+        assert client.state() == "busy"
+        assert client.is_live() is False
+        with pytest.raises(SignerBusyError):
+            client.lock()
+        assert daemon.locked is False
+    finally:
+        confirm.release.set()
+        signer.join(timeout=5)
+        daemon.lock()
+        t.join(timeout=3)
+
+
+def test_state_live_absent_and_lock_return_values(tmp_path) -> None:
+    # Honest paths: a free agent is "live" and lock() confirms; no agent is "absent".
+    assert AgentClient(tmp_path / "nope.sock").state() == "absent"
+    assert AgentClient(tmp_path / "nope.sock").lock() is False
+    sock_path = tmp_path / "agent.sock"
+    daemon = AgentDaemon(_wallet(), socket_path=sock_path, confirm=_ACCEPT, harden=False)
+    t = _start(daemon)
+    try:
+        assert AgentClient(sock_path).state() == "live"
+        assert AgentClient(sock_path).lock() is True
+        t.join(timeout=3)
+        assert daemon.locked is True
+    finally:
+        daemon.lock()
+        t.join(timeout=3)
+
+
+def test_trickling_client_cannot_postpone_idle_autolock(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Review finding: the recv timeout applied per recv(), so one byte just inside it,
+    # repeated, held the serial loop (and the auto-lock check) forever.
+    monkeypatch.setattr("pyrxd.agent.daemon._CONN_TIMEOUT_S", 0.4)
+    sock_path = tmp_path / "agent.sock"
+    daemon = AgentDaemon(
+        _wallet(), socket_path=sock_path, confirm=_ACCEPT, idle_timeout_s=0.5, poll_interval_s=30.0, harden=False
+    )
+    t = _start(daemon)
+    stop = threading.Event()
+
+    def _trickle() -> None:
+        # Reconnect whenever the daemon gives up on a connection, so the loop is
+        # never idle in accept() (poll_interval_s is 30 s): only the per-pass check
+        # between connections can fire the lock.
+        while not stop.is_set():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(str(sock_path))
+                    s.sendall(b"\x00\x00\x10\x00")  # header: a 4096-byte body follows
+                    while not stop.is_set():
+                        s.sendall(b" ")
+                        time.sleep(0.3)
+            except OSError:
+                time.sleep(0.02)
+
+    trickler = threading.Thread(target=_trickle, daemon=True)
+    trickler.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not daemon.locked:
+            time.sleep(0.05)
+        assert daemon.locked is True
+    finally:
+        stop.set()
+        trickler.join(timeout=3)
+        daemon.lock()
+        t.join(timeout=3)
+
+
+def test_recv_frame_deadline_allows_a_complete_frame() -> None:
+    # Honest path for the deadline: a frame that arrives in pieces inside it is read.
+    a, b = socket.socketpair()
+    try:
+        body = b'{"op":"status"}'
+        frame = len(body).to_bytes(4, "big") + body
+
+        def _send_in_pieces() -> None:
+            for i in range(0, len(frame), 5):
+                a.sendall(frame[i : i + 5])
+                time.sleep(0.02)
+
+        th = threading.Thread(target=_send_in_pieces, daemon=True)
+        th.start()
+        assert recv_frame(b, deadline=time.monotonic() + 3.0) == {"op": "status"}
+        th.join(timeout=3)
+    finally:
+        a.close()
+        b.close()
