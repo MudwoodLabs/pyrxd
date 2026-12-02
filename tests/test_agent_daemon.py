@@ -131,6 +131,26 @@ def test_recv_rejects_non_object_body() -> None:
         b.close()
 
 
+@pytest.mark.parametrize(
+    "body",
+    [b"[" * 200_000 + b"]" * 200_000, b'{"op":' + b"9" * 5000 + b"}", b"\xff\xfe"],
+    ids=["deeply-nested", "over-long-integer", "not-utf8"],
+)
+def test_recv_maps_every_bad_body_to_signer_error(body: bytes) -> None:
+    # json.loads raises RecursionError and a plain ValueError (int digit limit) as
+    # well as JSONDecodeError; each must come out as SignerError (#46 class).
+    a, b = socket.socketpair()
+    sender = threading.Thread(target=a.sendall, args=(len(body).to_bytes(4, "big") + body,), daemon=True)
+    sender.start()
+    try:
+        with pytest.raises(SignerError, match="malformed frame body"):
+            recv_frame(b)
+    finally:
+        sender.join(timeout=3)
+        a.close()
+        b.close()
+
+
 # ──────────────────────────── confirmation UI ──────────────────────────────────
 
 
@@ -527,6 +547,8 @@ def test_one_malformed_request_does_not_kill_the_daemon(tmp_path, case: str) -> 
     try:
         reply = _send_raw(sock_path, body)
         assert reply["ok"] is False and reply["kind"] == "error"
+        # Each known case is refused at its own site, not caught by the backstop.
+        assert not reply["error"].startswith("internal error"), reply
         assert daemon.locked is False
         assert AgentClient(sock_path).is_live() is True
         # Honest path on the same daemon: a good request still signs.
