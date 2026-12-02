@@ -767,7 +767,15 @@ def wallet_send(
             fix=f"pass a {ctx.network} address" + (" (starts with 1)" if ctx.network == "mainnet" else ""),
         )
 
-    if AgentClient(_agent_socket(ctx)).is_live():
+    agent_state = AgentClient(_agent_socket(ctx)).state()
+    if agent_state == "busy":
+        # Falling back to typing the mnemonic here would defeat the agent's purpose.
+        raise UserError(
+            "the signing agent is busy",
+            cause="it is waiting for a spend confirmation on its own terminal",
+            fix="answer that prompt, then run the send again",
+        )
+    if agent_state == "live":
         result = _send_via_agent(ctx, to_address, amount, fee_rate, allow_overpay=allow_overpay)
     else:
         result = _send_in_process(ctx, to_address, amount, fee_rate, passphrase, allow_overpay=allow_overpay)
