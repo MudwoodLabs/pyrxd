@@ -175,6 +175,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`AgentClient.state()` and `SignerBusyError`.** `state()` reports `live`, `busy` or `absent`.
+  `busy` is an agent that accepted the connection but did not answer in time, which is what a
+  running agent looks like while it waits for a person to confirm another spend. `pyrxd agent
+  status` reports the state, and its JSON gains a `state` field. `AgentClient.lock()` now returns
+  whether the agent confirmed the lock, and raises `SignerBusyError` when it did not answer.
+
 - **`pyrxd swap build-eth-refund`: sign the taker's refund of an ETH or ERC-20 counter leg, and
   print it (#818).** For a swap whose resume was refused, there was no command for the ETH leg's
   refund. This one reads the contract from the swap record beside the recovery file, checks that
@@ -198,6 +204,31 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `CliContext.make_operator_pair` builds two clients pinned to two operators.
 
 ### Fixed
+
+- **The signing agent no longer loses a signed transaction when the person takes more than
+  2 seconds to confirm.** `AgentClient.sign` kept the connect timeout for the reply wait. The reply
+  wait for a sign is now unbounded; status, xpub and lock queries stay bounded, and a timeout or
+  reset after connecting is a typed `SignerUnavailableError` (or `SignerBusyError`), so
+  `AgentClient.is_live` no longer raises.
+- **One malformed request no longer stops the signing agent.** Bad hex in `unsigned_tx_hex` or
+  `source_tx_hex`, `Infinity` in a numeric field, a deeply nested JSON body and an over-long
+  integer literal each raised an error the daemon did not catch, which ended `serve_forever` and
+  locked the agent. Each is now a refusal, and any other unexpected error in one connection is
+  answered with its type name only.
+- **The signing agent's idle auto-lock fires under steady traffic.** It was checked only when
+  `accept()` timed out, so connections arriving more often than the poll interval (including ones
+  that never count as activity) kept the seed unlocked. It is now checked on every pass, and the
+  request read is a deadline for the whole frame, so a same-user client sending one byte at a time
+  cannot hold the loop either.
+- **`pyrxd agent lock` and `pyrxd wallet send` no longer treat a busy agent as absent.** `agent
+  lock` said "nothing to lock" while the agent still held the seed; it now fails with a busy
+  error. `wallet send` refuses to fall back to typing the mnemonic while the agent is busy.
+- **`mine()` refuses a `nonce_max` past the nonce width.** Above `2**(8*nonce_width)` the workers
+  died with `OverflowError` partway through the sweep.
+- **`SatoshisPerKilobyte.compute_fee` no longer rounds an exact fee up by one photon.** It
+  computed `ceil((size / 1000) * rate)` in floating point, so 280 bytes at 25 photons/kB came to
+  8 rather than 7. It now rounds up in exact arithmetic. The same float error made
+  `pyrxd.glyph.fees` report some sizes one byte too large. Some fees drop by one photon; none rise.
 
 - **`wait_for_confirmation` reads a fractional confirmation depth as zero.** A server's
   `{"confirmations": 1.5}` was floored to 1 and satisfied a threshold of 1, though
