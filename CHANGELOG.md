@@ -8,6 +8,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
+- **`AgentClient.lock()` returns `bool` and can raise.** It returned `None` and swallowed every
+  "unavailable" error. It now returns `True` once the agent confirms the lock and `False` when no
+  agent is reachable, raises `SignerBusyError` when the agent is running but does not answer (the
+  lock is not confirmed), and raises `SignerError` when the agent refuses. Code that relied on it
+  never raising must catch these.
 - **`ElectrumXClient.get_balance` (and `FailoverElectrumXClient.get_balance`) return
   `tuple[Photons, int]`, not `tuple[Photons, Photons]`; the unconfirmed value may be negative.**
   The Electrum protocol's `unconfirmed` is the mempool delta, negative while an unmined
@@ -176,10 +181,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - **`AgentClient.state()` and `SignerBusyError`.** `state()` reports `live`, `busy` or `absent`.
-  `busy` is an agent that accepted the connection but did not answer in time, which is what a
-  running agent looks like while it waits for a person to confirm another spend. `pyrxd agent
-  status` reports the state, and its JSON gains a `state` field. `AgentClient.lock()` now returns
-  whether the agent confirmed the lock, and raises `SignerBusyError` when it did not answer.
+  `busy` is an agent whose socket has a listener that does not answer in time (or whose queue is
+  full), which is what a running agent looks like while it waits for a person to confirm another
+  spend. `pyrxd agent status` reports the state, and its JSON gains a `state` field.
 
 - **`pyrxd swap build-eth-refund`: sign the taker's refund of an ETH or ERC-20 counter leg, and
   print it (#818).** For a swap whose resume was refused, there was no command for the ETH leg's
@@ -228,7 +232,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`SatoshisPerKilobyte.compute_fee` no longer rounds an exact fee up by one photon.** It
   computed `ceil((size / 1000) * rate)` in floating point, so 280 bytes at 25 photons/kB came to
   8 rather than 7. It now rounds up in exact arithmetic. The same float error made
-  `pyrxd.glyph.fees` report some sizes one byte too large. Some fees drop by one photon; none rise.
+  `pyrxd.glyph.fees` report some sizes one byte too large. Over sizes 1 to 100,000 bytes at
+  integer rates 1, 10, 25, 100, 1,000, 10,000 and 100,000 per kB, 15,189 fees drop by one photon
+  and none rise (every caller in pyrxd passes an integer rate). A float rate is read by its
+  decimal value, so 0.1 per kB is exactly 1/10.
 
 - **`wait_for_confirmation` reads a fractional confirmation depth as zero.** A server's
   `{"confirmations": 1.5}` was floored to 1 and satisfied a threshold of 1, though

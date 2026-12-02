@@ -22,7 +22,7 @@ import signal
 
 import click
 
-from ..agent import AgentClient, AgentDaemon, SignerBusyError, TtyConfirmer, agent_socket_path
+from ..agent import AgentClient, AgentDaemon, SignerBusyError, SignerError, TtyConfirmer, agent_socket_path
 from ..agent.daemon import DEFAULT_IDLE_TIMEOUT_S
 from ..agent.hygiene import harden_process
 from ..hd.wallet import HdWallet
@@ -76,10 +76,16 @@ def agent_lock(ctx: CliContext) -> None:
     except SignerBusyError as exc:
         # The agent is running (it accepted) but is waiting on a confirmation at its
         # own terminal. Never report this as "nothing to lock": the seed may be held.
+        # The request may still be queued and take effect once that prompt is answered,
+        # but nothing confirmed it, so say so rather than claim either outcome.
         raise UserError(
             "the signing agent is busy and did not confirm the lock",
             cause="it is waiting for a spend confirmation on its own terminal",
-            fix="answer that prompt (or press Ctrl-C there to lock), then run `pyrxd agent lock` again",
+            fix="answer that prompt (or press Ctrl-C there to lock), then check with `pyrxd agent status`",
+        ) from exc
+    except SignerError as exc:
+        raise UserError(
+            "the signing agent refused the lock request", cause=str(exc), fix="check with `pyrxd agent status`"
         ) from exc
     if not locked:
         click.echo("no agent running (nothing to lock)")

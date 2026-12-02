@@ -60,3 +60,13 @@ def test_float_rate_is_still_exact() -> None:
     tx = _tx_with_output_script(262)
     size = _size(tx)
     assert SatoshisPerKilobyte(2.5).compute_fee(tx) == math.ceil(size * 5 / 2000)
+
+
+def test_float_rate_is_read_as_its_decimal_value() -> None:
+    # Review finding: Fraction(0.1) is the binary value, slightly above 1/10, so an
+    # exact fee such as 10000 bytes at 0.1 per kB (= 1) rounded up to 2.
+    tx = _tx_with_output_script(9979)
+    size = _size(tx)
+    assert size == 10000
+    assert SatoshisPerKilobyte(0.1).compute_fee(tx) == 1
+    assert SatoshisPerKilobyte(1.1).compute_fee(tx) == 11

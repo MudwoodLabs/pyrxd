@@ -762,3 +762,32 @@ def test_recv_frame_deadline_allows_a_complete_frame() -> None:
     finally:
         a.close()
         b.close()
+
+
+def test_busy_agent_stays_busy_once_its_listen_queue_is_full(tmp_path) -> None:
+    # Re-review finding: each timed-out probe stays in the parked daemon's listen
+    # queue; once it was full, connect() failed with EAGAIN and state() said
+    # "absent", so `agent lock` reported "nothing to lock" again.
+    sock_path = tmp_path / "agent.sock"
+    daemon, t, confirm, signer = _start_busy_daemon(sock_path)
+    try:
+        states = [AgentClient(sock_path, connect_timeout_s=0.1).state() for _ in range(16)]
+        assert states == ["busy"] * 16
+        with pytest.raises(SignerBusyError):
+            AgentClient(sock_path, connect_timeout_s=0.1).lock()
+    finally:
+        confirm.release.set()
+        signer.join(timeout=5)
+        daemon.lock()
+        t.join(timeout=3)
+
+
+def test_dead_listener_reads_absent_not_busy(tmp_path) -> None:
+    # Honest path: a stale socket file whose daemon is gone is "absent".
+    sock_path = tmp_path / "agent.sock"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(str(sock_path))
+    s.close()  # file remains, nobody listens: ECONNREFUSED
+    assert sock_path.exists()
+    assert AgentClient(sock_path).state() == "absent"
+    assert AgentClient(sock_path).lock() is False

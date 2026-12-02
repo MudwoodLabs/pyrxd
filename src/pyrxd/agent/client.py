@@ -94,6 +94,12 @@ class AgentClient:
         sock.settimeout(self._timeout)
         try:
             sock.connect(str(self._socket_path))
+        except (BlockingIOError, TimeoutError) as exc:
+            # A full listen queue (EAGAIN) or a connect that does not complete means a
+            # listener exists but is not accepting: the serial daemon is parked on a
+            # confirmation. A dead listener gives ECONNREFUSED/ENOENT, handled below.
+            sock.close()
+            raise SignerBusyError(f"signing agent at {self._socket_path} is not accepting connections: {exc}") from exc
         except OSError as exc:
             sock.close()
             raise SignerUnavailableError(f"signing agent not reachable at {self._socket_path}: {exc}") from exc

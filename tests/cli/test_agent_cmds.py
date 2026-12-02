@@ -160,3 +160,18 @@ def test_lock_on_a_busy_agent_says_busy_not_nothing_to_lock(runner: CliRunner, t
         signer.join(timeout=5)
         daemon.lock()
         t.join(timeout=3)
+
+
+def test_lock_refused_by_the_agent_is_a_user_error_not_a_crash(runner: CliRunner, tmp_path: Path, monkeypatch) -> None:
+    # Re-review finding: a non-ok lock reply raised SignerError out of `agent lock`
+    # and surfaced as "unexpected failure".
+    from pyrxd.agent import AgentClient, SignerError
+
+    def _refuse(self):
+        raise SignerError("agent is locked")
+
+    monkeypatch.setattr(AgentClient, "lock", _refuse)
+    result = runner.invoke(cli, ["--wallet", str(tmp_path / "wallet.dat"), "agent", "lock"])
+    assert result.exit_code != 0
+    assert "refused the lock request" in result.output
+    assert "unexpected" not in result.output.lower()
