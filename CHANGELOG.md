@@ -181,8 +181,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - **`AgentClient.state()` and `SignerBusyError`.** `state()` reports `live`, `busy` or `absent`.
-  `busy` is an agent whose socket has a listener that does not answer in time (or whose queue is
-  full), which is what a running agent looks like while it waits for a person to confirm another
+  `busy` is an agent whose socket has a listener that does not answer in time (or, on Linux, whose
+  queue is full; macOS refuses that connection like a dead listener, so it reads `absent`), which is what a running agent looks like while it waits for a person to confirm another
   spend. `pyrxd agent status` reports the state, and its JSON gains a `state` field.
 
 - **`pyrxd swap build-eth-refund`: sign the taker's refund of an ETH or ERC-20 counter leg, and

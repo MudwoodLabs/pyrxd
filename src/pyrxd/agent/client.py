@@ -38,10 +38,11 @@ class AgentClient:
     def state(self) -> Literal["live", "busy", "absent"]:
         """Probe the agent without raising.
 
-        ``live``: it answered a status query. ``busy``: it accepted the connection
-        but did not answer within the timeout, which is what a running agent looks
-        like while it waits for a person to confirm another spend; it may still
-        hold the unlocked seed. ``absent``: no socket, a refused connect, a dropped
+        ``live``: it answered a status query. ``busy``: a listener did not answer
+        within the timeout, or (on Linux) its listen queue was full, which is what a
+        running agent looks like while it waits for a person to confirm another
+        spend; it may still hold the unlocked seed. On macOS a full queue refuses
+        the connection like a dead listener does, so it reads ``absent``. ``absent``: no socket, a refused connect, a dropped
         connection, or a non-ok answer.
         """
         try:
@@ -75,8 +76,9 @@ class AgentClient:
         """Ask the agent to lock (zeroize + shut down).
 
         Returns True once the agent confirms the lock, False if no agent is
-        reachable (nothing to lock). Raises :class:`SignerBusyError` if the agent
-        accepted but did not answer, so the lock is NOT confirmed.
+        reachable (nothing to lock). Raises :class:`SignerBusyError` if the agent is
+        running but did not answer (see :meth:`state`), so the lock is NOT confirmed,
+        and :class:`SignerError` if the agent refused.
         """
         try:
             resp = self._roundtrip({"op": "lock"})
@@ -95,9 +97,11 @@ class AgentClient:
         try:
             sock.connect(str(self._socket_path))
         except (BlockingIOError, TimeoutError) as exc:
-            # A full listen queue (EAGAIN) or a connect that does not complete means a
-            # listener exists but is not accepting: the serial daemon is parked on a
-            # confirmation. A dead listener gives ECONNREFUSED/ENOENT, handled below.
+            # A full listen queue means a listener exists but is not accepting: the
+            # serial daemon is parked on a confirmation. Linux reports it as EAGAIN on
+            # a socket with a timeout. macOS reports ECONNREFUSED (from XNU source, not
+            # run here), which cannot be told apart from a dead listener and falls
+            # through to "unavailable" below.
             sock.close()
             raise SignerBusyError(f"signing agent at {self._socket_path} is not accepting connections: {exc}") from exc
         except OSError as exc:

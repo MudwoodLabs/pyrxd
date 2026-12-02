@@ -76,8 +76,9 @@ def agent_lock(ctx: CliContext) -> None:
     except SignerBusyError as exc:
         # The agent is running (it accepted) but is waiting on a confirmation at its
         # own terminal. Never report this as "nothing to lock": the seed may be held.
-        # The request may still be queued and take effect once that prompt is answered,
-        # but nothing confirmed it, so say so rather than claim either outcome.
+        # If the connect succeeded, the request is queued and may take effect once that
+        # prompt is answered; if the queue was full it was never sent. Nothing confirmed
+        # either, so say so rather than claim an outcome.
         raise UserError(
             "the signing agent is busy and did not confirm the lock",
             cause="it is waiting for a spend confirmation on its own terminal",
