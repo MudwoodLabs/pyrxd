@@ -70,6 +70,10 @@ def _params(
 # ---------------------------------------------------------------------------
 
 
+class _PastValidation(Exception):
+    """Raised in place of spawning workers, once mine() has validated its params."""
+
+
 class TestMineArgValidation:
     def test_bad_nonce_width(self):
         with pytest.raises(ValueError, match="nonce_width must be 4 or 8"):
@@ -87,26 +91,29 @@ class TestMineArgValidation:
         with pytest.raises(ValueError, match="n_workers must be"):
             mine(_params(n_workers=0))
 
-    @pytest.mark.parametrize("nonce_width", [4, 8])
-    def test_nonce_max_past_nonce_width_is_refused(self, nonce_width):
-        # Past 2**(8*width) a worker's n.to_bytes(width) raises OverflowError and
-        # the worker dies mid-sweep. mine() must refuse the bound up front.
-        with pytest.raises(ValueError, match="nonce_max must be ≤"):
-            mine(_params(nonce_width=nonce_width, nonce_max=2 ** (nonce_width * 8) + 1))
-
-    @pytest.mark.parametrize("nonce_width", [4, 8])
-    def test_nonce_max_equal_to_nonce_space_is_accepted(self, nonce_width, monkeypatch):
-        # Honest path: the full space (what the CLI passes) passes validation. Stop
-        # at the spawn context so no worker grinds 2**32 or 2**64 nonces.
+    @staticmethod
+    def _stop_before_spawn(monkeypatch):
+        """Make mine() raise _PastValidation the moment validation passes, so
+        neither test can start workers that grind 2**32 or 2**64 nonces."""
         import pyrxd.contrib.miner.parallel as parallel_mod
-
-        class _PastValidation(Exception):
-            pass
 
         def _stop(_method):
             raise _PastValidation
 
         monkeypatch.setattr(parallel_mod.mp, "get_context", _stop)
+
+    @pytest.mark.parametrize("nonce_width", [4, 8])
+    def test_nonce_max_past_nonce_width_is_refused(self, nonce_width, monkeypatch):
+        # Past 2**(8*width) a worker's n.to_bytes(width) raises OverflowError and
+        # the worker dies mid-sweep. mine() must refuse the bound up front.
+        self._stop_before_spawn(monkeypatch)
+        with pytest.raises(ValueError, match="nonce_max must be ≤"):
+            mine(_params(nonce_width=nonce_width, nonce_max=2 ** (nonce_width * 8) + 1))
+
+    @pytest.mark.parametrize("nonce_width", [4, 8])
+    def test_nonce_max_equal_to_nonce_space_is_accepted(self, nonce_width, monkeypatch):
+        # Honest path: the full space (what the CLI passes) passes validation.
+        self._stop_before_spawn(monkeypatch)
         with pytest.raises(_PastValidation):
             mine(_params(nonce_width=nonce_width, nonce_max=2 ** (nonce_width * 8)))
 
