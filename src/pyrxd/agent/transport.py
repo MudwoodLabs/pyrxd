@@ -43,8 +43,11 @@ def recv_frame(sock: socket.socket) -> dict:
     body = _recv_exact(sock, length)
     try:
         obj = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SignerError(f"malformed frame body: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers UnicodeDecodeError, JSONDecodeError and the int-digit
+        # limit on an over-long integer literal; RecursionError a deeply nested body.
+        # Both are hostile-peer input and must fail as SignerError, not escape (#46).
+        raise SignerError(f"malformed frame body: {type(exc).__name__}") from exc
     if not isinstance(obj, dict):
         raise SignerError("frame body must be a JSON object")
     return obj

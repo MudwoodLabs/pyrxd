@@ -35,7 +35,11 @@ class AgentClient:
         self._timeout = connect_timeout_s
 
     def is_live(self) -> bool:
-        """True iff an agent answers a status query on the socket (never raises)."""
+        """True iff an agent answers a status query on the socket (never raises).
+
+        A daemon that accepts but does not answer within the timeout (for example
+        one blocked on a human confirming another spend) is reported as not live.
+        """
         try:
             resp = self._roundtrip({"op": "status"})
         except (SignerUnavailableError, SignerError):
@@ -48,7 +52,9 @@ class AgentClient:
 
     def sign(self, request: SigningRequest) -> SignedResult:
         """Send a signing request; return the signed tx or raise the typed error."""
-        resp = self._roundtrip({"op": "sign", "request": request.to_dict()})
+        # The daemon answers only after a human approves the spend on its own tty,
+        # so the reply wait must not inherit the 2 s connect bound (#45).
+        resp = self._roundtrip({"op": "sign", "request": request.to_dict()}, wait_for_human=True)
         return SignedResult.from_dict(self._unwrap(resp))
 
     def lock(self) -> None:
@@ -70,11 +76,26 @@ class AgentClient:
             raise SignerUnavailableError(f"signing agent not reachable at {self._socket_path}: {exc}") from exc
         return sock
 
-    def _roundtrip(self, request: dict) -> dict:
+    def _roundtrip(self, request: dict, *, wait_for_human: bool = False) -> dict:
+        """One request/response exchange.
+
+        ``connect_timeout_s`` always bounds the connect. It also bounds the reply
+        wait for the quick ops (status, xpub, lock), so a busy daemon cannot hang
+        ``is_live``. With ``wait_for_human`` the reply wait is unbounded: a sign
+        reply comes only after the person at the daemon's terminal answers.
+
+        A timeout or reset after connecting means the agent did not answer, so it
+        is raised as :class:`SignerUnavailableError`, never as a bare ``OSError``.
+        No signed transaction has been returned at that point.
+        """
         sock = self._connect()
         try:
+            if wait_for_human:
+                sock.settimeout(None)
             send_frame(sock, request)
             return recv_frame(sock)
+        except OSError as exc:
+            raise SignerUnavailableError(f"signing agent at {self._socket_path} did not answer: {exc}") from exc
         finally:
             sock.close()
 

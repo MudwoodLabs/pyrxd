@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 from ..fee_model import FeeModel
 
@@ -68,6 +69,9 @@ class SatoshisPerKilobyte(FeeModel):
 
         size += 4  # lock time
 
-        # We'll use math.ceil to ensure the miners get the extra satoshi.
-        fee = math.ceil((size / 1000) * self.value)
+        # Round up so the miner gets the extra photon, but in exact arithmetic:
+        # the float form (size / 1000) * value rounded an exact fee up by one
+        # (280 bytes at 25 per kB is 7, which the float made 7.000000000000001,
+        # so ceil gave 8). Fraction(value) is exact for an int or a float value.
+        fee = math.ceil(Fraction(size) * Fraction(self.value) / 1000)
         return fee

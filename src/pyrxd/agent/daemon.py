@@ -101,16 +101,21 @@ class AgentDaemon:
             self._hardening = harden_process().as_dict()
         try:
             while not self._locked:
+                # Checked on every pass, not only when accept() times out: a steady
+                # stream of connections (even unauthorized or malformed ones, which
+                # never count as activity) would otherwise keep accept() returning
+                # and hold the seed unlocked past the idle window.
+                if self._should_autolock(self._clock()):
+                    self.lock()
+                    break
                 try:
                     conn, _ = self._sock.accept()
                 except TimeoutError:
-                    if self._should_autolock(self._clock()):
-                        self.lock()
                     continue
                 except OSError:
                     break  # socket closed under us (lock() / shutdown)
                 with conn:
-                    self._serve_conn(conn)
+                    self._serve_conn_guarded(conn)
         finally:
             # Backstop: ANY exit from the loop (break, exception, return) scrubs the
             # seed + drops the key, not just the lock-op/idle paths (security-panel H2).
@@ -176,6 +181,19 @@ class AgentDaemon:
 
     # ---- request handling ------------------------------------------------
 
+    def _serve_conn_guarded(self, conn: socket.socket) -> None:
+        """Serve one connection; an unexpected error answers that peer, not the loop.
+
+        Backstop for #46: one malformed request used to raise an exception nothing
+        caught, which ended ``serve_forever``. No signature is returned on this path.
+        The reply names only the exception type, because its message could carry
+        data from the signing internals.
+        """
+        try:
+            self._serve_conn(conn)
+        except Exception as exc:  # deliberate backstop, see docstring
+            self._safe_send(conn, {"ok": False, "kind": "error", "error": f"internal error ({type(exc).__name__})"})
+
     def _serve_conn(self, conn: socket.socket) -> None:
         uid = self._read_peer_uid(conn)
         if uid is None or not self._peer_authorized(uid):
@@ -218,7 +236,8 @@ class AgentDaemon:
     def _handle_sign(self, req: dict) -> dict:
         try:
             request = SigningRequest.from_dict(req["request"])
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            # OverflowError: int() of a JSON Infinity in a numeric field (#46 class).
             return {"ok": False, "kind": "error", "error": f"bad signing request: {exc}"}
         try:
             result = self._signer.sign(request, confirm=self._confirm)

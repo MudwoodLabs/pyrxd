@@ -408,3 +408,208 @@ def test_concurrent_clients_all_get_valid_responses(tmp_path) -> None:
     finally:
         daemon.lock()
         t.join(timeout=3)
+
+
+# ─────────────── bug report 2026-12 (#45, #46, is_live, idle auto-lock) ───────────────
+
+
+def _send_raw(sock_path, body: bytes, *, timeout: float = 5.0) -> dict:
+    """Send one hand-built frame body (bypassing send_frame) and read the reply."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(str(sock_path))
+        s.sendall(len(body).to_bytes(4, "big") + body)
+        return recv_frame(s)
+
+
+def test_sign_waits_for_a_confirmation_slower_than_the_connect_timeout(tmp_path) -> None:
+    # #45: the connect timeout used to stay on the socket and bound the reply wait,
+    # so a human taking longer than it to approve lost the signed transaction.
+    def _slow_accept(_summary: SpendSummary) -> bool:
+        time.sleep(0.8)
+        return True
+
+    sock_path = tmp_path / "agent.sock"
+    daemon = AgentDaemon(_wallet(), socket_path=sock_path, confirm=_slow_accept, harden=False)
+    t = _start(daemon)
+    try:
+        result = AgentClient(sock_path, connect_timeout_s=0.2).sign(_signing_request(_wallet()))
+        assert Transaction.from_hex(bytes.fromhex(result.signed_tx_hex)) is not None
+    finally:
+        daemon.lock()
+        t.join(timeout=3)
+
+
+def test_quick_ops_stay_bounded_by_the_timeout(tmp_path) -> None:
+    # The other half of #45: status/xpub must NOT wait forever on a daemon that
+    # accepted but is busy, and is_live must say False rather than raise.
+    sock_path = tmp_path / "busy.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(str(sock_path))
+        srv.listen(4)  # connects queue in the backlog; nobody ever answers
+        client = AgentClient(sock_path, connect_timeout_s=0.2)
+        started = time.monotonic()
+        assert client.is_live() is False
+        with pytest.raises(SignerUnavailableError):
+            client.account_xpub()
+        assert time.monotonic() - started < 3.0
+
+
+def test_is_live_is_false_not_raising_when_peer_hangs_up_mid_reply(tmp_path) -> None:
+    sock_path = tmp_path / "hangup.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(str(sock_path))
+        srv.listen(1)
+
+        def _accept_and_drop() -> None:
+            conn, _ = srv.accept()
+            conn.recv(65536)
+            conn.sendall(b"\x00\x00")  # half a length header, then close
+            conn.close()
+
+        th = threading.Thread(target=_accept_and_drop, daemon=True)
+        th.start()
+        assert AgentClient(sock_path, connect_timeout_s=1.0).is_live() is False
+        th.join(timeout=3)
+
+
+def test_signer_rejects_bad_hex_with_signer_error() -> None:
+    # #46 site fix: bytes.fromhex used to raise a bare ValueError.
+    from pyrxd.agent.signer import AgentSigner
+
+    good = _signing_request(_wallet())
+    bad_unsigned = SigningRequest(unsigned_tx_hex="abc", inputs=good.inputs)
+    with pytest.raises(SignerError, match="unsigned_tx_hex is not valid hex"):
+        AgentSigner(_wallet()).sign(bad_unsigned, confirm=_ACCEPT)
+
+    from dataclasses import replace
+
+    bad_source = SigningRequest(
+        unsigned_tx_hex=good.unsigned_tx_hex,
+        inputs=(replace(good.inputs[0], source_tx_hex="zz"),),
+        change_claims=good.change_claims,
+    )
+    with pytest.raises(SignerError, match="source_tx_hex is not valid hex"):
+        AgentSigner(_wallet()).sign(bad_source, confirm=_ACCEPT)
+
+
+def _hostile_bodies() -> dict[str, bytes]:
+    good = _signing_request(_wallet()).to_dict()
+    bad_unsigned = dict(good, unsigned_tx_hex="abc")
+    bad_source = dict(good, inputs=[dict(good["inputs"][0], source_tx_hex="zz")])
+    import json
+
+    return {
+        "unsigned_tx_hex not hex": json.dumps({"op": "sign", "request": bad_unsigned}).encode(),
+        "source_tx_hex not hex": json.dumps({"op": "sign", "request": bad_source}).encode(),
+        # json.loads accepts Infinity; int(inf) raises OverflowError.
+        "Infinity input_index": json.dumps({"op": "sign", "request": good})
+        .replace('"input_index":0', '"input_index":Infinity')
+        .replace('"input_index": 0', '"input_index": Infinity')
+        .encode(),
+        # RecursionError inside json.loads.
+        "deeply nested body": b"[" * 200_000 + b"]" * 200_000,
+        # Plain ValueError (int digit limit), not JSONDecodeError.
+        "over-long integer": b'{"op":' + b"9" * 5000 + b"}",
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_hostile_bodies()))
+def test_one_malformed_request_does_not_kill_the_daemon(tmp_path, case: str) -> None:
+    # #46 and its class: any request that raised outside SignerError ended
+    # serve_forever, wiping the wallet and exiting the agent.
+    body = _hostile_bodies()[case]
+    if case == "Infinity input_index":
+        assert b"Infinity" in body  # the substitution must have happened
+    sock_path = tmp_path / "agent.sock"
+    daemon = AgentDaemon(_wallet(), socket_path=sock_path, confirm=_ACCEPT, harden=False)
+    t = _start(daemon)
+    try:
+        reply = _send_raw(sock_path, body)
+        assert reply["ok"] is False and reply["kind"] == "error"
+        assert daemon.locked is False
+        assert AgentClient(sock_path).is_live() is True
+        # Honest path on the same daemon: a good request still signs.
+        assert AgentClient(sock_path).sign(_signing_request(_wallet())).signed_tx_hex
+    finally:
+        daemon.lock()
+        t.join(timeout=3)
+
+
+def test_unexpected_error_is_answered_and_its_message_is_not_echoed(tmp_path, monkeypatch) -> None:
+    # Backstop: an exception type no site fix anticipated still must not end the
+    # loop, and its message (which could carry signing internals) is not sent back.
+    from pyrxd.agent.signer import AgentSigner
+
+    def _boom(self, request, *, confirm):
+        raise RuntimeError("SECRET-INTERNAL-DETAIL")
+
+    monkeypatch.setattr(AgentSigner, "sign", _boom)
+    sock_path = tmp_path / "agent.sock"
+    daemon = AgentDaemon(_wallet(), socket_path=sock_path, confirm=_ACCEPT, harden=False)
+    t = _start(daemon)
+    try:
+        import json
+
+        reply = _send_raw(
+            sock_path, json.dumps({"op": "sign", "request": _signing_request(_wallet()).to_dict()}).encode()
+        )
+        assert reply == {"ok": False, "kind": "error", "error": "internal error (RuntimeError)"}
+        assert daemon.locked is False
+        assert AgentClient(sock_path).is_live() is True
+    finally:
+        daemon.lock()
+        t.join(timeout=3)
+
+
+def test_idle_autolock_fires_under_a_steady_stream_of_non_activity(tmp_path) -> None:
+    # The auto-lock was evaluated only when accept() timed out, so connections
+    # arriving faster than the poll interval kept the seed unlocked forever, even
+    # though malformed (or unauthorized) connections never count as activity.
+    sock_path = tmp_path / "agent.sock"
+    daemon = AgentDaemon(
+        _wallet(), socket_path=sock_path, confirm=_ACCEPT, idle_timeout_s=0.5, poll_interval_s=30.0, harden=False
+    )
+    t = _start(daemon)
+    stop = threading.Event()
+
+    def _hammer() -> None:
+        while not stop.is_set():
+            try:
+                _send_raw(sock_path, b"not json", timeout=1.0)
+            except (OSError, SignerError):
+                pass
+            time.sleep(0.02)
+
+    hammer = threading.Thread(target=_hammer, daemon=True)
+    hammer.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not daemon.locked:
+            time.sleep(0.05)
+        assert daemon.locked is True
+    finally:
+        stop.set()
+        hammer.join(timeout=3)
+        daemon.lock()
+        t.join(timeout=3)
+
+
+def test_real_activity_still_holds_the_agent_unlocked(tmp_path) -> None:
+    # Honest path for the auto-lock fix: authorized requests inside the window are
+    # activity, so the agent stays unlocked while they keep arriving.
+    sock_path = tmp_path / "agent.sock"
+    daemon = AgentDaemon(
+        _wallet(), socket_path=sock_path, confirm=_ACCEPT, idle_timeout_s=0.6, poll_interval_s=0.05, harden=False
+    )
+    t = _start(daemon)
+    try:
+        client = AgentClient(sock_path)
+        end = time.monotonic() + 1.5
+        while time.monotonic() < end:
+            assert client.is_live() is True
+            time.sleep(0.1)
+        assert daemon.locked is False
+    finally:
+        daemon.lock()
+        t.join(timeout=3)
