@@ -11,13 +11,16 @@ the requesting process cannot drive — the daemon's own controlling terminal
 does the I/O. If there is no controlling tty (a detached daemon with nowhere to
 ask), confirmation FAILS CLOSED — the spend is declined, never auto-approved.
 
-What this does NOT cover: a same-uid process that opens the agent's own terminal device
-(``/dev/pts/N``) can write to it, so it can redraw the summary above a genuine code, and can read
-what the person types there. It cannot type into it (no ``TIOCSTI`` on a terminal that is not its
-own). So the prompt stops a requester from approving its own spend, and the per-prompt code stops a
-stale or in-flight answer from approving another; neither guarantees the person saw the true
-summary when such a process can reach the terminal. A same-uid process that can ptrace the agent
-reads the seed directly (see :mod:`pyrxd.agent.hygiene`).
+What this does NOT cover. The prompt keeps a requester from approving its own spend through the
+agent's socket; it is not a boundary against a same-uid process that can reach the agent's
+terminal itself. Such a process can open the terminal device (``/dev/pts/N``) to write to it,
+redrawing the summary above a genuine code, and to read what the person types there. Where the
+terminal is driven by something that same user controls (tmux, screen, an X11 terminal
+emulator), it can also read the code off the screen and type it, approving its own spend. A
+process in the agent's own session can inject keystrokes with ``TIOCSTI`` where the kernel still
+allows it (``dev.tty.legacy_tiocsti``). The per-prompt code stops a stale or in-flight answer from
+approving another spend; it does not authenticate the person. A same-uid process that can ptrace
+the agent reads the seed directly (see :mod:`pyrxd.agent.hygiene`).
 """
 
 from __future__ import annotations

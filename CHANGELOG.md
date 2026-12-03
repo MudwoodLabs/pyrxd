@@ -187,6 +187,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   declined prompt could approve the next spend: input left in the terminal, or still in flight
   over ssh or held by Ctrl-S when the next prompt appeared. Input typed before the prompt is
   written is also discarded, but only the code closes the in-flight case.
+  The code does not authenticate the person: a program running as the same user that can reach the
+  agent's terminal (for example through tmux) can still read it and approve; the signing-agent
+  how-to now says so.
 - **Ten hex validators refuse whitespace.** They checked a string's length and then that
   `bytes.fromhex` accepted it, but `fromhex` skips whitespace, so a 64-character string holding
   spaces passed and named a shorter value. `BtcOutpoint`, `FeeInput`, the covenant outpoint of

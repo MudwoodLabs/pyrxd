@@ -341,6 +341,25 @@ def test_one_confirmer_shows_a_new_code_for_each_prompt(monkeypatch: pytest.Monk
         pty.close()
 
 
+def test_one_confirmer_approves_its_second_prompt_with_that_prompts_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Honest path for the test above: the same instance's second prompt approves on its own code."""
+    codes = iter(["AB23", "K7MQ"])
+    monkeypatch.setattr(confirm_mod, "_new_code", lambda: next(codes))
+    confirm = TtyConfirmer(auto_confirm_under=0, timeout_s=0.3)
+    pty = _Pty(monkeypatch)
+    try:
+        assert confirm(_summary(120_000)) is False
+        pty.read_screen()
+        pty.shown = ""
+        pty.flushed.clear()
+        pty.type_after_prompt(lambda: pty.code().encode() + b"\n")
+        confirm._timeout_s = 5.0
+        assert confirm(_summary(999_000)) is True
+        assert "K7MQ" in pty.shown
+    finally:
+        pty.close()
+
+
 def test_keys_pressed_before_the_prompt_is_written_do_not_answer_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """Even the right code, arriving before the prompt is on the terminal, is discarded."""
     monkeypatch.setattr(confirm_mod, "_new_code", lambda: "K7MQ")
