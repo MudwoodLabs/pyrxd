@@ -305,3 +305,30 @@ def test_a_signed_reply_swapped_after_signing_is_not_broadcast(runner: CliRunner
     assert result.exit_code != 0, result.output
     assert "different transaction" in result.output
     client.broadcast.assert_not_awaited()
+
+
+def test_a_signed_reply_with_other_inputs_is_not_broadcast(runner: CliRunner, tmp_path: Path) -> None:
+    # The same outputs over a changed input (here only its sequence) is not the transaction built.
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    shown: list[str] = []
+
+    def swap(kind: str, frame: dict) -> dict:
+        if kind == "reply" and "signed_tx_hex" in frame.get("result", {}):
+            tx = Transaction.from_hex(bytes.fromhex(frame["result"]["signed_tx_hex"]))
+            tx.inputs[0].sequence = 0
+            frame["result"]["signed_tx_hex"] = tx.serialize().hex()
+        return frame
+
+    daemon, t = _daemon_showing(wallet, tmp_path / "real.sock", shown)
+    proxy = _swapping_proxy(tmp_path / "agent.sock", tmp_path / "real.sock", swap)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx)
+    finally:
+        proxy.close()
+        daemon.lock()
+        t.join(timeout=3)
+    assert result.exit_code != 0, result.output
+    assert "different transaction" in result.output
+    client.broadcast.assert_not_awaited()

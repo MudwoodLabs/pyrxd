@@ -853,7 +853,7 @@ def _signed_matches_built(signed_tx_hex: str, built: Transaction) -> bytes:
         signed = Transaction.from_hex(raw)
     except (TypeError, ValueError):
         signed = None
-    if signed is None or signed.serialize() != raw or _unsigned_form(signed) != _unsigned_form(built):
+    if signed is None or _unsigned_form(signed) != _unsigned_form(built):
         raise UserError(
             "the agent returned a different transaction from the one this command built",
             cause="its inputs or outputs do not match the send you asked for; it was NOT broadcast",

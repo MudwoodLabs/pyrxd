@@ -676,6 +676,23 @@ def _run_background_scenario(timeout_s: float, fg_after: float) -> tuple[int, fl
     return int(code), float(elapsed), screen
 
 
+def test_the_answer_is_not_read_while_the_agent_is_in_the_background(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read from the background stops the process (SIGTTIN), so the read loop must not read while
+    another process group holds the terminal, even with a line waiting. Here the terminal is never
+    handed back, so the line stays unread and the wait ends at its deadline."""
+    master, slave = os.openpty()
+    try:
+        os.write(master, b"ABCD\n")
+        monkeypatch.setattr(confirm_mod, "_is_foreground", lambda _tty: False)
+        with open(slave, closefd=False) as tty:
+            assert confirm_mod._read_answer(tty, 0.5) is None
+            monkeypatch.setattr(confirm_mod, "_is_foreground", lambda _tty: True)
+            assert confirm_mod._read_answer(tty, 2.0) == "abcd"  # the pair: in the foreground it is read
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
 def test_a_background_agent_is_not_stopped_and_declines_at_its_deadline() -> None:
     """Started with `&` and never brought back: the confirmer used to flush the terminal's input
     from the background, the kernel stopped it (SIGTTOU), and it stayed stopped past its deadline
