@@ -122,9 +122,9 @@ def _confirm_timeout(idle_timeout: float) -> float:
     default=0,
     show_default=True,
     metavar="PHOTONS",
-    help="Skip the confirmation prompt for spends that cost the wallet at most this much "
-    "(external payees plus the network fee). 0 = always confirm. Spends above the threshold "
-    "ALWAYS require approval.",
+    help="Skip the confirmation prompt for each spend that costs the wallet at most this much "
+    "(external payees plus the network fee). Per spend, not a total. 0 = always confirm. Spends "
+    "above the threshold ALWAYS require the typed approval code.",
 )
 @click.option("--passphrase/--no-passphrase", default=False, help="Prompt for a BIP39 passphrase.")
 @click.pass_obj
@@ -141,6 +141,14 @@ def agent_unlock(ctx: CliContext, idle_timeout: float, auto_confirm_under: int, 
             f"no wallet at {ctx.wallet_path}",
             cause="the file does not exist",
             fix="run `pyrxd wallet new` to create one, or pass --wallet PATH",
+        )
+    if not math.isfinite(idle_timeout):
+        # click's float type takes `nan` and `inf`; with either the idle check is never true and the
+        # agent never auto-locks (release Mythos A-8). Refused before the mnemonic is asked for.
+        raise UserError(
+            "--idle-timeout must be a finite number of seconds",
+            cause=f"got {idle_timeout!r}, which would never auto-lock",
+            fix="pass a number of seconds, for example --idle-timeout 900",
         )
     # Harden BEFORE the mnemonic exists in this process, not after.
     #
@@ -187,7 +195,8 @@ def agent_unlock(ctx: CliContext, idle_timeout: float, auto_confirm_under: int, 
         socket_path=sock,
         confirm=TtyConfirmer(auto_confirm_under=auto_confirm_under, timeout_s=_confirm_timeout(idle_timeout)),
         idle_timeout_s=idle_timeout,
-        network=Network(ctx.network),
+        # Regtest addresses carry testnet's version byte (see glyph_cmds, the pinned-address check).
+        network=Network.TESTNET if ctx.network == "regtest" else Network(ctx.network),
     )
 
     # Scrub on any exit path, not just Ctrl-C (security-panel H2): SIGTERM/SIGHUP

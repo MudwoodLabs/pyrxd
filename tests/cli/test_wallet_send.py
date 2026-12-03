@@ -228,6 +228,19 @@ def _daemon_showing(wallet: HdWallet, sock_path: Path, shown: list[str]):
     return daemon, t
 
 
+def _cli_expected_lines(output: str) -> list[str]:
+    """The lines `wallet send` says the agent's prompt must show."""
+    lines = output.splitlines()
+    start = next(i for i, line in enumerate(lines) if "shows exactly these lines" in line) + 1
+    end = next(i for i in range(start, len(lines)) if "means the request changed" in lines[i])
+    return [line.strip() for line in lines[start:end]]
+
+
+def _agent_lines(prompt: str) -> list[str]:
+    """The agent prompt's payee, change, inputs and fee lines (no header, no sighash)."""
+    return [line.strip() for line in prompt.splitlines()[2:] if not line.strip().startswith("sighash")]
+
+
 def test_a_redirected_send_is_not_broadcast_or_reported_as_sent(runner: CliRunner, tmp_path: Path) -> None:
     """The payee is swapped between `wallet send` and the agent. The agent's prompt must name the
     swapped address (so a person comparing it with --to sees the difference), and the CLI must not
@@ -274,7 +287,9 @@ def test_an_honest_send_shows_the_typed_address_at_the_agent(runner: CliRunner, 
         daemon.lock()
         t.join(timeout=3)
     assert result.exit_code == 0, result.output
-    assert "lists exactly one payee: 10,000,000 photons" in result.output and DEST in result.output
+    # The CLI prints the agent's prompt lines it expects, and the honest agent shows exactly those.
+    assert _cli_expected_lines(result.output) == _agent_lines(shown[0])
+    assert any(DEST in line and "10,000,000 photons" in line for line in _agent_lines(shown[0]))
     client.broadcast.assert_awaited_once()
     assert f"→  {DEST}" in shown[0]
 
@@ -363,10 +378,78 @@ def test_a_proxy_that_adds_a_payee_is_visible_at_the_agent(runner: CliRunner, tm
         proxy.close()
         daemon.lock()
         t.join(timeout=3)
-    assert "exactly one payee" in result.output
+    assert _cli_expected_lines(result.output) != _agent_lines(shown[0])  # the person can see the difference
     send_lines = [line for line in shown[0].splitlines() if line.strip().startswith("send")]
     assert len(send_lines) == 2
     assert any(DEST in line for line in send_lines)
     assert any(attacker.public_key().address() in line for line in send_lines)
     assert result.exit_code != 0 and "different transaction" in result.output
     client.broadcast.assert_not_awaited()
+
+
+def test_a_proxy_that_drops_the_change_is_visible_at_the_agent(runner: CliRunner, tmp_path: Path) -> None:
+    """Re-review round 2: a proxy that drops the change output (and its claim) leaves one payee line,
+    the one typed, and sends the change to the fee. The lines the CLI tells the person to expect
+    name the change and the fee, so the agent's prompt visibly differs from them."""
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+
+    def swap(kind: str, frame: dict) -> dict:
+        if kind == "request" and frame.get("op") == "sign":
+            tx = Transaction.from_hex(bytes.fromhex(frame["request"]["unsigned_tx_hex"]))
+            tx.outputs = tx.outputs[:1]
+            frame["request"]["unsigned_tx_hex"] = tx.serialize().hex()
+            frame["request"]["change_claims"] = []
+        return frame
+
+    shown: list[str] = []
+    daemon, t = _daemon_showing(wallet, tmp_path / "real.sock", shown)
+    proxy = _swapping_proxy(tmp_path / "agent.sock", tmp_path / "real.sock", swap)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx)
+    finally:
+        proxy.close()
+        daemon.lock()
+        t.join(timeout=3)
+    expected, seen = _cli_expected_lines(result.output), _agent_lines(shown[0])
+    assert [line for line in seen if line.startswith("send")] == [line for line in expected if line.startswith("send")]
+    assert [line for line in seen if line.startswith(("change", "fee"))] != [
+        line for line in expected if line.startswith(("change", "fee"))
+    ]
+    assert result.exit_code != 0 and "different transaction" in result.output
+    client.broadcast.assert_not_awaited()
+
+
+def test_send_via_agent_on_regtest(runner: CliRunner, tmp_path: Path) -> None:
+    """`wallet send --network regtest` raised a bare ValueError from `Network("regtest")` before
+    it built anything (re-review round 2). Regtest addresses carry testnet's prefix."""
+    from pyrxd.agent.confirm import format_spend_summary
+    from pyrxd.constants import Network
+    from pyrxd.keys import PrivateKey
+
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    ctx.network = "regtest"
+    dest = PrivateKey().public_key().address(network=Network.TESTNET)
+    shown: list[str] = []
+    daemon = AgentDaemon(
+        wallet,
+        socket_path=tmp_path / "agent.sock",
+        confirm=lambda s: (shown.append(format_spend_summary(s)), True)[1],
+        harden=False,
+        network=Network.TESTNET,
+    )
+    t = threading.Thread(target=daemon.serve_forever, daemon=True)
+    t.start()
+    while not (tmp_path / "agent.sock").exists():
+        time.sleep(0.01)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", dest, "--amount", "10000000"], obj=ctx)
+    finally:
+        daemon.lock()
+        t.join(timeout=3)
+    assert result.exit_code == 0, result.output
+    assert _cli_expected_lines(result.output) == _agent_lines(shown[0])
+    client.broadcast.assert_awaited_once()

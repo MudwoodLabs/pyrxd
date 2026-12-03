@@ -24,6 +24,7 @@ import pytest
 from pyrxd.agent import (
     AgentClient,
     AgentDaemon,
+    InputToSign,
     SignerBusyError,
     SignerDeclined,
     SignerError,
@@ -44,6 +45,7 @@ from pyrxd.keys import PrivateKey
 from pyrxd.script.type import P2PKH
 from pyrxd.security.errors import KeyMaterialError
 from pyrxd.transaction.transaction import Transaction
+from pyrxd.transaction.transaction_input import TransactionInput
 from pyrxd.transaction.transaction_output import TransactionOutput
 
 TEST_MNEMONIC = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
@@ -796,6 +798,67 @@ def test_refused_requests_do_not_count_as_activity() -> None:
     assert d._should_autolock(now[0]) is True
 
 
+def _garbage_sign_request() -> dict:
+    """Fields that parse, a transaction that does not: the signer refuses it before any prompt."""
+    return {
+        "op": "sign",
+        "request": {"unsigned_tx_hex": "00", "inputs": [], "change_claims": []},
+    }
+
+
+def test_a_sign_request_the_signer_refuses_is_not_activity() -> None:
+    """Release Mythos A-8: the idle timer was reset before the signer looked at the request, so a
+    well-formed sign request carrying a garbage transaction, sent inside every idle window, kept the
+    agent unlocked."""
+    now = [1000.0]
+    d = AgentDaemon(
+        _wallet(),
+        socket_path="/tmp/unused.sock",
+        confirm=_ACCEPT,
+        idle_timeout_s=60.0,
+        clock=lambda: now[0],
+        harden=False,
+    )
+    for _ in range(3):
+        now[0] += 59.0
+        reply = d._dispatch(_garbage_sign_request())
+        assert reply["ok"] is False and reply["kind"] == "error"
+    assert d._should_autolock(now[0]) is True
+
+
+def test_a_sign_request_that_reaches_a_person_is_activity_from_when_it_ends() -> None:
+    # The pair: a request that was shown and answered counts, timed from the answer, so a long
+    # prompt does not leave the idle clock already run out.
+    now = [1000.0]
+
+    def slow_person(_summary) -> bool:
+        now[0] += 50.0  # the person takes 50 s to answer
+        return False
+
+    d = AgentDaemon(
+        _wallet(),
+        socket_path="/tmp/unused.sock",
+        confirm=slow_person,
+        idle_timeout_s=60.0,
+        clock=lambda: now[0],
+        harden=False,
+    )
+    w = _wallet()
+    src = Transaction()
+    src.add_output(TransactionOutput(P2PKH().lock(w._derive_address(0, 0)), 100_000))
+    unsigned = Transaction()
+    unsigned.add_input(TransactionInput(source_txid=src.txid(), source_output_index=0))
+    unsigned.add_output(TransactionOutput(P2PKH().lock(PrivateKey().public_key().hash160()), 90_000))
+    req = SigningRequest(
+        unsigned_tx_hex=unsigned.serialize().hex(), inputs=(InputToSign(0, 0, 0, src.serialize().hex()),)
+    )
+    now[0] += 30.0
+    assert d._dispatch({"op": "sign", "request": req.to_dict()})["kind"] == "declined"
+    assert d._should_autolock(now[0] + 59.0) is False
+    assert d._should_autolock(now[0] + 60.0) is True
+    d.lock()
+
+
 def test_accepted_requests_still_count_as_activity() -> None:
     """Honest path: status and xpub are accepted requests and keep the agent unlocked."""
     now = [1000.0]
@@ -1355,3 +1418,38 @@ def test_the_daemon_shows_payees_on_the_network_it_was_given(tmp_path) -> None:
     finally:
         daemon.lock()
     assert seen[0].external_outputs[0].dest == payee.public_key().address(network=Network.TESTNET)
+
+
+@pytest.mark.parametrize("peer_uid", [None, "other"])
+def test_a_connection_from_another_or_unknown_uid_is_refused(monkeypatch: pytest.MonkeyPatch, peer_uid) -> None:
+    """Release Mythos A-11: the peer-uid check in `_serve_conn` could fail open (an unreadable uid
+    served) or be removed, and no test noticed: the only test called the policy helper directly.
+    This goes through `_serve_conn` with a real socket pair."""
+    d = AgentDaemon(_wallet(), socket_path="/tmp/unused.sock", confirm=_ACCEPT, harden=False)
+    uid = None if peer_uid is None else os.getuid() + 1
+    monkeypatch.setattr(d, "_read_peer_uid", lambda _conn: uid)
+    server, client = socket.socketpair()
+    try:
+        send_frame(client, {"op": "xpub"})
+        d._serve_conn(server)
+        reply = recv_frame(client)
+    finally:
+        server.close()
+        client.close()
+        d.lock()
+    assert reply == {"ok": False, "kind": "error", "error": "peer not authorized"}
+
+
+def test_a_connection_from_the_owner_uid_is_served() -> None:
+    # The pair: the real SO_PEERCRED read on a socket pair gives this process's uid, which is served.
+    d = AgentDaemon(_wallet(), socket_path="/tmp/unused.sock", confirm=_ACCEPT, harden=False)
+    server, client = socket.socketpair()
+    try:
+        send_frame(client, {"op": "xpub"})
+        d._serve_conn(server)
+        reply = recv_frame(client)
+    finally:
+        server.close()
+        client.close()
+        d.lock()
+    assert reply["ok"] is True and reply["result"]["xpub"].startswith("xpub")

@@ -267,6 +267,57 @@ class TestAgentUnlockLifecycle:
         assert result.exit_code == 0, result.output
         assert daemon_cls.call_args.kwargs["network"] is Network.TESTNET
 
+    def test_unlock_on_regtest_shows_testnet_form_payees(
+        self, runner: CliRunner, tmp_path: Path, daemon_cls: MagicMock
+    ) -> None:
+        # Re-review round 2: `Network("regtest")` raised a bare ValueError after the mnemonic was typed.
+        from pyrxd.constants import Network
+
+        _saved_wallet(tmp_path / "wallet.dat")
+        ctx = _ctx(tmp_path / "wallet.dat")
+        ctx.network = "regtest"
+        result = runner.invoke(agent_group, ["unlock"], obj=ctx, input=f"{MNEMONIC}\n")
+        assert result.exit_code == 0, result.output
+        assert daemon_cls.call_args.kwargs["network"] is Network.TESTNET
+
+    @pytest.mark.parametrize("idle", ["nan", "inf", "-inf"])
+    def test_unlock_refuses_an_idle_timeout_that_never_fires(
+        self, runner: CliRunner, tmp_path: Path, daemon_cls: MagicMock, idle: str
+    ) -> None:
+        # Release Mythos A-8: nan and inf passed through and the agent never auto-locked.
+        _saved_wallet(tmp_path / "wallet.dat")
+        ctx = _ctx(tmp_path / "wallet.dat")
+        result = runner.invoke(agent_group, ["unlock", "--idle-timeout", idle], obj=ctx, input=f"{MNEMONIC}\n")
+        assert result.exit_code != 0
+        assert "finite" in result.output
+        daemon_cls.assert_not_called()
+
+    def test_sigterm_and_sighup_scrub_the_seed(
+        self, runner: CliRunner, tmp_path: Path, daemon_cls: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Release Mythos A-11: removing the SIGTERM/SIGHUP scrub handlers failed no test. `kill`
+        and logout must zeroize like Ctrl-C does."""
+        import signal as real_signal
+        import types
+
+        installed: dict[int, object] = {}
+        names = ("SIGTERM", "SIGHUP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIG_IGN")
+        fake = types.SimpleNamespace(
+            **{n: getattr(real_signal, n) for n in names},
+            signal=lambda sig, handler: installed.__setitem__(sig, handler),
+        )
+        monkeypatch.setattr("pyrxd.cli.agent_cmds.signal", fake)
+        _saved_wallet(tmp_path / "wallet.dat")
+        ctx = _ctx(tmp_path / "wallet.dat")
+        result = runner.invoke(agent_group, ["unlock"], obj=ctx, input=f"{MNEMONIC}\n")
+        assert result.exit_code == 0, result.output
+        for sig in (real_signal.SIGTERM, real_signal.SIGHUP):
+            daemon_cls.return_value.lock.reset_mock()
+            with pytest.raises(SystemExit) as exc:
+                installed[sig](sig, None)
+            assert exc.value.code == 128 + sig
+            daemon_cls.return_value.lock.assert_called_once()
+
     def test_unlock_empty_mnemonic_rejected(self, runner: CliRunner, tmp_path: Path, daemon_cls: MagicMock) -> None:
         _saved_wallet(tmp_path / "wallet.dat")
         ctx = _ctx(tmp_path / "wallet.dat")

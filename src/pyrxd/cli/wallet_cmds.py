@@ -17,6 +17,8 @@ from typing import cast
 import click
 
 from ..agent import AgentClient, SignerDeclined, WatchOnlyTxBuilder, agent_socket_path, collect_watch_only_utxos
+from ..agent.confirm import format_spend_summary
+from ..agent.protocol import ExternalOutput, SpendSummary
 from ..constants import Network
 from ..hd.bip32 import Xpub
 from ..hd.bip39 import mnemonic_from_entropy
@@ -598,7 +600,7 @@ def wallet_sweep(
     # Pin the destination to the ACTIVE network. Without this, a testnet-prefixed
     # address (m.../n...) passes validation on mainnet, and the sweep pays a
     # script no mainnet key can spend — an unrecoverable loss from a paste error.
-    if not validate_address(to_address, network=Network(ctx.network)):
+    if not validate_address(to_address, network=_address_network(ctx)):
         raise UserError(
             "invalid --to address",
             cause=f"not a valid {ctx.network} Radiant P2PKH address",
@@ -700,12 +702,28 @@ def wallet_sweep(
         click.echo(f"Transaction: {result['txid']}")
 
 
+def _address_network(ctx: CliContext) -> Network:
+    """The address prefix for ``--network``. ``Network`` has no regtest member and regtest addresses
+    carry testnet's version byte, so ``Network(ctx.network)`` raised a bare ``ValueError`` there
+    (the same fix as the pinned-address check in ``glyph_cmds``)."""
+    return Network.TESTNET if ctx.network == "regtest" else Network(ctx.network)
+
+
 def _agent_socket(ctx: CliContext):
     """The signing-agent socket co-located with the wallet (see `pyrxd agent`)."""
     return agent_socket_path(ctx.wallet_path)
 
 
-def _send_summary(ctx: CliContext, *, to_address: str, amount: int, fee: int, inputs: int, signer: str) -> bool:
+def _send_summary(
+    ctx: CliContext,
+    *,
+    to_address: str,
+    amount: int,
+    fee: int,
+    inputs: int,
+    signer: str,
+    agent_prompt: SpendSummary | None = None,
+) -> bool:
     """Show the spend and (for the in-process path) get y/N. The agent path does
     its OWN authoritative confirmation on the daemon's terminal, so it only displays."""
     lines = [
@@ -721,8 +739,18 @@ def _send_summary(ctx: CliContext, *, to_address: str, amount: int, fee: int, in
         for line in lines:
             click.echo(line)
         click.echo("  Approve the spend in the agent's terminal to broadcast.")
-        click.echo(f"  Approve it only if the agent lists exactly one payee: {format_photons(amount)} to {to_address}.")
-        click.echo("  Any other payee line means the request changed on its way to the agent: decline it.")
+        if agent_prompt is not None:
+            # The agent signs what reaches its socket, and something else can sit there (release
+            # Mythos A-2). Its prompt is the person's only view of what is signed, so the person
+            # is shown here the exact lines it must carry: a payee swapped, a payee added, or the
+            # change dropped into the fee each changes one of them (re-review rounds 1 and 2).
+            click.echo("  Approve it only if the agent's prompt shows exactly these lines:")
+            for line in format_spend_summary(agent_prompt).splitlines()[2:]:
+                if not line.lstrip().startswith("sighash"):
+                    click.echo(line)
+            click.echo(
+                "  Any other payee, change or fee means the request changed on its way to the agent: decline it."
+            )
         return True
     return confirm_action(lines, ctx=ctx, prompt_text="Broadcast this send?")
 
@@ -763,7 +791,7 @@ def wallet_send(
     ok, why = ctx.is_destructive_mode_safe()
     if not ok:
         raise UserError(why or "destructive op without --yes in --json mode")
-    if not validate_address(to_address, network=Network(ctx.network)):
+    if not validate_address(to_address, network=_address_network(ctx)):
         raise UserError(
             "invalid --to address",
             cause=f"not a valid {ctx.network} Radiant P2PKH address",
@@ -819,8 +847,21 @@ def _send_via_agent(
                 allow_overpay=allow_overpay,
             )
             fee = built.input_total - sum(o.satoshis for o in built.transaction.outputs)
+            change = sum(o.satoshis for o in built.transaction.outputs[1:])  # output 0 pays --to
             _send_summary(
-                ctx, to_address=to_address, amount=amount, fee=fee, inputs=len(built.request.inputs), signer="agent"
+                ctx,
+                to_address=to_address,
+                amount=amount,
+                fee=fee,
+                inputs=len(built.request.inputs),
+                signer="agent",
+                agent_prompt=SpendSummary(
+                    external_outputs=(ExternalOutput(output_index=0, dest=to_address, amount=amount),),
+                    total_external=amount,
+                    change_total=change,
+                    input_total=built.input_total,
+                    fee=fee,
+                ),
             )
             try:
                 signed = client.sign(built.request)
@@ -859,7 +900,8 @@ def _signed_matches_built(signed_tx_hex: str, built: Transaction) -> bytes:
             "the agent returned a different transaction from the one this command built",
             cause=(
                 "its inputs or outputs do not match the send you asked for. This command did not broadcast "
-                "it, but whatever answered on the agent socket holds that signed transaction and can"
+                "it, but whatever answered on the agent socket holds that signed transaction and can "
+                "broadcast it"
             ),
             fix="lock the agent now (`pyrxd agent lock`, or Ctrl-C in its terminal), check what is listening "
             "on its socket, and check the wallet's balance",

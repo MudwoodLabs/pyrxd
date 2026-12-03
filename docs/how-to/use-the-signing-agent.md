@@ -21,7 +21,8 @@ terminal — not the terminal that asked for the signature.
 ```console
 $ pyrxd agent unlock
 Mnemonic (input hidden):
-Signing agent live on ~/.pyrxd/agent.sock — Ctrl-C to lock.
+pyrxd agent: unlocked. Serving on ~/.pyrxd/agent.sock.
+  Per-spend confirmations appear in THIS terminal. Ctrl-C to lock and exit.
 ```
 
 `unlock` prompts for the mnemonic once, then runs in the **foreground**, serving
@@ -30,15 +31,16 @@ wallet file, so `--wallet PATH` co-locates it). Leave this terminal open — spe
 confirmations appear **here**, where you can see them. Press Ctrl-C to lock.
 Ctrl-Z locks too: a suspended agent could not auto-lock, so it does not suspend.
 Run the agent in a terminal (or tab) of its own and use another for your shell.
-Unlock it with the same `--network` you send with: the prompt shows each payee as
-an address on that network, so you can check it against the one you typed.
+Unlock it with the same `--network` you send with (`pyrxd --network testnet agent
+unlock`; it is a global option, written before `agent`): the prompt shows each
+payee as an address on that network, so you can check it against the one you typed.
 
 Two options worth knowing:
 
 | Option | Default | What it does |
 |---|---|---|
 | `--idle-timeout SECONDS` | `900` | Auto-lock (zeroize the seed) after this many seconds with no activity. |
-| `--auto-confirm-under PHOTONS` | `0` | Skip the approval for spends that cost the wallet **at or below** this: everything paid to external payees **plus the network fee**. `0` = always confirm. Spends above the threshold **always** require approval. |
+| `--auto-confirm-under PHOTONS` | `0` | Skip the approval for each spend that costs the wallet **at or below** this: everything paid to external payees **plus the network fee**. Per spend, not a total. `0` = always confirm. Spends above the threshold **always** require the typed approval code. |
 
 So `pyrxd agent unlock --auto-confirm-under 100000` waves through small payments
 (at most 100,000 photons leaving the wallet, fee included) but still stops and asks
@@ -57,13 +59,26 @@ $ pyrxd wallet send --to 1Qq…recipient --amount 50000
 
   Send:
     to address:  1Qq…recipient
-    amount:      0.0005 RXD
+    amount:      50,000 photons (0.00050000 RXD)
     network fee: …
     inputs:      1 UTXO(s)
     signed by:   agent
 
   Approve the spend in the agent's terminal to broadcast.
+  Approve it only if the agent's prompt shows exactly these lines:
+    send            50,000 photons  →  1Qq…recipient
+    change      …
+    inputs      …
+    fee         …
+  Any other payee, change or fee means the request changed on its way to the agent: decline it.
 ```
+
+Compare the agent's prompt with those lines before you type the code. A program
+running as you can sit between `wallet send` and the agent and change the request
+on the way (a different payee, an extra one, or the change sent to the fee); the
+agent's prompt always shows what it would actually sign, so a difference there is
+the only sign of it. If the agent signs something other than what `wallet send`
+built, `wallet send` refuses to broadcast it and tells you to lock the agent.
 
 When the agent is live, `wallet send` builds the transaction **watch-only** from
 the account xpub (no mnemonic prompt), hands it to the agent to sign, and the
@@ -84,10 +99,11 @@ to the in-process path and prompts for the mnemonic as normal.
 
 ```console
 $ pyrxd agent status
-Signing agent is live on ~/.pyrxd/agent.sock
+agent: LIVE  (~/.pyrxd/agent.sock)
+  account xpub: xpub…
 
 $ pyrxd agent lock
-Agent locked and shut down.
+agent locked (seed zeroized)
 ```
 
 `status` reports whether an agent is live on this wallet's socket; `lock` tells
