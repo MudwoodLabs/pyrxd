@@ -4649,7 +4649,7 @@ class SwapCoordinator:
         """The refusal for a covenant refund whose sources disagree about its depth by more than the
         burial (review A-1): one source holding it down must not hold the record in silence."""
         return NetworkError(
-            f"the covenant refund {spend.txid} is buried at some sources but not at the depth a quorum vouches for "
+            f"the covenant refund {spend.txid} is buried at some sources but not at the depth a majority vouches for "
             f"({spend.reason}). The record is unchanged and nothing was sent. Either the sources disagree about its "
             "depth by more than the burial (one lags, under-reports or over-reports), or too few of the operators "
             "asked answered to vouch for a burial. Check them against a node you run."

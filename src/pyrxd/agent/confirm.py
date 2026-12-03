@@ -90,11 +90,13 @@ class TtyConfirmer:
       what every spend this confirmer let through unprompted took, stays at or below the budget. The
       total is kept for the confirmer's life, which ``pyrxd agent unlock`` makes one unlock window;
       and
-    * each change output goes to a wallet chain on which a spend this confirmer approved (prompted
-      or not) already sent change, at an index at most one past the highest such index. So the first
-      spend with change is always asked, and change let through unprompted lands next to change a
-      person saw, where a gap-limited balance scan finds it (release review residual: a small spend
-      could park its change at a far-off index of the wallet).
+    * each change output goes to a wallet chain on which a spend a person approved AT THE PROMPT
+      already sent change, at an index at most one past the highest such index. Spends let through
+      unprompted do not move that mark. So the first spend with change is always asked, and change
+      let through unprompted lands at most one past change a person saw, where a gap-limited balance
+      scan finds it (release review residual: a small spend could park its change at a far-off index
+      of the wallet). A wallet that sends change to a new index each time is therefore asked about
+      every second spend with change.
 
     Spends that are asked do not count against the budget. With no tty available
     the call fails closed (returns ``False``). An answer that does not arrive within
@@ -116,7 +118,10 @@ class TtyConfirmer:
         self._timeout_s = float(timeout_s)
         #: What the spends let through unprompted have taken out of the wallet, summed.
         self._auto_spent = 0
-        #: Per wallet chain, the highest change index of a spend this confirmer approved.
+        #: Per wallet chain, the highest change index of a spend a PERSON approved at the prompt.
+        #: Unprompted spends never raise it: they are signed whether or not they are broadcast, so
+        #: a run of them, each one past the last and none broadcast, would walk it, and the change
+        #: of a final one, arbitrarily far (re-review of the budget, finding 1).
         self._change_high: dict[int, int] = {}
 
     def _may_skip_prompt(self, summary: SpendSummary) -> bool:
@@ -138,6 +143,7 @@ class TtyConfirmer:
         return True
 
     def _approved(self, summary: SpendSummary) -> None:
+        """Record the change of a spend a person approved at the prompt."""
         for c in summary.change_outputs:
             if c.wallet_path is not None:
                 chain, index = c.wallet_path
@@ -146,7 +152,6 @@ class TtyConfirmer:
     def __call__(self, summary: SpendSummary) -> bool:
         if self._may_skip_prompt(summary):
             self._auto_spent += spend_cost(summary)
-            self._approved(summary)
             return True
         approved = self._prompt(summary)
         if approved:

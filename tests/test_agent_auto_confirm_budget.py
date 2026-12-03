@@ -160,10 +160,27 @@ def test_change_the_summary_does_not_place_is_asked(monkeypatch):
     assert TtyConfirmer(auto_confirm_under=10_000)(pathless) is False and len(asked) == 2
 
 
-def test_HONEST_unprompted_change_walks_forward_one_index_at_a_time(monkeypatch):
-    """Each spend's change is the next index, as a wallet picks it: asked once, then not again."""
+def test_HONEST_a_wallet_moving_change_forward_is_asked_every_second_spend(monkeypatch):
+    """Each spend's change is the next index, as `wallet send` picks it: the prompted ones move the
+    mark, so every other one goes through unprompted."""
     asked = _asked(monkeypatch, answer=True)
     c = TtyConfirmer(auto_confirm_under=10_000)
-    for index in range(5, 10):
+    for index in range(5, 11):
         assert c(_spend(100, change=((1, index),))) is True
-    assert len(asked) == 1
+    assert [s.change_outputs[0].wallet_path[1] for s in asked] == [5, 7, 9]
+
+
+def test_unprompted_spends_cannot_walk_the_change_mark_forward(monkeypatch):
+    """Re-review of the budget, finding 1: unprompted spends raised the mark, so a client could sign
+    (and never broadcast) zero-cost self-spends to change 6, 7, ... 200, one past the last each, then
+    send real funds to change 201 unprompted, past any gap-limited scan. Now only a prompt moves it."""
+    asked = _asked(monkeypatch, answer=False)
+    c = TtyConfirmer(auto_confirm_under=10_000)
+    monkeypatch.setattr(confirm_mod.TtyConfirmer, "_prompt", lambda self, s: (asked.append(s), True)[1])
+    c(_spend(100, change=((1, 5),)))  # the person approves change at 1/5
+    monkeypatch.setattr(confirm_mod.TtyConfirmer, "_prompt", lambda self, s: (asked.append(s), False)[1])
+    assert c(_spend(0, fee=0, change=((1, 6),))) is True  # one past: unprompted
+    for index in range(7, 201):
+        assert c(_spend(0, fee=0, change=((1, index),))) is False
+    assert c(_spend(100, change=((1, 201),))) is False
+    assert len(asked) == 1 + 194 + 1

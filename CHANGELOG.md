@@ -14,9 +14,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   prompt, so nobody checked where its change went: it could be parked at a far-off index of the
   wallet that a balance scan does not reach. Now the costs (payees plus fee) of every spend let
   through unprompted are summed against the threshold for the unlock window, and a spend skips the
-  prompt only when each change output is at most one index past the highest change index already
-  approved on that wallet chain, so the first spend with change is always asked. Spends approved at
-  the prompt do not use up the budget. `ExternalOutput` gains `wallet_path`, set on verified change.
+  prompt only when each change output is at most one index past the highest change index approved
+  at the prompt on that wallet chain (unprompted spends do not move it), so the first spend with
+  change is always asked, and so is about every second one after it. Spends approved at the prompt
+  do not use up the budget. `ExternalOutput` gains `wallet_path`, set on verified change.
 - **A spend's burial depth needs a majority of the sources asked, on the BTC counter-leg disposition
   read and the Radiant covenant-spend read too.** `read_btc_counter_disposition` took the depth (and
   the block placing it) from the bare `quorum`, and `RadiantCovenantLeg.covenant_spend` from two
