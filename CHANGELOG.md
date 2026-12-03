@@ -37,7 +37,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   suggest running the agent with `&` (it stops at the mnemonic prompt); run it in a terminal of
   its own. An agent that ends up in the background waits for `fg` instead of being stopped by the
   kernel at its first prompt.
-- **`check_tx_hash` and the HTLC covenant outpoint parser refuse non-canonical input.** The hash
+- **`check_tx_hash` and the HTLC covenant outpoint parser refuse signs, underscores, whitespace and non-ASCII digits.** The hash
   check used `int(x, 16)`, which takes a sign, a second `0x`, underscores, whitespace and Unicode
   digits; the outpoint's `vout` used `int()`, which reads `"1_0"` as 10. Both now take canonical
   hex, or ASCII decimal digits only (`vout` up to 4294967295; leading zeros are still accepted,
