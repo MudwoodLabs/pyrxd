@@ -58,6 +58,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .types import is_strict_hex
+
 __all__ = ["MAX_EXACT_FLOAT_INT", "cbor_int", "finite_int", "hex_str", "merkle_branch", "nonneg_int", "require_bool"]
 
 #: The largest magnitude at which every integer is exactly a float64. A JS writer's ``number``
@@ -155,10 +157,8 @@ def hex_str(value: Any, *, nbytes: int | None = None) -> str:
         raise ValueError(f"expected a {nbytes}-byte hex string, got length {len(value)}")
     if len(value) % 2 or not value:
         raise ValueError("hex string must have a non-zero even length")
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise ValueError("value is not valid hex") from exc
+    if not is_strict_hex(value):
+        raise ValueError("value is not valid hex (hex digits only, no whitespace)")
     return value
 
 

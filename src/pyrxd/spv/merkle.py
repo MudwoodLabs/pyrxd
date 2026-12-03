@@ -14,6 +14,7 @@ We reverse them to LE here, since Bitcoin's hash256 opcodes work on LE bytes.
 from __future__ import annotations
 
 from pyrxd.security.errors import SpvVerificationError, ValidationError
+from pyrxd.security.types import is_strict_hex
 
 from .pow import hash256
 
@@ -62,10 +63,9 @@ def build_branch(merkle_be: list[str], pos: int) -> bytes:
         # documented ValidationError, not leak a raw ValueError past the boundary.
         if not isinstance(sibling_be_hex, str) or len(sibling_be_hex) != 64:
             raise ValidationError(f"sibling[{i}] must be a 64-char hex string (32-byte hash)")
-        try:
-            sibling_be = bytes.fromhex(sibling_be_hex)
-        except ValueError as exc:
-            raise ValidationError(f"sibling[{i}] is not valid hex: {exc}") from exc
+        if not is_strict_hex(sibling_be_hex):  # fromhex skips whitespace: 64 chars could be < 32 bytes
+            raise ValidationError(f"sibling[{i}] is not valid hex (hex digits only, no whitespace)")
+        sibling_be = bytes.fromhex(sibling_be_hex)
         direction = (pos >> i) & 1
         sibling_le = sibling_be[::-1]
         parts.append(bytes([direction]) + sibling_le)

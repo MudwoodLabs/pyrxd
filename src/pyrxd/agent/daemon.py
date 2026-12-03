@@ -44,8 +44,9 @@ DEFAULT_IDLE_TIMEOUT_S = 900.0
 #: client that connects then stalls cannot wedge the serial accept loop (security-panel
 #: M3). It is a deadline for the whole frame, not a per-recv timeout, so trickling one
 #: byte at a time cannot hold the loop (and postpone the idle auto-lock) indefinitely.
-#: It bounds only the recv of the request — the post-recv confirmation wait (which
-#: blocks on the human at the tty) is not a socket op and is unaffected.
+#: It bounds only the recv of the request. The post-recv confirmation wait (the human at
+#: the tty) is bounded by the confirmer itself (``TtyConfirmer(timeout_s=...)``), which
+#: ``pyrxd agent unlock`` sets to the idle window.
 _CONN_TIMEOUT_S = 30.0
 
 
@@ -226,11 +227,15 @@ class AgentDaemon:
     def _dispatch(self, req: dict) -> dict:
         if self._locked or self._signer is None:
             return {"ok": False, "kind": "locked", "error": "agent is locked"}
-        self._last_activity = self._clock()
+        # Only a request the daemon accepts counts as activity; a refused frame (no op, an unknown op,
+        # a sign request that does not parse) does not postpone the idle auto-lock. This is hygiene,
+        # not a defence: a same-uid process can send a status request inside every idle window.
         op = req.get("op")
         if op == "status":
+            self._last_activity = self._clock()
             return {"ok": True, "result": {"unlocked": True, "xpub": self._account_xpub, "hardening": self._hardening}}
         if op == "xpub":
+            self._last_activity = self._clock()
             return {"ok": True, "result": {"xpub": self._account_xpub}}
         if op == "lock":
             self.lock()
@@ -245,6 +250,7 @@ class AgentDaemon:
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             # OverflowError: int() of a JSON Infinity in a numeric field (#46 class).
             return {"ok": False, "kind": "error", "error": f"bad signing request: {exc}"}
+        self._last_activity = self._clock()
         try:
             result = self._signer.sign(request, confirm=self._confirm)
         except SignerDeclined as exc:

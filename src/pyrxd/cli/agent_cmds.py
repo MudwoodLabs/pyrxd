@@ -18,11 +18,13 @@ the same terminal if you want your shell back — ``/dev/tty`` still reaches you
 from __future__ import annotations
 
 import atexit
+import math
 import signal
 
 import click
 
 from ..agent import AgentClient, AgentDaemon, SignerBusyError, SignerError, TtyConfirmer, agent_socket_path
+from ..agent.confirm import DEFAULT_CONFIRM_TIMEOUT_S
 from ..agent.daemon import DEFAULT_IDLE_TIMEOUT_S
 from ..agent.hygiene import harden_process
 from ..hd.wallet import HdWallet
@@ -92,6 +94,14 @@ def agent_lock(ctx: CliContext) -> None:
         click.echo("no agent running (nothing to lock)")
         return
     click.echo("agent locked (seed zeroized)")
+
+
+def _confirm_timeout(idle_timeout: float) -> float:
+    """The approve prompt waits at most the idle window, so a request nobody answers cannot hold the
+    unlocked seed past it; an idle window that is not a positive finite number gets the default."""
+    if math.isfinite(idle_timeout) and idle_timeout > 0:
+        return idle_timeout
+    return DEFAULT_CONFIRM_TIMEOUT_S
 
 
 @agent_group.command(name="unlock")
@@ -171,7 +181,7 @@ def agent_unlock(ctx: CliContext, idle_timeout: float, auto_confirm_under: int, 
     daemon = AgentDaemon(
         wallet,
         socket_path=sock,
-        confirm=TtyConfirmer(auto_confirm_under=auto_confirm_under),
+        confirm=TtyConfirmer(auto_confirm_under=auto_confirm_under, timeout_s=_confirm_timeout(idle_timeout)),
         idle_timeout_s=idle_timeout,
     )
 

@@ -70,6 +70,7 @@ from urllib.parse import urlsplit
 
 from ..constants import GENESIS_BLOCK_HASHES, genesis_hash_for
 from ..security.errors import ValidationError
+from ..security.types import is_strict_hex
 from .redaction import redacted_url
 from .source_identity import _canonical_host_of, canonical_host, registered_domain, require_one_key_per_host, source_key
 from .tls_pin import normalize_pin
@@ -471,10 +472,8 @@ class NetworkProfile:
             genesis = str(self.genesis_hash).strip().lower()
             if len(genesis) != 64:
                 raise ValidationError("genesis_hash must be a 64-character hex string")
-            try:
-                bytes.fromhex(genesis)
-            except ValueError as exc:
-                raise ValidationError("genesis_hash must be valid hex") from exc
+            if not is_strict_hex(genesis):
+                raise ValidationError("genesis_hash must be valid hex")
             object.__setattr__(self, "genesis_hash", genesis)
 
     @property

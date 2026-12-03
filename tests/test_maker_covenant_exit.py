@@ -450,6 +450,21 @@ async def test_an_unknown_read_with_an_echo_mismatch_does_not_say_the_refund_was
     assert len(primary.broadcasts) == 1 and info.value.raw == primary.broadcasts[0]
 
 
+async def test_a_mismatched_maker_refund_is_recorded_like_the_other_refunds():
+    """Release panel lane 2: the stall and mutual refunds record a mismatched refund's own txid as
+    `asset_refund_txid`; the maker's covenant refund recorded nothing. It now records the txid of
+    the bytes it sent, and persists it before raising."""
+    swap = _Swap()
+    primary = _EchoLiar(swap.chain, "https://rxd0.example-0.org")
+    coord = swap.coordinator(pin=True, leg=swap.leg(sources=[primary, *swap.sources[1:]]))
+    with pytest.raises(RadiantEchoMismatch) as info:
+        await coord.maker_refund_covenant()
+    sent = str(info.value.local_txid).lower()
+    assert coord.record.asset_refund_txid == sent
+    assert coord.persisted[-1].asset_refund_txid == sent
+    assert coord.record.state is SwapState.NEGOTIATED
+
+
 async def test_HONEST_an_unknown_read_with_a_transport_failure_still_says_not_sent():
     swap = _Swap()
     liar = FakeRadiantSource(swap.chain, "https://liar.example-x.org", extra=[swap.refund_tx()])

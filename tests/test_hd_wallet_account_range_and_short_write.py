@@ -129,3 +129,54 @@ def test_save_without_short_writes_still_round_trips(mnemonic: str, tmp_path: Pa
     path = tmp_path / "wallet.dat"
     HdWallet.from_mnemonic(mnemonic, account=2).save(path)
     assert HdWallet.load(path, mnemonic).account == 2
+
+
+def test_an_interrupted_save_keeps_the_old_file_and_leaves_no_temp_file(
+    mnemonic: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Ctrl-C mid-save is a BaseException, not an Exception: it must still clean up the temp file."""
+    path = tmp_path / "wallet.dat"
+    HdWallet.from_mnemonic(mnemonic).save(path)
+    before = path.read_bytes()
+
+    def interrupted(fd: int) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(hd_wallet_module.os, "fsync", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        HdWallet.from_mnemonic(mnemonic, account=1).save(path)
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["wallet.dat"]
+
+
+def test_save_flushes_the_directory_after_the_rename(
+    mnemonic: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rename is durable only once the directory entry is flushed too."""
+    real_fsync = os.fsync
+    synced: list[bool] = []
+
+    def recording_fsync(fd: int) -> None:
+        synced.append(os.path.isdir(f"/proc/self/fd/{fd}"))
+        real_fsync(fd)
+
+    monkeypatch.setattr(hd_wallet_module.os, "fsync", recording_fsync)
+    HdWallet.from_mnemonic(mnemonic).save(tmp_path / "wallet.dat")
+    assert synced == [False, True], synced
+
+
+def test_a_directory_that_cannot_be_flushed_does_not_fail_the_save(
+    mnemonic: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_fsync = os.fsync
+
+    def no_dir_fsync(fd: int) -> None:
+        if os.path.isdir(f"/proc/self/fd/{fd}"):
+            raise OSError("fsync not supported on this directory")
+        real_fsync(fd)
+
+    monkeypatch.setattr(hd_wallet_module.os, "fsync", no_dir_fsync)
+    path = tmp_path / "wallet.dat"
+    HdWallet.from_mnemonic(mnemonic, account=4).save(path)
+    monkeypatch.undo()
+    assert HdWallet.load(path, mnemonic).account == 4

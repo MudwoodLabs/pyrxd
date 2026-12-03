@@ -62,8 +62,11 @@ $ pyrxd wallet send --to 1Qq…recipient --amount 50000
 
 When the agent is live, `wallet send` builds the transaction **watch-only** from
 the account xpub (no mnemonic prompt), hands it to the agent to sign, and the
-**agent's terminal** shows the authoritative confirmation prompt. Approve it
-there and the send broadcasts. If no agent is running, `wallet send` falls back
+**agent's terminal** shows the authoritative confirmation prompt. To approve,
+type the short code that prompt shows (for example `K7MQ`) and press Enter;
+anything else, or no answer within the idle timeout, declines. The code is new
+for every prompt, so an answer typed for an earlier prompt cannot approve a
+later one. Then the send broadcasts. If no agent is running, `wallet send` falls back
 to the in-process path and prompts for the mnemonic as normal.
 
 > **Scope, honestly:** the agent currently signs for `wallet send`. Other
@@ -93,9 +96,14 @@ automatically on the idle timeout and on Ctrl-C in the agent's terminal.
 - **The seed lives in one process.** Other commands talk to it over a local Unix
   socket and never receive key material — they get *signatures*, not the seed.
 - **You approve spends where the key is.** The confirmation prompt is on the
-  agent's terminal, so a command in another terminal (or a script) can't approve
-  its own spend — a human at the agent has to. `--auto-confirm-under` is the one
-  deliberate exception, bounded to small external payments.
+  agent's terminal, so a command that only talks to the agent's socket can't
+  approve its own spend — a human at the agent has to. `--auto-confirm-under` is
+  the one deliberate exception, bounded to small external payments.
+- **It does not defend against your own user account.** A program running as
+  you can reach the agent's terminal: it can redraw the summary, read what you
+  type, and, if the agent runs inside tmux, screen or an X11 terminal, read the
+  code and type it itself. Run the agent in a plain terminal you are watching,
+  and treat anything that runs as your user as able to approve a spend.
 - **It is not a hardware wallet or an HSM.** The key is in your machine's
   memory while unlocked. The agent reduces *re-entry* and *exposure surface*
   (one process, zeroized on lock/idle); it does not move the key off the host.

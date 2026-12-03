@@ -887,10 +887,12 @@ class HdWallet:
                     raise OSError("os.write wrote no bytes while saving the wallet file")
                 view = view[written:]
             os.fsync(fd)
-            os.close(fd)
-            fd = -1
+            fd, to_close = -1, fd  # cleared first: an interrupt must not close a reused fd number
+            os.close(to_close)
             os.replace(tmp_path, path)
-        except Exception:
+        except BaseException:
+            # BaseException, not Exception: a Ctrl-C or SystemExit between mkstemp and the
+            # rename must not leave a partial temp file holding wallet ciphertext beside it.
             if fd != -1:
                 try:
                     os.close(fd)
@@ -903,6 +905,7 @@ class HdWallet:
                 # Best-effort cleanup; original exception is re-raised below.
                 pass
             raise
+        _fsync_dir(parent)
 
     # ------------------------------------------------------------------
     # Address derivation
@@ -1739,3 +1742,21 @@ def _derive_enc_key(seed: bytes, salt: bytes) -> bytes:
         maxmem=128 * 1024 * 1024,
         dklen=32,
     )
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Flush the directory entry after the rename, so the new wallet file's name survives a crash.
+
+    Best-effort, as in :func:`pyrxd.cli.glyph_timelock_cmds._fsync_dir`: the file's bytes are
+    already flushed, and some hosts (Windows, some network filesystems) cannot fsync a directory.
+    """
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)

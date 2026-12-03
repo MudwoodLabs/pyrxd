@@ -49,6 +49,7 @@ from pyrxd.keys import PrivateKey
 from pyrxd.script.script import Script
 from pyrxd.script.type import encode_pushdata, to_unlock_script_template
 from pyrxd.security.errors import ValidationError
+from pyrxd.security.types import is_strict_hex
 from pyrxd.transaction.transaction import Transaction
 from pyrxd.transaction.transaction_input import TransactionInput
 from pyrxd.transaction.transaction_output import TransactionOutput
@@ -100,10 +101,8 @@ class FeeInput:
     def __post_init__(self) -> None:
         if not isinstance(self.txid, str) or len(self.txid) != 64:
             raise ValidationError("FeeInput.txid must be 64-char hex")
-        try:
-            bytes.fromhex(self.txid)
-        except ValueError:
-            raise ValidationError("FeeInput.txid must be hex") from None
+        if not is_strict_hex(self.txid):
+            raise ValidationError("FeeInput.txid must be hex")
         if not isinstance(self.vout, int) or isinstance(self.vout, bool) or self.vout < 0:
             raise ValidationError("FeeInput.vout must be a non-negative int")
         if not isinstance(self.value, int) or isinstance(self.value, bool) or self.value <= 0:
@@ -168,10 +167,8 @@ def _validate_outpoint(outpoint: str) -> tuple[str, int]:
     txid, vout_s = outpoint.split(":")
     if len(txid) != 64:
         raise ValidationError("covenant_outpoint txid must be 64-char hex")
-    try:
-        bytes.fromhex(txid)
-    except ValueError:
-        raise ValidationError("covenant_outpoint txid must be hex") from None
+    if not is_strict_hex(txid):
+        raise ValidationError("covenant_outpoint txid must be hex")
     try:
         vout = int(vout_s)
     except ValueError:

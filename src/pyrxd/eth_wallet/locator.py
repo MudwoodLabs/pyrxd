@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from pyrxd.security.errors import ValidationError
+from pyrxd.security.types import is_strict_hex
 
 __all__ = [
     "UNKNOWN_DEPLOY_TX_HASH",
@@ -184,10 +185,8 @@ class EthHtlcLocator:
             raise ValidationError("deploy_tx_hash must be a 0x-prefixed hex hash")
         if not isinstance(self.hashlock, str) or not self.hashlock.startswith("0x") or len(self.hashlock) != 66:
             raise ValidationError("hashlock must be a 0x-prefixed 32-byte hex string")
-        try:
-            bytes.fromhex(self.hashlock[2:])
-        except ValueError as exc:
-            raise ValidationError("hashlock is not valid hex") from exc
+        if not is_strict_hex(self.hashlock[2:]):
+            raise ValidationError("hashlock is not valid hex")
         for name, val in (("timeout", self.timeout), ("amount_wei", self.amount_wei)):
             if not isinstance(val, int) or isinstance(val, bool) or val < 0:
                 raise ValidationError(f"{name} must be a non-negative int")

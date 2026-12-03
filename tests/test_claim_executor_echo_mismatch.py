@@ -648,3 +648,50 @@ async def test_a_bare_mismatch_on_a_re_send_counts_down_and_does_not_escape(tick
     outcome, reason = await tick(ex, rec)
     assert outcome is ExecOutcome.FAILED and "re-send echo mismatch (0 re-sends left)" in reason, reason
     assert _rebuild_due(ex) and len(fees.outpoints) == 1
+
+
+async def test_a_held_claim_the_node_already_has_is_marked_seen(tick) -> None:
+    """Release panel lane 4: the re-send arm for "the node already has it" (`_AlreadyKnown`) had no
+    test, though the CHANGELOG states it (#789). A held claim answered that way ends the hold and is
+    marked seen, and no rebuild spends a fee input."""
+    from pyrxd.gravity.radiant_leg import SeenStore
+
+    seen = SeenStore()
+    node = _Node()
+    ex, rec, fees = await _armed(node, seen)
+    node.lie, node.relay = True, False
+    outcome, _ = await tick(ex, rec)
+    assert outcome is ExecOutcome.FAILED and ex._held
+    first = node.broadcasts[0]
+
+    node.lie, node.relay = False, True
+    node.reject = (1, "txn-already-known")
+    outcome, reason = await tick(ex, rec)
+    assert outcome is not ExecOutcome.FAILED, reason
+    assert node.broadcasts == [first, first], "the held bytes were re-sent, not rebuilt"
+    assert seen.has_seen(_seen_key()) and ex._held == {}
+    assert len(fees.outpoints) == 1
+
+
+async def test_a_plain_cancelled_tick_holds_nothing(tick, monkeypatch) -> None:
+    """Release panel lane 4: the honest path for the cancelled-tick hold (F3.1). A cancellation that
+    is not the second-opinion round after a mismatch must not invent a hold, so the next tick builds
+    the claim normally."""
+    import asyncio
+
+    from pyrxd.gravity.radiant_leg import RadiantChainIO
+
+    node = _Node()
+    ex, rec, _fees = await _armed(node)
+
+    async def _cancelled(self, raw_tx):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(RadiantChainIO, "broadcast", _cancelled)
+    with pytest.raises(asyncio.CancelledError) as info:
+        await tick(ex, rec)
+    assert info.value.__cause__ is None
+    assert ex._held == {}
+    monkeypatch.undo()
+    outcome, reason = await tick(ex, rec)
+    assert outcome is ExecOutcome.BROADCAST, reason

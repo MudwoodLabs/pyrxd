@@ -45,12 +45,12 @@ re-derive from it.
 | Role invariant + timelock-margin rule | `src/pyrxd/gravity/swap_coordinator.py:174-194` (`MAKER_SECRET_TAKER_LOCKS_BTC_FIRST`), `src/pyrxd/gravity/swap_coordinator.py:864-1026` (`assert_timelock_margin`) |
 | Pre-fund validation gate (what a taker checks before locking) | `src/pyrxd/gravity/swap_coordinator.py:2013-2195` (`pre_btc_lock_check`) |
 | Post-asset-lock revalidation (what a taker checks after the maker locks) | `src/pyrxd/gravity/swap_coordinator.py:3489-3556` (`post_asset_lock_revalidate`) |
-| Preimage-length pin, BTC leg | `src/pyrxd/btc_wallet/taproot.py:334-356` (`claim_leaf_script`) |
-| Preimage-length pin, Radiant leg | `src/pyrxd/gravity/artifacts/GravityHtlcCovenantRxd.artifact.json` (`OP_SWAP OP_SIZE 20 OP_EQUALVERIFY OP_SHA256 …`), and `src/pyrxd/gravity/htlc_spend.py:330-331` (`len(preimage) != 32` ⇒ raise, in `build_htlc_claim_tx`) |
+| Preimage-length pin, BTC leg | `src/pyrxd/btc_wallet/taproot.py:335-357` (`claim_leaf_script`) |
+| Preimage-length pin, Radiant leg | `src/pyrxd/gravity/artifacts/GravityHtlcCovenantRxd.artifact.json` (`OP_SWAP OP_SIZE 20 OP_EQUALVERIFY OP_SHA256 …`), and `src/pyrxd/gravity/htlc_spend.py:327-328` (`len(preimage) != 32` ⇒ raise, in `build_htlc_claim_tx`) |
 | Radiant covenant parameter binding | `src/pyrxd/gravity/htlc_covenant.py:202-222` (`holder_hash`), `src/pyrxd/gravity/htlc_covenant.py:404-419` (`_validate_common`), `src/pyrxd/gravity/htlc_covenant.py:429-566` (the three `build_htlc_covenant_*` builders) |
 | BTC counter-leg funding derivation | `src/pyrxd/btc_wallet/htlc_leg.py:446-466` (`BitcoinTaprootLeg._htlc`, `derive_funding_scriptpubkey` and `promised_funding_scriptpubkey`) |
-| ETH counter-leg binding | `src/pyrxd/gravity/eth_leg.py:121-213` (`EthLeg.fund`), `src/pyrxd/gravity/eth_leg.py:276-346` (`EthLeg.verify_counterparty_funded`), `src/pyrxd/eth_wallet/locator.py:125-228` (`EthHtlcLocator`) |
-| Counter-leg locators (durable, JSON) | `src/pyrxd/btc_wallet/taproot.py:616-691` (`BtcHtlcLocator`), `src/pyrxd/eth_wallet/locator.py:125-228` (`EthHtlcLocator`) |
+| ETH counter-leg binding | `src/pyrxd/gravity/eth_leg.py:121-213` (`EthLeg.fund`), `src/pyrxd/gravity/eth_leg.py:276-346` (`EthLeg.verify_counterparty_funded`), `src/pyrxd/eth_wallet/locator.py:126-227` (`EthHtlcLocator`) |
+| Counter-leg locators (durable, JSON) | `src/pyrxd/btc_wallet/taproot.py:615-690` (`BtcHtlcLocator`), `src/pyrxd/eth_wallet/locator.py:126-227` (`EthHtlcLocator`) |
 | The two shipped reference harnesses (the *de facto* handshake) | `scripts/btc_swap_two_host.py:42-50` (the exchanged files), `scripts/btc_swap_two_host.py:574-949` (the five phases, `taker_phase_intro` through `maker_phase_lock_claim`), `scripts/eth_swap_two_host.py:504-948` (the same five) |
 | Conformance vectors | `conformance/htlc-handshake-vectors.json`, guarded by `tests/test_htlc_handshake_conformance_vectors.py` |
 
@@ -155,22 +155,22 @@ the failure mode is unrecoverable and silent.
 ### 3. `taker_funding` (taker → maker)
 
 The funded counter-leg locator — everything needed to later claim or refund the output. Losing it
-strands the funds (`taproot.py:617-621`, the `BtcHtlcLocator` docstring), so it is durable state, not a transient message.
+strands the funds (`taproot.py:616-620`, the `BtcHtlcLocator` docstring), so it is durable state, not a transient message.
 
 | Key | Type | Counter leg |
 |---|---|---|
 | `btc_locator` | object | BTC — a serialised `BtcHtlcLocator` |
 | `eth_locator` | object | ETH — a serialised `EthHtlcLocator` |
 
-`BtcHtlcLocator` (`taproot.py:624-630`): `funding_outpoint{txid,vout}`, `claim_script`,
+`BtcHtlcLocator` (`taproot.py:623-629`): `funding_outpoint{txid,vout}`, `claim_script`,
 `refund_script`, `leaf_version`, `control_block_claim`, `control_block_refund`, `internal_key`,
 `amount_sats`, `network`.
 
-`EthHtlcLocator` (`eth_wallet/locator.py:168-175`): `chain_id`, `contract_address`,
+`EthHtlcLocator` (`eth_wallet/locator.py:169-176`): `chain_id`, `contract_address`,
 `deploy_tx_hash`, `hashlock`, `claimant`, `refundee`, `timeout`, `amount_wei`. Note the ETH
 locator's `hashlock` is `0x`-prefixed (66 chars) while every hex field in `terms` is bare — a
 serialiser that normalises one to the other will produce a rejected document
-(`eth_wallet/locator.py:185-186`).
+(`eth_wallet/locator.py:186-187`).
 
 **A receiving maker MUST NOT trust any field of this document.** The taker controls every byte of
 it and can, for example, describe a correct HTLC tree while pointing `funding_outpoint` at an
@@ -322,14 +322,14 @@ mixing them produces an unspendable covenant.
 **`p` MUST be exactly 32 bytes. This is not a convention; it is consensus-pinned on both legs.**
 
 - BTC claim leaf: `OP_SIZE <0x20> OP_EQUALVERIFY OP_SHA256 <H> OP_EQUALVERIFY <claimPk> OP_CHECKSIG`
-  (`taproot.py:334-356`). The leading three opcodes are the pin; the leaf hex begins `82 0120 88`.
+  (`taproot.py:335-357`). The leading three opcodes are the pin; the leaf hex begins `82 0120 88`.
 - Radiant covenant claim branch: `OP_SWAP OP_SIZE 20 OP_EQUALVERIFY OP_SHA256 <hashlock>
   OP_EQUALVERIFY`, compiled into all three covenant artifacts.
-- Builder-side, fail-closed before broadcast: `htlc_spend.py:330-331` (`len(preimage) != 32` ⇒
-  raise) and `taproot.py:1062`.
+- Builder-side, fail-closed before broadcast: `htlc_spend.py:327-328` (`len(preimage) != 32` ⇒
+  raise) and `taproot.py:1061`.
 
 **Why the length rule is load-bearing.** A red-team pass found a preimage-length asset-theft vector
-that this pin closes, and the fix comment states it directly (`taproot.py:338-343`): without the
+that this pin closes, and the fix comment states it directly (`taproot.py:339-344`): without the
 `OP_SIZE` prefix, a malicious maker could reveal a non-32-byte `p'` with `SHA256(p') = H`. That `p'`
 satisfies the hashlock, so the maker's claim succeeds — but the counterparty's witness scrape only
 considers 32-byte candidates, so it silently finds nothing, never learns `p'`, and its covenant
@@ -342,7 +342,7 @@ than accept a candidate of any other length. Silently skipping a wrong-length ca
 turns this into a loss. Push `0x20` *minimally* (`0120`): MINIMALDATA is a consensus rule on both
 chains, and on the Radiant side a non-minimal push permanently bricks the covenant on **both**
 branches — finding F-001, now guarded fail-closed at build time for values in `1..16`
-(`htlc_covenant.py:290-371`, guard 3; the same reasoning on the BTC leaf at `taproot.py:338-343`).
+(`htlc_covenant.py:290-371`, guard 3; the same reasoning on the BTC leaf at `taproot.py:339-344`).
 
 The preimage MUST be fresh per swap and MUST come from a CSPRNG (`swap_coordinator.py:1041`). `H`
 reuse is separately rejected: the coordinator atomically reserves `H` in a seen-store immediately
@@ -508,7 +508,7 @@ hashrate feed in the stack.
 
 **No fee parameter crosses the wire.** `NegotiatedTerms` has no fee field, and `DeadlineFeePolicy`
 has no `to_dict`/`from_dict` — it is only ever constructor-injected (`fee_policy.py:157-311`;
-`radiant_leg.py:1471`; `htlc_spend.py:313, 371`). Fees are node policy, not protocol.
+`radiant_leg.py:1471`; `htlc_spend.py:310, 368`). Fees are node policy, not protocol.
 
 This is worth stating explicitly because on Radiant it is unusually consequential: the chain
 supports **neither RBF nor CPFP**, so an under-fee'd time-critical spend is not slow, it is
@@ -727,7 +727,7 @@ omit the checks that actually bind.
 (`scripts/btc_swap_two_host.py:861-862`, `scripts/eth_swap_two_host.py:863-864`), but no reader
 compares them to its own configuration — the taker phases read `maker_pkh_hex`,
 `covenant_spk_hex` and the payout fields and nothing else. `terms` carries no network at all, and
-`BtcHtlcLocator.network` defaults to `"bc"` (`taproot.py:630`).
+`BtcHtlcLocator.network` defaults to `"bc"` (`taproot.py:629`).
 
 This matters more than it looks, because **a P2TR scriptPubKey is network-independent**: the same
 `terms` derive byte-identical funding output on mainnet, testnet and regtest — only the bech32 HRP
@@ -742,7 +742,7 @@ distinguish networks; it cannot.
 ### HZ-6: The BTC payout SPK is advisory; the ETH one is binding
 
 `envelope.btc_maker_payout_spk_hex` is **not committed to anywhere**. The BTC claim leaf is
-`… <claimPk> OP_CHECKSIG` (`taproot.py:354-355`) — a bare signature check with no output
+`… <claimPk> OP_CHECKSIG` (`taproot.py:355-356`) — a bare signature check with no output
 restriction, so the maker may send its claimed BTC anywhere. The field exists so each side can
 construct its leg object; it is not a promise.
 
