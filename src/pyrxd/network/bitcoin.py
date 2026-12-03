@@ -1774,10 +1774,11 @@ class MultiSourceBtcFundingReader:
       * ``dust_cap_sats`` = 10_000: at/below the cap a single successful read is
         accepted (the documented dust posture); ABOVE it the quorum is REQUIRED
         (fail-closed).
-      * :meth:`confirmations` returns the depth a quorum of responding sources vouches for
-        (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`): one over-reporter cannot
-        raise it, and one under-reporter cannot hold it down while a quorum of others answers.
-        With exactly ``quorum`` answers it is their minimum.
+      * :meth:`confirmations` returns the depth that the quorum and a majority of the CONFIGURED
+        sources vouch for (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum` at
+        ``max(quorum, configured // 2 + 1)``): a minority of over-reporters cannot raise it, and
+        an under-reporting minority cannot hold it down. With exactly that many answers it is their
+        minimum.
       * :meth:`read_output_amount_sats` requires >= ``quorum`` sources to agree on the
         EXACT amount, and a majority of the CONFIGURED sources (a silent source is not
         agreement); disagreement fails closed unless that rule picks one answer alone.
@@ -1930,8 +1931,9 @@ class MultiSourceBtcFundingReader:
         return [x for x in results if not isinstance(x, Exception)]
 
     async def confirmations(self, txid: str, *, value_sats: int | None = None) -> int:
-        """Quorum'd confirmation depth: the deepest that at least ``quorum`` sources report
-        (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`; the minimum when fewer answer).
+        """Quorum'd confirmation depth: the deepest that at least ``max(quorum, configured // 2 + 1)``
+        sources report (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`; the minimum when
+        fewer answer).
 
         ``value_sats`` selects the dust gate: ``None`` (the default, used by the
         reorg gate) or any value above ``dust_cap_sats`` REQUIRES the quorum and
@@ -1939,14 +1941,22 @@ class MultiSourceBtcFundingReader:
         """
         oks = [int(c) for c in await self._gather(lambda r: r.confirmations(txid))]
         require_quorum = value_sats is None or int(value_sats) > self._dust_cap_sats
-        if require_quorum and len(oks) < self._quorum:
+        # The depth must be vouched for by as many sources as an amount needs (`_agreed`): the quorum
+        # AND a majority of the configured sources. With the quorum alone, `quorum` colluders of a
+        # larger panel set the depth against an answering honest majority (release Mythos B-1: 2 of
+        # 5 answering 100 against three answering 1 gave 100). On the shipped 3-source, quorum-2
+        # panel the two rules agree.
+        need = max(self._quorum, len(self._readers) // 2 + 1)
+        if require_quorum and len(oks) < need:
             raise NetworkError(
                 f"confirmation depth corroborated by only {len(oks)} source(s); above-dust reads "
-                f"require quorum={self._quorum} of {len(self._readers)} (F-17). Fail-closed."
+                f"require quorum={self._quorum} and a majority ({need}) of {len(self._readers)} "
+                "configured sources (F-17). Fail-closed."
             )
         if not oks:
             return 0  # below-dust, no source responded -> 0 (the gate's >= N check fails closed)
-        return depth_vouched_by_quorum(oks, self._quorum)
+        # Below dust with fewer than `need` answers this is their minimum (the dust posture).
+        return depth_vouched_by_quorum(oks, need)
 
     async def read_output_amount_sats(self, txid: str, vout: int, *, min_confirmations: int) -> int:
         """Quorum'd output-amount read-back. Above the dust cap the exact amount must
@@ -1973,10 +1983,23 @@ class MultiSourceBtcFundingReader:
         reports the output as spent/unconfirmed simply fails and drops out. Fail-closed when no
         source answers or the quorum is short — a single MITM'd endpoint must not be able to
         certify a funding output that is not there."""
-        pairs = [p for p in await self._gather(lambda r: r.read_confirmed_unspent_output(txid, vout))]
+        results = await asyncio.gather(
+            *(r.read_confirmed_unspent_output(txid, vout) for r in self._readers), return_exceptions=True
+        )
+        pairs = [x for x in results if not isinstance(x, BaseException)]
         if not pairs:
             raise NetworkError("no source returned a confirmed unspent output (F-17 fail-closed)")
         normalized = [(bytes(spk), int(value)) for spk, value in pairs]
+        said_spent = sum(isinstance(x, OutputStateAnswer) for x in results)
+        if said_spent and max(v for _s, v in normalized) <= self._dust_cap_sats:
+            # The dust posture accepts one source "while no source disagrees". A source that answers
+            # "spent" or "unconfirmed" disagrees; it is not silence (release Mythos B-3). Above dust
+            # `_agreed` already needs a majority of the configured sources.
+            raise NetworkError(
+                f"{said_spent} source(s) answered that this output is spent or unconfirmed while "
+                f"{len(normalized)} reported it unspent; a dust read is accepted from one source only "
+                "when no source disagrees. Fail-closed."
+            )
         (agreed_spk, agreed_value), _count = self._agreed(
             normalized, value_of=lambda p: p[1], what="confirmed unspent output (scriptPubKey/value)"
         )
