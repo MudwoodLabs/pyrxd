@@ -415,6 +415,21 @@ class TestFtHoldingsAreReadOffTheChain:
         selected = await select_ft_inputs(wallet, ref, 300, client)
         assert len(selected) == 1, "the same outpoint was selected twice: a double-spend"
 
+    @pytest.mark.asyncio
+    async def test_an_outpoint_listed_twice_with_two_values_is_counted_once(self) -> None:
+        """Release Mythos C-9: the guard was tested only with two identical records, so keying it on
+        `(txid, vout, value)` passed every test. The index supplies the value, so the case the guard
+        exists for is one outpoint listed under two values."""
+        from pyrxd.glyph.transfer import select_ft_inputs
+
+        ref, wallet, client = self._one_holding(chain_value=300, index_value=300)
+        [(rec, addr, key)] = wallet.collect_spendable.return_value
+        twin = UtxoRecord(tx_hash=rec.tx_hash, tx_pos=rec.tx_pos, value=301, height=rec.height)
+        wallet.collect_spendable = AsyncMock(return_value=[(rec, addr, key), (twin, addr, key)])
+        with pytest.raises(InsufficientFundsError, match="have 300"):
+            await select_ft_inputs(wallet, ref, 500, client)
+        assert len(await select_ft_inputs(wallet, ref, 300, client)) == 1
+
 
 class TestTheDocumentedExceptionIsTheOneRaised:
     """``build_nft_transfer`` promised ``ValidationError`` and raised bare ``ValueError``.
