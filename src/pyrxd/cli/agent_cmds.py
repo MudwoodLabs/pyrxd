@@ -122,9 +122,10 @@ def _confirm_timeout(idle_timeout: float) -> float:
     default=0,
     show_default=True,
     metavar="PHOTONS",
-    help="Skip the confirmation prompt for each spend that costs the wallet at most this much "
-    "(external payees plus the network fee). Per spend, not a total. 0 = always confirm. Spends "
-    "above the threshold ALWAYS require the typed approval code.",
+    help="A budget for spends that skip the confirmation prompt in this unlock: what they cost the "
+    "wallet (external payees plus the network fee), summed, stays at or below it. A spend whose "
+    "change goes further than one index past change you already approved is always asked, and so is "
+    "the first spend with change. 0 = always confirm.",
 )
 @click.option("--passphrase/--no-passphrase", default=False, help="Prompt for a BIP39 passphrase.")
 @click.pass_obj

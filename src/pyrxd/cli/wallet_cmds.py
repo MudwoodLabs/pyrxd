@@ -869,6 +869,7 @@ def _send_via_agent(
                             output_index=c.output_index,
                             dest=change_dest(output_dest(outs[c.output_index], shown_net), c.change, c.index),
                             amount=outs[c.output_index].satoshis,
+                            wallet_path=(c.change, c.index),
                         )
                         for c in built.request.change_claims
                     ),

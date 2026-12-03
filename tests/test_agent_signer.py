@@ -386,6 +386,9 @@ def test_change_is_shown_with_its_address_and_wallet_path() -> None:
     [c] = seen[0].change_outputs
     assert c.amount == 29_000
     assert c.dest == f"{w._derive_address(1, 0)} (wallet 1/0)"
+    # The path the auto-confirm change rule reads, set from the verified claim; a payee has none.
+    assert c.wallet_path == (1, 0)
+    assert all(e.wallet_path is None for e in seen[0].external_outputs)
     from pyrxd.agent.confirm import format_spend_summary
 
     assert f"29,000 photons  →  {w._derive_address(1, 0)} (wallet 1/0)" in format_spend_summary(seen[0])

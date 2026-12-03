@@ -163,8 +163,8 @@ def _summary(total_external: int) -> SpendSummary:
     return SpendSummary(
         external_outputs=(ExternalOutput(output_index=0, dest="p2pkh:deadbeef", amount=total_external),),
         total_external=total_external,
-        change_total=5,
-        input_total=total_external + 105,
+        change_total=0,
+        input_total=total_external + 100,
         fee=100,
         sighash_flags=(0x41,),
     )
