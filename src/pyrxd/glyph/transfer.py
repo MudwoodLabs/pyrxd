@@ -42,12 +42,13 @@ of those two callers to be wrong, so the caller owns it.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from ..constants import DUST_THRESHOLD_PHOTONS
 from ..security.errors import InsufficientFundsError, NetworkError, ValidationError
 from ..security.types import Hex20, Txid
+from ..security.units import PhotonValue
 from ..transaction.transaction import Transaction
 from .builder import (
     AirdropFunding,
@@ -239,7 +240,15 @@ async def select_ft_inputs(
         triples = await collect_spendable_with_tokens(wallet, client)
     ft_inputs: list[tuple[FtUtxo, str, PrivateKey]] = []
     total_ft = 0
+    # One outpoint is one holding. The same UTXO listed twice (an index answering for it
+    # under two script hashes) was counted twice and could be selected twice — a
+    # double-spend the node rejects, built in place of an honest InsufficientFundsError.
+    seen: set[tuple[str, int]] = set()
     for utxo, addr, pk in triples:
+        outpoint = (str(utxo.tx_hash), utxo.tx_pos)
+        if outpoint in seen:
+            continue
+        seen.add(outpoint)
         try:
             raw = await client.get_transaction(Txid(utxo.tx_hash))
         except NetworkError:
@@ -253,11 +262,14 @@ async def select_ft_inputs(
         if ft_ref_or_none(out_script) != ref:
             continue
         # 1 photon = 1 FT unit — ``from_output`` takes the number once so a future
-        # edit cannot reintroduce a second, divergent quantity.
+        # edit cannot reintroduce a second, divergent quantity. The number is the
+        # fetched OUTPUT's, not the index's `utxo.value`: a stale or lying index
+        # must not raise the balance or the input amount the spend is signed with.
+        # (`get_transaction` binds the bytes to the txid: `hash256(raw)` is checked.)
         ft_utxo = FtUtxo.from_output(
             txid=utxo.tx_hash,
             vout=utxo.tx_pos,
-            value=utxo.value,
+            value=tx.outputs[utxo.tx_pos].satoshis,
             ft_script=out_script,
         )
         ft_inputs.append((ft_utxo, addr, pk))
@@ -365,6 +377,10 @@ async def find_plain_rxd_utxo(
     Each candidate's **on-chain** script is verified to be a bare 25-byte P2PKH, so a
     token-bearing UTXO is never spent as fee — which would burn the token it carries.
     ``exclude`` drops outpoints already committed to the transaction.
+
+    The returned record carries the fetched output's amount, not the index's: the fee
+    input is signed and its change computed with it, so a stale or lying index cannot set
+    either (the FT inputs already work this way, #1013).
     """
     for u, a, k in sorted(triples, key=lambda t: t[0].value, reverse=True):
         if (u.tx_hash, u.tx_pos) in exclude or u.value < needed:
@@ -377,8 +393,11 @@ async def find_plain_rxd_utxo(
         if tx is None or u.tx_pos >= len(tx.outputs):
             continue
         spk = tx.outputs[u.tx_pos].locking_script.serialize()
+        on_chain = tx.outputs[u.tx_pos].satoshis
+        if on_chain < needed:
+            continue
         if len(spk) == 25 and spk[:3] == b"\x76\xa9\x14" and spk[23:25] == b"\x88\xac":
-            return u, a, k
+            return replace(u, value=PhotonValue(on_chain)), a, k
     return None
 
 
@@ -718,7 +737,9 @@ async def find_nft_utxo(
     Each candidate's **on-chain** locking script is fetched and parsed rather than
     trusting any index: the ref is read back out of the script that actually
     encumbers the coin. Returns the UTXO, its address, its key and that script, or
-    ``None`` when this wallet does not hold the singleton.
+    ``None`` when this wallet does not hold the singleton. The returned record carries
+    the fetched output's amount, not the index's, because the transfer re-locks and signs
+    with it.
     """
     from .script import extract_ref_from_nft_script
 
@@ -736,7 +757,7 @@ async def find_nft_utxo(
         except Exception:  # noqa: S112 — non-NFT scripts raise; this loop filters, it does not handle  # nosec B112
             continue
         if this_ref == ref:
-            return utxo, addr, key, out_script
+            return replace(utxo, value=PhotonValue(tx.outputs[utxo.tx_pos].satoshis)), addr, key, out_script
     return None
 
 

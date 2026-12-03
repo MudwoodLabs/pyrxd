@@ -39,6 +39,7 @@ from typing import Literal
 from ..crypto.aead import ChunkedCiphertext, encrypt_chunked
 from ..crypto.kem import wrap_cek_x25519
 from ..security.errors import ValidationError
+from ..security.types import is_strict_hex
 from .encrypted_content import (
     WRAP_ALG_X25519,
     CryptoMetadata,
@@ -153,6 +154,8 @@ def parse_cek_hash(formatted: str) -> bytes:
     hex_part = s[len(SHA256_PREFIX) :]
     if len(hex_part) != 64:
         raise ValueError(f"sha256 hash must be 32 bytes (64 hex chars), got {len(hex_part)} chars")
+    if not is_strict_hex(hex_part):  # fromhex skips whitespace: 64 chars could be < 32 bytes
+        raise ValueError("sha256 hash must be hex digits only, with no whitespace")
     return bytes.fromhex(hex_part)
 
 

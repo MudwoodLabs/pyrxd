@@ -946,6 +946,167 @@ class TestMultiSourceBtcFundingReader:
             await reader.read_confirmed_unspent_output(self.TXID, 0)
 
 
+class TestMultiSourceFundingReaderDoesNotLetOneSourceBreakATie:
+    """One endpoint must not choose what the others verify.
+
+    ``Counter.most_common`` breaks a tie by list order, so when two sources disagreed the FIRST
+    reader's value won. A lying primary that reported a below-dust amount (5,000 where the output
+    holds 50,000) won the tie with one vote, because a below-dust value needs no quorum; the
+    confirmation read that follows then ran in single-source dust mode on that source's say-so.
+    Disagreement now fails closed unless a quorum backs one value that no other value matches.
+
+    The liar is placed at index 0 AND at the last index: the defect lives in the primary's
+    privilege, which a liar at a later index never exercises.
+    """
+
+    TXID = "ab" * 32
+    SPK = bytes.fromhex("5120" + "11" * 32)
+
+    @staticmethod
+    def _amounts(*values):
+        return MultiSourceBtcFundingReader([_fake_reader(confs=6, amount=v) for v in values], quorum=2)
+
+    @staticmethod
+    def _outputs(*pairs):
+        return MultiSourceBtcFundingReader([_fake_reader(output=p) for p in pairs], quorum=2)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("values", [(5_000, 50_000), (50_000, 5_000)], ids=["liar_first", "liar_last"])
+    async def test_a_two_way_split_on_the_amount_fails_closed(self, values):
+        with pytest.raises(NetworkError, match="disagree"):
+            await self._amounts(*values).read_output_amount_sats(self.TXID, 0, min_confirmations=6)
+
+    @pytest.mark.asyncio
+    async def test_a_tie_between_two_quorums_fails_closed(self):
+        reader = MultiSourceBtcFundingReader(
+            [_fake_reader(confs=6, amount=v) for v in (5_000, 5_000, 50_000, 50_000)], quorum=2
+        )
+        with pytest.raises(NetworkError, match="disagree"):
+            await reader.read_output_amount_sats(self.TXID, 0, min_confirmations=6)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "values", [(5_000, 50_000, 50_000), (50_000, 50_000, 5_000)], ids=["liar_first", "liar_last"]
+    )
+    async def test_a_quorum_still_outvotes_one_liar_on_the_amount(self, values):
+        assert await self._amounts(*values).read_output_amount_sats(self.TXID, 0, min_confirmations=6) == 50_000
+
+    @pytest.mark.asyncio
+    async def test_a_single_answer_below_dust_is_still_the_documented_dust_posture(self):
+        reader = MultiSourceBtcFundingReader(
+            [
+                _fake_reader(confs=6, amount=5_000),
+                _fake_reader(confs_exc=NetworkError("down"), amount_exc=NetworkError("down")),
+            ],
+            quorum=2,
+        )
+        assert await reader.read_output_amount_sats(self.TXID, 0, min_confirmations=6) == 5_000
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("values", [(5_000, 50_000), (50_000, 5_000)], ids=["liar_first", "liar_last"])
+    async def test_a_two_way_split_on_the_confirmed_unspent_output_fails_closed(self, values):
+        reader = self._outputs(*((self.SPK, v) for v in values))
+        with pytest.raises(NetworkError, match="disagree"):
+            await reader.read_confirmed_unspent_output(self.TXID, 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "values", [(5_000, 50_000, 50_000), (50_000, 50_000, 5_000)], ids=["liar_first", "liar_last"]
+    )
+    async def test_a_quorum_still_outvotes_one_liar_on_the_confirmed_unspent_output(self, values):
+        reader = self._outputs(*((self.SPK, v) for v in values))
+        assert await reader.read_confirmed_unspent_output(self.TXID, 0) == (self.SPK, 50_000)
+
+    @pytest.mark.asyncio
+    async def test_a_single_confirmed_unspent_answer_below_dust_is_still_accepted(self):
+        reader = MultiSourceBtcFundingReader(
+            [_fake_reader(output=(self.SPK, 5_000)), _fake_reader(output_exc=NetworkError("down"))], quorum=2
+        )
+        assert await reader.read_confirmed_unspent_output(self.TXID, 0) == (self.SPK, 5_000)
+
+
+class TestMultiSourceFundingReaderCountsSilenceAgainstTheWinner:
+    """Silence is not corroboration (the rule ``MultiSourceBtcDataSource._require_quorum`` applies).
+
+    ``_gather`` drops a source that fails, so the agreement rule saw only RESPONDERS. With five
+    readers at quorum=2, two colluding sources and one honest source answering (two made
+    unreachable), the forged above-dust value won 2-1; with the other three all down, the two
+    alone were accepted. A value that needs the quorum must now also outvote every configured
+    source that did not back it, including the silent ones.
+    """
+
+    TXID = "ab" * 32
+    SPK = bytes.fromhex("5120" + "11" * 32)
+    FORGED = 99_999
+    HONEST = 50_000
+
+    @classmethod
+    def _amounts(cls, *answers):
+        return MultiSourceBtcFundingReader(
+            [
+                _fake_reader(confs=6, amount_exc=NetworkError("down"), confs_exc=NetworkError("down"))
+                if a is None
+                else _fake_reader(confs=6, amount=a)
+                for a in answers
+            ],
+            quorum=2,
+        )
+
+    @classmethod
+    def _outputs(cls, *answers):
+        return MultiSourceBtcFundingReader(
+            [
+                _fake_reader(output_exc=NetworkError("down")) if a is None else _fake_reader(output=(cls.SPK, a))
+                for a in answers
+            ],
+            quorum=2,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answers",
+        [
+            (FORGED, FORGED, HONEST, None, None),
+            (FORGED, FORGED, None, None, None),
+            (None, None, HONEST, FORGED, FORGED),
+        ],
+        ids=["two_liars_outvote_one_honest", "two_liars_alone", "liars_last"],
+    )
+    async def test_a_minority_of_the_configured_sources_cannot_set_an_amount(self, answers):
+        with pytest.raises(NetworkError, match="configured"):
+            await self._amounts(*answers).read_output_amount_sats(self.TXID, 0, min_confirmations=6)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answers",
+        [
+            (FORGED, FORGED, HONEST, None, None),
+            (FORGED, FORGED, None, None, None),
+            (None, None, HONEST, FORGED, FORGED),
+        ],
+        ids=["two_liars_outvote_one_honest", "two_liars_alone", "liars_last"],
+    )
+    async def test_a_minority_of_the_configured_sources_cannot_certify_an_output(self, answers):
+        with pytest.raises(NetworkError, match="configured"):
+            await self._outputs(*answers).read_confirmed_unspent_output(self.TXID, 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answers", [(HONEST, HONEST, None), (None, HONEST, HONEST), (HONEST, None, HONEST)])
+    async def test_the_default_two_of_three_with_one_source_down_still_passes(self, answers):
+        assert await self._amounts(*answers).read_output_amount_sats(self.TXID, 0, min_confirmations=6) == self.HONEST
+        assert await self._outputs(*answers).read_confirmed_unspent_output(self.TXID, 0) == (self.SPK, self.HONEST)
+
+    @pytest.mark.asyncio
+    async def test_a_majority_of_five_outvotes_two_liars(self):
+        reader = self._amounts(self.FORGED, self.FORGED, self.HONEST, self.HONEST, self.HONEST)
+        assert await reader.read_output_amount_sats(self.TXID, 0, min_confirmations=6) == self.HONEST
+
+    @pytest.mark.asyncio
+    async def test_one_dust_answer_with_the_rest_silent_is_still_the_dust_posture(self):
+        reader = self._amounts(5_000, None, None)
+        assert await reader.read_output_amount_sats(self.TXID, 0, min_confirmations=6) == 5_000
+
+
 # ---------------------------------------------------------------------------
 # choose_funding_reader (F-17 value routing)
 # ---------------------------------------------------------------------------

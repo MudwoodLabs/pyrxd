@@ -202,7 +202,7 @@ Extend the BTC regtest e2e (`tests/test_xchain_swap_regtest_e2e.py:474`) with In
 ### Internal (file:line, verified)
 - Gate + predicate (consumed, not re-derived): `swap_coordinator.py` (`assess_claim_finality:535-634`, `should_taker_refund_proactively:465-497`, `PersistHook:69`, `_serialized_step:718-740`)
 - FSM + record: `swap_state.py` (terminal set `:87-94`, `ASSET_VULNERABLE` non-terminal `:160-163`, no-`p` `:18-20,488-489`)
-- BTC quorum (already built): `network/bitcoin.py:1056-1164`; RXD single-source reality: `scripts/_dust_swap_shared.py:203`, `network/rxindexer.py:72`; `ChainTracker` is BTC-only: `network/chaintracker.py:13,19`
+- BTC quorum (already built): `network/bitcoin.py:1056-1164`; RXD single-source reality: `scripts/_dust_swap_shared.py:203`, `network/rxindexer.py:72`; `ChainTracker` is BTC-only: `network/chaintracker.py:27,56`
 - v2/v3 custody + ETH: `gravity/htlc_spend.py` (`:126,230-232,248,250`), `btc_wallet/htlc_leg.py:505-523`, `btc_wallet/taproot.py:874-903`, `gravity/radiant_leg.py` (`claim_asset/refund_asset:474-499`, audit gate `:366`), `eth_wallet/htlc_leg.py` (`:322-328,362-387`), `eth_wallet/rpc.py:141`, `gravity/finality.py:90-167`
 - Driver template: `scripts/dust_swap_run.py:354-411`
 ### Internal learnings

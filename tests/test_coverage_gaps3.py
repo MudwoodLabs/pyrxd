@@ -285,6 +285,13 @@ class TestBitConversions:
         original = b"\xde\xad\xbe\xef"
         assert bits_to_bytes(bytes_to_bits(original)) == original
 
+    def test_empty_bytes_are_no_bits(self):
+        # bin(0) is "0b0": empty input used to come back as one bit, "0", and as b"\x00".
+        assert bytes_to_bits(b"") == ""
+        assert bytes_to_bits("") == ""
+        assert bits_to_bytes("") == b""
+        assert bits_to_bytes(bytes_to_bits(b"")) == b""
+
 
 # ---------------------------------------------------------------------------
 # utils.py — randbytes

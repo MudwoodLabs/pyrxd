@@ -14,7 +14,7 @@ from pyrxd.network.bitcoin import (
     MempoolSpaceFundingReader,
     MultiSourceBtcFundingReader,
 )
-from pyrxd.security.errors import NetworkError
+from pyrxd.security.errors import NetworkError, ValidationError
 from tests._fake_btc_chain import FakeBtcChain, FakeBtcSource
 
 
@@ -134,3 +134,54 @@ def test_the_quorum_reader_exposes_one_reader_per_source_and_its_quorum():
     sources = [FakeBtcSource(chain) for _ in range(3)]
     readers, quorum = MultiSourceBtcFundingReader(sources, quorum=2).panel()
     assert readers == tuple(sources) and quorum == 2
+
+
+# --------------------------------------------------------------------------- output index
+#
+# Three reads coerced the caller's output index with a bare `int(vout)`, so `1.9` and `True`
+# both named output 1, the output a gate then bound its answer to. Every other read in the
+# module refuses a non-integral or boolean index (`_output_index`). These must as well, and
+# before any request goes out.
+
+_BAD_INDICES = [1.9, True, -1, "1", None]
+
+
+def _unreachable_rpc():
+    async def rpc(method, params):
+        raise AssertionError(f"{method} must not be called with a bad output index")
+
+    return rpc
+
+
+@pytest.mark.parametrize("vout", _BAD_INDICES)
+async def test_mempool_confirmed_unspent_read_refuses_a_non_integral_index(vout):
+    r = MempoolSpaceFundingReader()
+    r._http.tx_status = AsyncMock(side_effect=AssertionError("no request expected"))
+    with pytest.raises(ValidationError):
+        await r.read_confirmed_unspent_output("ab" * 32, vout)
+
+
+@pytest.mark.parametrize("vout", _BAD_INDICES)
+async def test_core_confirmed_unspent_read_refuses_a_non_integral_index(vout):
+    with pytest.raises(ValidationError):
+        await BitcoinCoreFundingReader(_unreachable_rpc()).read_confirmed_unspent_output("ab" * 32, vout)
+
+
+@pytest.mark.parametrize("vout", _BAD_INDICES)
+async def test_core_spender_read_refuses_a_non_integral_index(vout):
+    source = BitcoinCoreRpcSource("http://127.0.0.1:18443/", "u", "p")
+    source.get_outpoint_spender = AsyncMock(side_effect=AssertionError("no request expected"))  # type: ignore[method-assign]
+    with pytest.raises(ValidationError):
+        await BitcoinCoreFundingReader(source._rpc).outpoint_spender("ab" * 32, vout)
+
+
+async def test_core_confirmed_unspent_read_passes_a_real_index_through():
+    seen: list = []
+
+    async def rpc(method, params):
+        seen.append(params)
+        return {"scriptPubKey": {"hex": "51"}, "value": "0.00010000"}
+
+    spk, value = await BitcoinCoreFundingReader(rpc).read_confirmed_unspent_output("ab" * 32, 2)
+    assert (spk, value) == (b"\x51", 10_000)
+    assert seen[0][1] == 2 and type(seen[0][1]) is int

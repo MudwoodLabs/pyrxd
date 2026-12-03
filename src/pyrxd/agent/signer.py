@@ -55,6 +55,14 @@ def _check_coords(change: int, index: int, *, what: str) -> None:
         raise SignerError(f"{what}: index out of range (0..{_MAX_DERIVATION_INDEX}), got {index!r}")
 
 
+def _hex_bytes(value: str, *, what: str) -> bytes:
+    """Decode request hex, raising :class:`SignerError` (not a bare ``ValueError``) on bad input (#46)."""
+    try:
+        return bytes.fromhex(value)
+    except (TypeError, ValueError) as exc:
+        raise SignerError(f"{what} is not valid hex") from exc
+
+
 def _is_p2pkh(script: bytes) -> bool:
     return len(script) == 25 and script[:3] == b"\x76\xa9\x14" and script[23:] == b"\x88\xac"
 
@@ -77,7 +85,7 @@ class AgentSigner:
         self._wallet = wallet
 
     def sign(self, request: SigningRequest, *, confirm: ConfirmFn) -> SignedResult:
-        tx = Transaction.from_hex(bytes.fromhex(request.unsigned_tx_hex))
+        tx = Transaction.from_hex(_hex_bytes(request.unsigned_tx_hex, what="unsigned_tx_hex"))
         if tx is None:
             raise SignerError("could not parse the unsigned transaction")
         if not tx.inputs or not tx.outputs:
@@ -113,7 +121,7 @@ class AgentSigner:
             raise SignerError(f"input_index {inp.input_index} out of range")
         ti = tx.inputs[inp.input_index]
 
-        src_bytes = bytes.fromhex(inp.source_tx_hex)
+        src_bytes = _hex_bytes(inp.source_tx_hex, what=f"input {inp.input_index} source_tx_hex")
         # C1: the source tx must hash to this input's outpoint txid.
         if hash256(src_bytes)[::-1].hex() != ti.source_txid:
             raise SignerError(f"source tx does not match input {inp.input_index} outpoint")

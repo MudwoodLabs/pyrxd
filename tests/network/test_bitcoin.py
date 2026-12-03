@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from pyrxd.network.bitcoin import (
+    BlockstreamSource,
     MempoolSpaceSource,
     MultiSourceBtcDataSource,
 )
@@ -231,3 +233,162 @@ async def test_multi_source_one_failing_still_reaches_quorum():
     multi = MultiSourceBtcDataSource([s1, s2, sf], quorum=2)
     result = await multi.get_tip_height()
     assert result == 840000
+
+
+# ── Esplora merkle-proof endpoint ─────────────────────────────────────────────
+#
+# The Esplora HTTP API (which mempool.space and blockstream.info both serve) has two proof
+# endpoints: `GET /tx/:txid/merkle-proof` answers JSON `{block_height, merkle, pos}`, and
+# `GET /tx/:txid/merkleblock-proof` answers a HEX-encoded `merkleblock`, as plain text.
+# `MempoolSpaceSource.get_merkle_proof` asked the second and parsed it as the first, so it
+# could never succeed against a real server. Settled from the API documentation and from the
+# sibling `BlockstreamSource`; not checked against the live service from this suite.
+
+_PROOF_JSON = json.dumps({"block_height": 840000, "merkle": ["11" * 32, "22" * 32], "pos": 3}).encode()
+_PATH_RE = re.compile(r"^https://[^/]+/api/tx/[0-9a-f]{64}/(merkle-proof|merkleblock-proof)$")
+
+
+def _esplora_session(requested: list[str]):
+    """Answer each Esplora proof endpoint with the body shape the API documents for it."""
+
+    def _get(url, **_kwargs):
+        requested.append(url)
+        m = _PATH_RE.match(url)
+        if m is None:
+            return _make_response(404, b"not found", "text/plain")
+        if m.group(1) == "merkle-proof":
+            return _make_response(200, _PROOF_JSON, "application/json")
+        return _make_response(200, ("00" * 200).encode(), "text/plain")  # a hex merkleblock
+
+    session = MagicMock()
+    session.closed = False
+    session.get = MagicMock(side_effect=_get)
+    return session
+
+
+@pytest.mark.parametrize(
+    "source_cls,base",
+    [(MempoolSpaceSource, "https://mempool.space/api"), (BlockstreamSource, "https://blockstream.info/api")],
+)
+async def test_esplora_merkle_proof_reads_the_json_endpoint(source_cls, base):
+    source = source_cls(base_url=base)
+    requested: list[str] = []
+    source._session = _esplora_session(requested)
+
+    branch, pos = await source.get_merkle_proof(Txid(_VALID_TXID), BlockHeight(840000))
+
+    assert (branch, pos) == (["11" * 32, "22" * 32], 3)
+    assert len(requested) == 1
+    assert _PATH_RE.match(requested[0]).group(1) == "merkle-proof"
+
+
+# ── Bitcoin Core JSON-RPC envelope shape ──────────────────────────────────────
+#
+# `_rpc` read `data.get("error")` and `data["result"]` from whatever JSON the endpoint sent.
+# `[]` and `null` raised AttributeError and `{}` raised KeyError, none of them a NetworkError,
+# so they escaped every caller that contains a bad source with `except NetworkError`.
+
+
+def _core_source_answering(body: bytes):
+    from pyrxd.network.bitcoin import BitcoinCoreRpcSource
+
+    source = BitcoinCoreRpcSource("http://127.0.0.1:18443/", "user", "pass")
+    session = MagicMock()
+    session.closed = False
+    session.post = MagicMock(return_value=_make_response(200, body))
+    source._session = session
+    return source
+
+
+@pytest.mark.parametrize("body", [b"[]", b"{}", b"null", b'"ok"', b"7", b'{"error": null}', b'{"id": 1}'])
+async def test_core_rpc_refuses_a_reply_that_is_not_a_json_rpc_envelope(body):
+    with pytest.raises(NetworkError):
+        await _core_source_answering(body)._rpc("getblockcount", [])
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (b'{"result": 840000, "error": null, "id": 1}', 840000),
+        (b'{"result": null, "error": null, "id": 1}', None),  # gettxout's answer for a spent output
+    ],
+)
+async def test_core_rpc_still_returns_the_result_of_a_well_formed_reply(body, expected):
+    assert await _core_source_answering(body)._rpc("getblockcount", []) == expected
+
+
+# ── get_raw_tx(min_confirmations=0) on a mempool transaction ──────────────────
+#
+# Both Esplora sources raised "0 confirmations, required 0" for a transaction in the mempool,
+# where Bitcoin Core returns it. `GravityTrade.wait_confirmations` probes visibility with
+# `min_confirmations=0`, so behind an Esplora source a mempool tx read as "not found". Returning
+# it must not let anything treat it as confirmed: the depth probe that follows still refuses.
+
+_ESPLORA_RE = re.compile(r"^https://[^/]+/api/tx/([0-9a-f]{64})/(status|hex)$")
+
+
+def _mempool_only_session(requested: list[str]):
+    """An Esplora server holding the tx in its mempool only. A tip read is not expected."""
+
+    def _get(url, **_kwargs):
+        requested.append(url)
+        m = _ESPLORA_RE.match(url)
+        if m is None:
+            return _make_response(404, b"not found", "text/plain")
+        if m.group(2) == "status":
+            return _make_response(200, json.dumps({"confirmed": False}).encode())
+        return _make_response(200, _VALID_RAW_HEX.encode(), "text/plain")
+
+    session = MagicMock()
+    session.closed = False
+    session.get = MagicMock(side_effect=_get)
+    return session
+
+
+_ESPLORA_SOURCES = [
+    (MempoolSpaceSource, "https://mempool.space/api"),
+    (BlockstreamSource, "https://blockstream.info/api"),
+]
+
+
+@pytest.mark.parametrize("source_cls,base", _ESPLORA_SOURCES)
+async def test_esplora_get_raw_tx_returns_a_mempool_tx_when_no_depth_is_asked(source_cls, base):
+    source = source_cls(base_url=base)
+    source._session = _mempool_only_session([])
+    assert bytes(await source.get_raw_tx(Txid(_VALID_TXID), min_confirmations=0)) == _VALID_RAW
+
+
+@pytest.mark.parametrize("source_cls,base", _ESPLORA_SOURCES)
+async def test_esplora_get_raw_tx_still_refuses_a_mempool_tx_when_one_confirmation_is_asked(source_cls, base):
+    from pyrxd.security.errors import InsufficientConfirmationsError
+
+    source = source_cls(base_url=base)
+    requested: list[str] = []
+    source._session = _mempool_only_session(requested)
+    with pytest.raises(InsufficientConfirmationsError) as ei:
+        await source.get_raw_tx(Txid(_VALID_TXID), min_confirmations=1)
+    assert ei.value.have == 0
+    assert not any(_ESPLORA_RE.match(u).group(2) == "hex" for u in requested), "the bytes must not be fetched"
+
+
+@pytest.mark.parametrize("source_cls,base", _ESPLORA_SOURCES)
+async def test_a_mempool_tx_behind_esplora_is_visible_but_never_confirmed_to_the_trade_wait(
+    source_cls, base, monkeypatch
+):
+    from pyrxd.gravity.trade import GravityTrade, TradeConfig
+
+    async def _instant(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("pyrxd.gravity.trade.asyncio.sleep", _instant)
+    source = source_cls(base_url=base)
+    source._session = _mempool_only_session([])
+    with pytest.warns(DeprecationWarning):
+        trade = GravityTrade(
+            radiant_network=object(),  # type: ignore[arg-type]
+            bitcoin_source=source,
+            config=TradeConfig(max_poll_attempts=2, poll_interval_seconds=1),
+        )
+    # The visibility probe now succeeds, so the failure is the DEPTH one, not "not found".
+    with pytest.raises(NetworkError, match="did not reach 1 confirmations"):
+        await trade.wait_confirmations(_VALID_TXID, min_confirmations=1)

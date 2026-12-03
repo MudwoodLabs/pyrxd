@@ -24,3 +24,13 @@ class SignerUnavailableError(NetworkError):
     A :class:`NetworkError` subclass so callers can fall back to the
     mnemonic prompt without conflating it with a validation failure.
     """
+
+
+class SignerBusyError(SignerUnavailableError):
+    """The agent accepted the connection but did not answer in time.
+
+    The daemon serves one request at a time, so this is what a quick query sees
+    while the agent waits for a person to confirm another spend. Unlike a
+    missing socket, the agent is running and may still hold the unlocked seed,
+    so callers must not report it as "not running" or treat it as absent.
+    """

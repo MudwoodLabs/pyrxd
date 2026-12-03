@@ -10,11 +10,35 @@ the requesting process cannot drive — the daemon's own controlling terminal
 :func:`format_spend_summary` is pure (and unit-tested); :class:`TtyConfirmer`
 does the I/O. If there is no controlling tty (a detached daemon with nowhere to
 ask), confirmation FAILS CLOSED — the spend is declined, never auto-approved.
+
+What this does NOT cover. The prompt keeps a requester from approving its own spend through the
+agent's socket; it is not a boundary against a same-uid process that can reach the agent's
+terminal itself. Such a process can open the terminal device (``/dev/pts/N``) to write to it,
+redrawing the summary above a genuine code, and to read what the person types there. Where the
+terminal is driven by something that same user controls (tmux, screen, an X11 terminal
+emulator), it can also read the code off the screen and type it, approving its own spend. A
+process in the agent's own session can inject keystrokes with ``TIOCSTI`` where the kernel still
+allows it (``dev.tty.legacy_tiocsti``). The per-prompt code stops a stale or in-flight answer from
+approving another spend; it does not authenticate the person. A same-uid process that can ptrace
+the agent reads the seed directly (see :mod:`pyrxd.agent.hygiene`).
 """
 
 from __future__ import annotations
 
+import fcntl
+import math
+import os
+import secrets
+import select
+import termios
+import time
+
 from .protocol import SpendSummary
+
+#: How long the prompt waits for an answer before declining. An unanswered prompt holds the daemon's
+#: serial loop, and with it the unlocked seed, so the wait must be bounded: ``pyrxd agent unlock``
+#: passes its idle window, and this is the default for any other caller.
+DEFAULT_CONFIRM_TIMEOUT_S = 300.0
 
 #: Spends whose total to EXTERNAL payees is at/below this skip the prompt within
 #: an unlock window (the plan's UX-fatigue mitigation). 0 = always confirm.
@@ -47,11 +71,23 @@ class TtyConfirmer:
 
     ``auto_confirm_under`` lets small spends (total external ≤ threshold) skip
     the prompt — documented as outside the trust boundary. With no tty available
-    the call fails closed (returns ``False``).
+    the call fails closed (returns ``False``). An answer that does not arrive within
+    ``timeout_s`` declines the spend, so a request nobody answers cannot keep the
+    daemon busy, and the seed unlocked, past its idle window.
     """
 
-    def __init__(self, *, auto_confirm_under: int = DEFAULT_AUTO_CONFIRM_UNDER) -> None:
+    def __init__(
+        self,
+        *,
+        auto_confirm_under: int = DEFAULT_AUTO_CONFIRM_UNDER,
+        timeout_s: float = DEFAULT_CONFIRM_TIMEOUT_S,
+    ) -> None:
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s):
+            raise ValueError("timeout_s must be a finite number of seconds")
+        if timeout_s <= 0:
+            raise ValueError("timeout_s must be positive")
         self._threshold = auto_confirm_under
+        self._timeout_s = float(timeout_s)
 
     def __call__(self, summary: SpendSummary) -> bool:
         # Only skip the prompt when a POSITIVE threshold is set and the spend is under it.
@@ -59,21 +95,99 @@ class TtyConfirmer:
         # which must still be confirmed, not silently signed (security-panel M1).
         if self._threshold > 0 and summary.total_external <= self._threshold:
             return True
+        # utf-8 + replace: the summary uses box/arrow glyphs; under a C/non-UTF-8 locale
+        # a default-encoding write would raise UnicodeEncodeError (a ValueError, NOT an
+        # OSError) and escape the fail-closed guard below (M7).
+        # Two handles, not one "r+": a terminal cannot seek, and Python refuses a buffered
+        # read-write handle on anything that cannot, raising io.UnsupportedOperation (an
+        # OSError). With "r+" every prompt was declined before it was shown.
         try:
-            # utf-8 + replace: the summary uses box/arrow glyphs; under a C/non-UTF-8 locale
-            # a default-encoding write would raise UnicodeEncodeError (a ValueError, NOT an
-            # OSError) and escape the fail-closed guard below (M7).
-            tty = open("/dev/tty", "r+", encoding="utf-8", errors="replace")  # noqa: SIM115 — explicit lifetime
+            tty_in = open("/dev/tty", encoding="utf-8", errors="replace")  # noqa: SIM115 — explicit lifetime
         except OSError:
             # No controlling terminal (detached daemon) → cannot ask → fail closed.
             return False
         try:
-            tty.write(format_spend_summary(summary))
-            tty.write("\n  approve? [y/N]: ")
-            tty.flush()
-            answer = tty.readline().strip().lower()
+            tty_out = open("/dev/tty", "w", encoding="utf-8", errors="replace")  # noqa: SIM115 — explicit lifetime
         except OSError:
+            tty_in.close()
+            return False
+        # Approval is typing a code fresh to this prompt, not "y": an answer meant for an earlier
+        # prompt (one that timed out, still in flight over ssh or held by Ctrl-S when this one
+        # appears) cannot match it, which no flush of the input can promise (re-review round 3).
+        code = _new_code()
+        try:
+            tty_out.write(format_spend_summary(summary))
+            tty_out.write(f"\n  to approve, type {code} and press Enter (anything else declines): ")
+            tty_out.flush()
+            # Then discard anything typed so far, so keys pressed before the prompt was written
+            # are not read as the answer. (No tcdrain: it waits without limit on a stopped terminal.)
+            _discard_typeahead(tty_in)
+            answer = _read_answer(tty_in, self._timeout_s)
+            if answer is None:
+                tty_out.write("\n  no answer in time: declined\n")
+                tty_out.flush()
+                return False
+        except (OSError, termios.error):
+            # termios.error is not an OSError: a terminal whose input cannot be flushed declines.
             return False
         finally:
-            tty.close()
-        return answer in ("y", "yes")
+            tty_out.close()
+            tty_in.close()
+        return secrets.compare_digest(answer.encode(), code.lower().encode())  # str form raises on non-ASCII
+
+
+#: Letters and digits that are hard to misread for one another (no 0/O, 1/I/L).
+_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+CONFIRM_CODE_LENGTH = 4
+
+
+def _new_code() -> str:
+    """A code for one prompt, drawn fresh each time."""
+    return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(CONFIRM_CODE_LENGTH))
+
+
+def _discard_typeahead(tty) -> None:
+    """Drop input the terminal has received but nobody has read yet (``tcflush(TCIFLUSH)``)."""
+    termios.tcflush(tty.fileno(), termios.TCIFLUSH)
+
+
+#: Longest answer read; anything longer is not the code, so it declines without reading more.
+_MAX_ANSWER_BYTES = 64
+
+
+def _read_answer(tty, timeout_s: float) -> str | None:
+    """The first line typed on *tty*, lower-cased and stripped, or None when none arrives in *timeout_s*.
+
+    Reads the descriptor directly, non-blocking, never ``readline``, so the deadline holds whatever
+    the terminal hands over: text then Ctrl-D releases it with no newline, a terminal left in raw
+    mode ends a line with ``\\r`` and never ``\\n``, and another reader of the same terminal can
+    take a line between ``select`` and the read. The line ends at the first ``\\n`` or ``\\r``.
+    End of input (Ctrl-D) ends the answer with what was typed so far; on an empty line it is empty.
+    """
+    fd = tty.fileno()
+    fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+    deadline = time.monotonic() + timeout_s
+    buf = b""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            continue
+        try:
+            chunk = os.read(fd, _MAX_ANSWER_BYTES)
+        except BlockingIOError:
+            continue  # someone else read it first: wait again, within the same deadline
+        if not chunk:
+            return _decode(buf)
+        buf += chunk
+        ends = [i for i in (buf.find(b"\n"), buf.find(b"\r")) if i >= 0]
+        if ends:
+            return _decode(buf[: min(ends)])
+        if len(buf) > _MAX_ANSWER_BYTES:
+            return ""
+
+
+def _decode(line: bytes) -> str:
+    return line.decode("utf-8", "replace").strip().lower()

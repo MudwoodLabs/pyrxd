@@ -27,7 +27,11 @@ def strip_witness(raw_tx: bytes) -> bytes:
     """Strip witness data from a segwit / taproot tx.
 
     Returns the legacy non-witness serialization whose ``hash256`` matches the txid.
-    If the tx already has no segwit marker, returns the input unchanged.
+    If the tx already has no segwit marker, returns the input unchanged: it is
+    not parsed, so any trailing bytes stay in what is hashed and the txid check
+    downstream fails. A segwit tx is parsed, and bytes after its locktime are
+    refused rather than dropped, so neither path gives a padded tx the genuine
+    txid.
 
     Wire format:
         Legacy:  version(4) + inputs + outputs + locktime(4)
@@ -35,7 +39,8 @@ def strip_witness(raw_tx: bytes) -> bytes:
                  witness[] + locktime(4)
 
     Raises:
-        ValidationError: if the tx is too short or the serialization is malformed.
+        ValidationError: if the tx is too short, the serialization is malformed,
+            or a segwit tx has bytes after its locktime.
     """
     if len(raw_tx) < 10:
         raise ValidationError("raw_tx too short")
@@ -91,6 +96,10 @@ def strip_witness(raw_tx: bytes) -> bytes:
     # Read locktime.
     if pos + 4 > len(raw_tx):
         raise ValidationError("raw_tx truncated: missing locktime")
+    # The locktime must be the last four bytes. Bytes after it are not part of
+    # any transaction; dropping them would give a padded blob the genuine txid.
+    if pos + 4 != len(raw_tx):
+        raise ValidationError(f"raw_tx has {len(raw_tx) - pos - 4} trailing bytes after the locktime")
     locktime = raw_tx[pos : pos + 4]
 
     return (

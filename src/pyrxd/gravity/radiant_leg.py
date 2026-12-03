@@ -524,8 +524,8 @@ class RadiantChainIO:
         a pin mismatch that had not arrived yet (an ``ElectrumXClient`` checks its pin while it
         connects) is then never seen, and the success log names those operators as cancelled with
         their outcome unknown. A pin mismatch on the "already have" read-back counts only as
-        "did not take it", and a client that fails over internally on any ``NetworkError``
-        (``SameSourceFailover``) may pass one over inside itself.
+        "did not take it". A client that fails over internally (``SameSourceFailover``) raises a pin
+        mismatch as an answer rather than passing over it (#1014).
 
         The round runs under ``second_opinion_timeout_s``. When it runs out, the clients still asking
         are cancelled and the round ends with None, as if none took the transaction. The bound holds

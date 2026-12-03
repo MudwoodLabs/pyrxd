@@ -838,6 +838,45 @@ async def test_a_tower_restart_that_resets_the_counter_counts_as_new(tmp_path: P
     assert len(channel.pages) == 2
 
 
+async def test_a_restarted_tower_whose_counter_climbs_back_still_escalates_a_new_page(tmp_path: Path) -> None:
+    """Release panel M1. B escalates at counter 2, count 1. The tower restarts: B re-opens (counter 1) and
+    a new page C opens (counter 2, count 2) before the monitor's next check. The counter is back at the
+    escalated value, so only the count shows C; it must escalate once C has been un-ACKed for the
+    threshold."""
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    await _run_beats(monitor, hb, [(0, 1, 1), (900, 1, 1), (1000, 2, 2), (1100, 1, 2), (1900, 1, 2)])
+    assert len(channel.pages) == 2
+    assert (monitor.state.escalated_opened, monitor.state.escalated_count) == (2, 1)
+    # The monitor's next check already sees both opens: counter 2 again, count 2.
+    await _run_beats(monitor, hb, [(2000, 2, 2), (2899, 2, 2)])
+    assert len(channel.pages) == 2
+    await _run_beats(monitor, hb, [(2900, 2, 2)])
+    assert len(channel.pages) == 3
+    assert "opened after the last escalation" in channel.pages[2].message
+
+
+async def test_a_state_file_from_before_the_counter_keys_re_arms_on_a_later_rise(tmp_path: Path) -> None:
+    """Release panel lane 6 L2. A 0.28.0 monitor wrote `fired` with no record of what it covered. The
+    upgraded monitor takes its first beat as the baseline, so a later rise escalates, and an unchanged
+    episode still escalates only once."""
+    hb = tmp_path / "hb.json"
+    state_path = default_state_path(hb)
+    state_path.write_text(
+        json.dumps({"first_unacked_ts": TOWER_TS, "last_escalated_ts": TOWER_TS + 900, "fired": True})
+    )
+    os.chmod(state_path, 0o600)
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    assert (monitor.state.fired, monitor.state.escalated_count) == (True, None)
+    await _run_beats(monitor, hb, [(1000, 1, 3), (5000, 1, 3)])
+    assert channel.pages == []
+    assert (monitor.state.escalated_opened, monitor.state.escalated_count) == (3, 1)
+    await _run_beats(monitor, hb, [(6000, 2, 4), (6900, 2, 4)])
+    assert len(channel.pages) == 1
+
+
 async def test_the_rearm_wait_survives_a_monitor_restart(tmp_path: Path) -> None:
     hb = tmp_path / "hb.json"
     channel = RecordingChannel()

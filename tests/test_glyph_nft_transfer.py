@@ -55,15 +55,28 @@ class _Harness:
     on a fraction of real sends.
     """
 
-    def __init__(self, *, fund_value: int, hold_nft: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        fund_value: int,
+        hold_nft: bool = True,
+        index_fund_value: int | None = None,
+        index_nft_value: int | None = None,
+    ) -> None:
         self.owner_key = PrivateKey()
         self.fund_key = PrivateKey()
         self.ref = GlyphRef(txid="aa" * 32, vout=0)
         self.nft_script = build_nft_locking_script(Hex20(self.owner_key.public_key().hash160()), self.ref)
         self.fund_spk = P2PKH().lock(self.fund_key.address()).serialize()
 
-        self.nft_utxo = UtxoRecord(tx_hash="bb" * 32, tx_pos=1, value=NFT_VALUE, height=100)
-        self.fund_utxo = UtxoRecord(tx_hash="cc" * 32, tx_pos=1, value=fund_value, height=100)
+        # The index's amounts may differ from the chain's (a stale or lying server); the txmap
+        # below is the chain.
+        self.nft_utxo = UtxoRecord(
+            tx_hash="bb" * 32, tx_pos=1, value=NFT_VALUE if index_nft_value is None else index_nft_value, height=100
+        )
+        self.fund_utxo = UtxoRecord(
+            tx_hash="cc" * 32, tx_pos=1, value=fund_value if index_fund_value is None else index_fund_value, height=100
+        )
 
         txmap = {
             "bb" * 32: _src(1, self.nft_script, NFT_VALUE),
@@ -354,6 +367,55 @@ class TestFtSelectionDoesNotRefuseWhatItPicked:
         assert sum(t[0].ft_amount for t in selected) == 100, "raided the large holding"
 
 
+class TestFtHoldingsAreReadOffTheChain:
+    """`select_ft_inputs` promises a holding is never inferred from an index. Two ways it was:
+    the amount came from the index's `UtxoRecord.value` rather than the fetched output, and an
+    outpoint the index listed twice was counted (and selected) twice."""
+
+    @staticmethod
+    def _one_holding(*, chain_value: int, index_value: int, listed: int = 1):
+        from pyrxd.glyph.script import build_ft_locking_script
+
+        ref = GlyphRef(txid="aa" * 32, vout=0)
+        key = PrivateKey()
+        spk = build_ft_locking_script(Hex20(key.public_key().hash160()), ref)
+        txid = "dd" * 32
+        rec = UtxoRecord(tx_hash=txid, tx_pos=0, value=index_value, height=1)
+        wallet = MagicMock()
+        wallet.collect_spendable = AsyncMock(return_value=[(rec, key.address(), key)] * listed)
+        client = MagicMock()
+        client.get_transaction = AsyncMock(side_effect=lambda t: {txid: _src(0, spk, chain_value)}[str(t)])
+        return ref, wallet, client
+
+    @pytest.mark.asyncio
+    async def test_an_index_that_over_reports_does_not_raise_the_balance(self) -> None:
+        from pyrxd.glyph.transfer import select_ft_inputs
+
+        ref, wallet, client = self._one_holding(chain_value=100, index_value=1_000_000)
+        with pytest.raises(InsufficientFundsError, match="have 100"):
+            await select_ft_inputs(wallet, ref, 500, client)
+
+    @pytest.mark.asyncio
+    async def test_the_selected_amount_is_the_on_chain_value(self) -> None:
+        """Honest path, and the build side: the input carries the output's own value."""
+        from pyrxd.glyph.transfer import select_ft_inputs
+
+        ref, wallet, client = self._one_holding(chain_value=100, index_value=7)
+        (ft, _addr, _key), *rest = await select_ft_inputs(wallet, ref, 100, client)
+        assert rest == []
+        assert ft.value == ft.ft_amount == 100
+
+    @pytest.mark.asyncio
+    async def test_an_outpoint_listed_twice_is_counted_once(self) -> None:
+        from pyrxd.glyph.transfer import select_ft_inputs
+
+        ref, wallet, client = self._one_holding(chain_value=300, index_value=300, listed=2)
+        with pytest.raises(InsufficientFundsError, match="have 300"):
+            await select_ft_inputs(wallet, ref, 500, client)
+        selected = await select_ft_inputs(wallet, ref, 300, client)
+        assert len(selected) == 1, "the same outpoint was selected twice: a double-spend"
+
+
 class TestTheDocumentedExceptionIsTheOneRaised:
     """``build_nft_transfer`` promised ``ValidationError`` and raised bare ``ValueError``.
 
@@ -417,3 +479,39 @@ class TestTheSizeCheckAlsoKeepsTheDocumentedContract:
             assert any(kw.arg == "error_type" for kw in call.keywords), (
                 "assert_pays_for_its_size defaults to a bare ValueError; the docstring promises ValidationError"
             )
+
+
+class TestNftAndFeeInputsAreReadOffTheChain:
+    """Release panel (lanes 2, 3): #1013 moved FT inputs to the fetched output's amount, but the NFT
+    input and the fee input still signed with the index's `UtxoRecord.value`. A lying index could not
+    move funds (the sighash commits to the amount, so the node refuses), but it could make every
+    transfer fail with an opaque node error, or pick a fee input too small to pay."""
+
+    @pytest.mark.asyncio
+    async def test_the_transfer_signs_with_the_on_chain_amounts(self) -> None:
+        chain_fund = h_fund_value()
+        h = _Harness(fund_value=chain_fund, index_fund_value=chain_fund * 50, index_nft_value=NFT_VALUE * 9)
+        build = await h.build()
+        assert build.tx.inputs[0].satoshis == NFT_VALUE
+        assert build.tx.inputs[1].satoshis == chain_fund
+        assert build.tx.outputs[0].satoshis == NFT_VALUE, "the singleton was re-locked at the index's value"
+        assert sum(o.satoshis for o in build.tx.outputs) + build.fee == NFT_VALUE + chain_fund
+
+    @pytest.mark.asyncio
+    async def test_an_index_that_over_reports_the_fee_input_does_not_pick_it(self) -> None:
+        """The chain holds less than the bar; the index says plenty. No funding is found."""
+        h = _Harness(fund_value=100, index_fund_value=10**9)
+        with pytest.raises(InsufficientFundsError):
+            await h.build()
+
+    @pytest.mark.asyncio
+    async def test_find_plain_rxd_utxo_returns_the_on_chain_amount(self) -> None:
+        """Honest path for the direct contract: a UTXO the chain says is large enough is found,
+        and the returned record carries the chain's amount."""
+        from pyrxd.glyph.transfer import find_plain_rxd_utxo
+
+        h = _Harness(fund_value=50_000, index_fund_value=50_000)
+        found = await find_plain_rxd_utxo(
+            [(h.fund_utxo, h.fund_key.address(), h.fund_key)], h.client, exclude=set(), needed=40_000
+        )
+        assert found is not None and found[0].value == 50_000

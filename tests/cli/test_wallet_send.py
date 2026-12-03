@@ -154,3 +154,19 @@ def test_fee_rate_help_says_per_byte_not_per_kB(runner: CliRunner) -> None:
     result = runner.invoke(wallet_group, ["send", "--help"])
     assert "per BYTE" in result.output
     assert "per kB" not in result.output
+
+
+def test_send_refuses_to_fall_back_while_the_agent_is_busy(runner: CliRunner, tmp_path: Path) -> None:
+    # Review finding: a busy agent (accepts, does not answer: it is waiting on a
+    # confirmation) read as "no agent", so send asked the user to type the mnemonic.
+    client = _funded_client_for(HdWallet.from_mnemonic(MNEMONIC)._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    (tmp_path / "wallet.dat").write_bytes(b"placeholder")  # the fallback would otherwise prompt
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as busy:
+        busy.bind(str(tmp_path / "agent.sock"))
+        busy.listen(4)  # accepts into the backlog, never answers
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx, input="")
+    assert result.exit_code != 0
+    assert "busy" in result.output
+    assert "mnemonic" not in result.output.lower()
+    client.broadcast.assert_not_awaited()

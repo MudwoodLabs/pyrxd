@@ -187,8 +187,20 @@ class TestUntrustedResponses:
 
         assert ei.value.have == 0
 
-    async def test_float_depth_is_floored_not_rejected(self) -> None:
-        reader = _Reader([{"confirmations": 2.9}])
+    @pytest.mark.parametrize("fractional", [1.5, 2.9, 1.0000001])
+    async def test_a_fractional_depth_reads_as_zero_not_as_its_floor(self, fractional) -> None:
+        # `int(1.5)` is 1, so `{"confirmations": 1.5}` satisfied `min_confirmations=1`. This test
+        # used to assert that floor as intended, against `_confirmations_of`'s own docstring: no
+        # node reports a fractional depth, and a value that is not one is not a depth.
+        reader = _Reader([{"confirmations": fractional}])
+        _recorded, sleep = _sleeps()
+
+        with pytest.raises(ConfirmationTimeoutError) as ei:
+            await wait_for_confirmation(reader, _TXID, sleep=sleep, clock=_FakeClock(), max_iterations=1)
+        assert ei.value.have == 0
+
+    async def test_an_integral_float_depth_still_counts(self) -> None:
+        reader = _Reader([{"confirmations": 2.0}])
         _recorded, sleep = _sleeps()
 
         assert await wait_for_confirmation(reader, _TXID, min_confirmations=2, sleep=sleep) == 2
@@ -217,11 +229,30 @@ class TestArgumentValidation:
             {"timeout_s": True},
             {"max_iterations": -1},
             {"max_iterations": 1.5},
+            {"max_iterations": 0},
+            {"max_iterations": True},
+            {"max_iterations": False},
         ],
     )
     async def test_rejects_nonsense(self, kwargs) -> None:
         with pytest.raises(ValidationError):
             await wait_for_confirmation(_Reader([{"confirmations": 1}]), _TXID, **kwargs)
+
+    async def test_a_refused_max_iterations_never_polls(self) -> None:
+        # `max_iterations=0` passed the `< 0` check and still polled once, because the bound is
+        # tested after the poll; `True` passed as 1. A bound of zero polls cannot return a depth.
+        for bad in (0, True, False):
+            reader = _Reader([{"confirmations": 1}])
+            with pytest.raises(ValidationError, match="max_iterations"):
+                await wait_for_confirmation(reader, _TXID, max_iterations=bad)
+            assert reader.calls == 0
+
+    async def test_max_iterations_one_polls_exactly_once(self) -> None:
+        reader = _Reader([{"confirmations": 0}])
+        _recorded, sleep = _sleeps()
+        with pytest.raises(ConfirmationTimeoutError):
+            await wait_for_confirmation(reader, _TXID, sleep=sleep, clock=_FakeClock(), max_iterations=1)
+        assert reader.calls == 1
 
     async def test_rejects_a_malformed_txid(self) -> None:
         # Txid() is the trust-boundary check; a bad id must fail before any polling.
@@ -263,7 +294,8 @@ def test_non_finite_confirmations_are_treated_as_zero_depth(literal):
 
 def test_finite_depths_still_work():
     assert _confirmations_of({"confirmations": 3}) == 3
-    assert _confirmations_of({"confirmations": 2.9}) == 2
+    assert _confirmations_of({"confirmations": 2.0}) == 2
+    assert _confirmations_of({"confirmations": 2.9}) == 0  # a fraction is not a depth; never its floor
     assert _confirmations_of({"confirmations": -5}) == 0
     assert _confirmations_of({"confirmations": True}) == 0
 

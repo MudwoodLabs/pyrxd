@@ -8,6 +8,99 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
+- **`AgentClient.lock()` returns `bool` and can raise.** It returned `None` and swallowed every
+  "unavailable" error. It now returns `True` once the agent confirms the lock and `False` when no
+  agent is reachable, raises `SignerBusyError` when the agent is running but does not answer (the
+  lock is not confirmed), and raises `SignerError` when the agent refuses. Code that relied on it
+  never raising must catch these.
+- **`ElectrumXClient.get_balance` (and `FailoverElectrumXClient.get_balance`) return
+  `tuple[Photons, int]`, not `tuple[Photons, Photons]`; the unconfirmed value may be negative.**
+  The Electrum protocol's `unconfirmed` is the mempool delta, negative while an unmined
+  transaction spends confirmed coins. It was read as a non-negative amount, so every such wallet
+  got "Malformed balance response" and the failover client discarded a healthy endpoint for it.
+  The value is bounded so that `confirmed + unconfirmed` lies in `[0, MAX_MONEY]`. Code that
+  treated the second value as a non-negative `Photons` must allow a negative `int`.
+- **`MultiSourceBtcFundingReader` fails closed in two cases it used to accept.**
+  `read_output_amount_sats` and `read_confirmed_unspent_output` now raise `NetworkError`:
+  - when the sources disagree and no single answer is backed by the quorum and by more sources
+    than any other answer. A tie used to go to the first reader in the list, so a first source
+    that reported a below-dust value against another source's above-dust one won with one vote
+    (a below-dust value needs no quorum), and the confirmation read that followed ran in
+    single-source dust mode. A single answer at or below the dust cap, with no source
+    disagreeing, is still accepted;
+  - when an answer that needs the quorum is not also backed by a majority of the CONFIGURED
+    sources. Failed sources were dropped before the vote, so with five sources at quorum 2, two
+    colluding sources outvoted one honest source once the other two were unreachable, or won
+    alone with three unreachable. `MultiSourceBtcDataSource` already applied this rule. The
+    default 2-of-3 with one source down still passes. In effect a `quorum` below a majority of the
+    configured readers (`len(readers) // 2 + 1`) no longer lowers the bar for an above-dust or
+    disputed answer: for example `quorum=1` of two readers with one down now raises. This rule
+    covers the amount and the output read; the confirmation depth (`confirmations()`) still
+    counts only the sources that answered, at `quorum`.
+- **`RxinDexerClient`: `IndexerStats.from_response` raises `RxinDexerError`, not `TypeError` or
+  `ValueError`, and `wave_get_subdomains` refuses any entry that is not a string.** A stats field
+  that is present must be a non-negative whole number (`null`, `"x"`, `1.9` and `true` used to
+  raise a bare error or read as 1). Pinned RXinDexer's `wave.get_subdomains` answers with
+  prefix-tree branches (`{"char", "ref"}`), which do not name the subdomains, and each was
+  returned as the printed dict. That shape now raises `RxinDexerError`, so
+  `wave_get_subdomains` returns nothing usable from a real upstream RXinDexer; it returns names
+  only from an indexer that answers with name strings.
+- **`wait_for_confirmation` refuses `max_iterations=0` and a boolean `max_iterations`.** The bound
+  is tested after each poll, so `0` still polled once, and `True` passed as 1. Both now raise
+  `ValidationError`; the bound must be an int of at least 1, or `None`.
+- **`BitcoinCoreRpcSource` raises `NetworkError` for a reply that is not a JSON-RPC envelope,
+  where it raised `AttributeError` or `KeyError`.** A reply of `[]` or `null` raised
+  `AttributeError` and `{}` raised `KeyError`, past every caller that contains a bad source with
+  `except NetworkError`. A reply must now be an object carrying `result` or `error`.
+- **`ChainTracker` refuses a single header source, and checks each header's proof of work.** It
+  compared the Merkle root in an 80-byte header from one server, so that server could write any
+  root into a header and every `MerklePath.verify` passed. `ChainTracker(source)` now requires a
+  `MultiSourceBtcDataSource` over at least two sources, whose majority rule makes distinct
+  operators agree on the header bytes; any other source raises `ValidationError` unless
+  `allow_single_source=True` is passed. Every header must also be 80 bytes with valid proof of
+  work against its own `nBits` under Bitcoin's compact-target rule, so regtest and signet headers
+  still verify (`ValidationError` / `SpvVerificationError`); that is not a difficulty check.
+  `MerklePath.verify` with a `ChainTracker` can now raise these as well as return `False`. `MultiSourceBtcDataSource.source_count` is new.
+- **A same-source failover no longer passes over a server's answer.** `SameSourceFailover` tried
+  the next URL on any `NetworkError`, including a TLS pin mismatch, a server inconsistency, too few
+  confirmations, a fee or policy refusal and "method not found", so a URL that failed its pin check
+  was skipped and the next URL's answer returned. Those errors, and every other public
+  `NetworkError` subclass in `pyrxd.security.errors`, are now raised from the URL that gave them.
+  A plain `NetworkError`, `OSError` or `TimeoutError` still fails over. `MempoolSpaceFundingReader`
+  now raises the new `OutputStateAnswer` (a `NetworkError`) for "already spent", "unconfirmed or
+  unknown" and an unusable spender record, so for those three answers a lagging mirror of one
+  operator can no longer turn that operator's answer into a friendlier one. Other reads still raise
+  a plain `NetworkError` for some answers (for example, a spender whose bytes cannot be fetched or
+  do not spend the outpoint), and those still fail over.
+- **`NetworkProfile` refuses one endpoint listed twice with different settings.** De-duplication
+  kept the first spelling, so a server listed once unpinned and once with `spki_pins` silently
+  ended up unpinned. Duplicates whose SPKI pins or declared operator differ now raise
+  `ValidationError`; identical duplicates still fold into one.
+- **`pyrxd.swap.rswp.net_position` keys an NFT position `nft:<txid>:<vout>`.** It keyed every
+  token position `ft:<txid>:<vout>`, labelling an NFT as fungible. A lookup by the old `ft:` key for
+  an NFT now misses; use `nft:`. FT and RXD keys are unchanged, and the keys are only returned,
+  never persisted.
+- **`SpvProofBuilder.build` raises `SpvVerificationError` for a malformed raw transaction or
+  txid, as its docstring says.** A non-hex `raw_tx_hex` raised `ValueError`, and one that
+  `strip_witness` could not parse raised `ValidationError`; a non-hex `txid_be` raised `ValueError`.
+  All three now raise `SpvVerificationError`. Code that caught `ValueError` or `ValidationError`
+  around `build` for these must catch `SpvVerificationError`.
+- **`verify_tx_in_block` raises `ValidationError` for a malformed txid.** A non-hex 64-character
+  txid raised `ValueError`; a hex txid of the wrong length, or one containing whitespace, raised
+  `SpvVerificationError` ("does not match txid"). All now raise `ValidationError`, before any
+  hashing. `compute_root` already raised `ValidationError` for a non-hex or wrong-length txid; a
+  64-character txid containing whitespace, which it used to hash as the shorter value
+  `bytes.fromhex` reads from it, now raises `ValidationError` too.
+- **`strip_witness` raises `ValidationError` for a segwit transaction with bytes after its
+  locktime.** It returned the stripped transaction without them, so a padded transaction got the
+  genuine one's txid. A legacy transaction is still returned unparsed, so its padding stays in the
+  bytes that are hashed.
+- **The sighash preimage raises `ValidationError` for an output script with a truncated push**
+  (a push whose size operand or data runs past the end of the script). A script ending in a bare
+  `OP_PUSHDATA1` raised `IndexError`; every other such script was hashed without error. Radiant
+  Core's `GetPushRefs` fails on such a script and the node throws instead of hashing it, so there
+  is no consensus value to sign. `Transaction.preimage`, `tx_preimage` and `tx_preimages` raise it
+  whenever they walk that output. The preimage of every well-formed script is unchanged.
 - **`RadiantChainIO.broadcast` raises a broadcast echo mismatch as itself, not as `NetworkError`
   (#789).** When the broadcast client's reply names a txid other than the one hashed from the
   bytes sent, it raises the new `pyrxd.gravity.radiant_leg.RadiantEchoMismatch`, a
@@ -35,9 +128,85 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `FeePoolExhaustedError` and returns `FAILED` (kind `fee_pool_exhausted`) with the pool's cap,
   dispensed and remaining photons, instead of letting it escape as a generic `FAILED`. The claim is
   not marked seen, so a funded pool claims on the next tick.
+- **`HdWallet` refuses an account outside `[0, 2**31)`, and `HdWallet.load` refuses a file that
+  records one.** Old: `account=-1` was accepted and formatted as the step `/-1'`, which BIP32
+  parsing turned into the UNhardened index `2**31 - 1`, so the wallet derived at
+  `m/44'/<coin>'/2147483647/...`, keys no other wallet reproduces (any `-2**31 <= account < 0`
+  derived at index `2**31 + account`; other out-of-range values raised on every derivation). The
+  CLI already refused a negative `--account`, so only the Python API could save such a file. New:
+  the constructor, `from_mnemonic` and `load` raise `ValidationError`. For a saved negative
+  account, `load`'s message names the file's account and the exact path its keys were at; recover
+  them with `pyrxd.hd.bip32.ckd(master_xprv_from_seed(seed_from_mnemonic(mnemonic)),
+  "m/44'/<coin>'/<2**31 + account>/<change>/<index>")` and sweep them to a valid wallet.
+- **`bip32_derive_xkeys_from_xkey` derives below a relative base path, and refuses a path with no
+  root.** Old: `path="./0'"` was replaced by `.`, so keys came from `xkey/<change>/i` instead of
+  `xkey/0'/<change>/i`, and a path without an `m` or `.` root was silently dropped the same way.
+  New: every level is kept, and an unrooted path raises `ValidationError`. A bare `m`, `m/` (the
+  default) or `.` still derives from the key itself.
+- **`verify_signed_text` returns `True` for a valid testnet signature.** Old: the address was
+  rebuilt with the mainnet prefix whatever the address said, so a testnet key's own `sign_text`
+  output returned `False`. New: the network comes from the address; an address that does not
+  decode, or names no known network, returns `False` without raising.
+- **`RxdWallet.send_max` sweeps confirmed UTXOs only, as documented, and refuses when none is
+  confirmed.** Old: mempool UTXOs (height 0) were swept too. New: they are left in place, and
+  with no confirmed UTXO it raises `ValidationError` and broadcasts nothing.
+- **`PrivateKey.decrypt` raises `ValidationError` for malformed magic bytes and a malformed
+  ephemeral public key.** Old: non-UTF-8 magic raised `UnicodeDecodeError` and a bad ephemeral key
+  raised coincurve's `ValueError`. `ValidationError` is not a `ValueError` subclass, so a caller
+  catching `ValueError` around `decrypt` must catch `ValidationError` too.
+- **`Hex32.from_hex` and `Hex20.from_hex` refuse whitespace,** as their docstring said. Old:
+  `bytes.fromhex` skipped spaces and newlines, so `"ab cd..."` was accepted.
+- **`redact`, and so every SDK exception argument, redacts more.** A `bytearray` or `memoryview`
+  over 8 bytes (old: printed verbatim) and a string of `0x` plus more than 8 hex digits (old:
+  printed verbatim, as the prefix failed the all-hex test) become `<redacted:Nb>` and
+  `<redacted>`. So a lone `0x` ETH address or tx hash passed as a whole exception argument is now
+  redacted, as an unprefixed one already was; `0x` plus at most 8 hex digits is kept.
+- **The signing agent no longer loses a signed transaction when the person takes more than
+  2 seconds to confirm.** `AgentClient.sign` kept the connect timeout for the reply wait. The reply
+  wait for a sign is now unbounded; status, xpub and lock queries stay bounded, and a timeout or
+  reset after connecting is a typed `SignerUnavailableError` (or `SignerBusyError`), so
+  `AgentClient.is_live` no longer raises. Code that caught `OSError` or `TimeoutError` around
+  `AgentClient` calls must catch these (both are `SignerError`s).
+- **Three BTC funding reads raise `ValidationError` for a non-integral or boolean output index.**
+  `MempoolSpaceFundingReader.read_confirmed_unspent_output`,
+  `BitcoinCoreFundingReader.read_confirmed_unspent_output` and
+  `BitcoinCoreFundingReader.outpoint_spender` coerced the index with `int()`, so `1.9` and `True`
+  named output 1. They now raise `ValidationError` before any request, as the module's other
+  reads do.
+- **The signing agent's confirmation prompt declines a spend nobody answers.** `TtyConfirmer`
+  waited on its terminal with no limit, which held the daemon's serial loop and kept the seed
+  unlocked past the idle window while a same-user request waited. It now declines after
+  `timeout_s` (new keyword, default 300 seconds; `pyrxd agent unlock` passes its `--idle-timeout`),
+  and refuses a non-finite, non-positive or boolean `timeout_s` with `ValueError`.
+  The answer is read from the descriptor up to the deadline, so text then Ctrl-D, a terminal left
+  in raw mode (Enter sends a carriage return) or another reader of the same terminal no longer
+  holds the prompt past it.
+- **The signing agent's confirmation prompt asks for a code, not `y`.** Each prompt shows a fresh
+  4-character code (for example `K7MQ`, case-insensitive); typing it and pressing Enter approves,
+  and anything else declines, `y` included. Once the prompt could time out, a late `y` meant for a
+  declined prompt could approve the next spend: input left in the terminal, or still in flight
+  over ssh or held by Ctrl-S when the next prompt appeared. Input typed before the prompt is
+  written is also discarded, but only the code closes the in-flight case.
+  The code does not authenticate the person: a program running as the same user that can reach the
+  agent's terminal (for example through tmux) can still read it and approve; the signing-agent
+  how-to now says so.
+- **Ten hex validators refuse whitespace.** They checked a string's length and then that
+  `bytes.fromhex` accepted it, but `fromhex` skips whitespace, so a 64-character string holding
+  spaces passed and named a shorter value. `BtcOutpoint`, `FeeInput`, the covenant outpoint of
+  `pyrxd.gravity.htlc_spend`, the funding txid of `pyrxd.gravity.transactions`, an ETH HTLC
+  locator's `hashlock`, `NetworkProfile.genesis_hash`, `pyrxd.security.json_guards.hex_str`, a
+  Merkle sibling in `pyrxd.spv.merkle.build_branch`, `pyrxd.glyph.timelock.parse_cek_hash` and the
+  ETH key read by `pyrxd swap build-eth-refund` now raise as for any other non-hex value
+  (`parse_cek_hash` raises `ValueError`, as for its other refusals). `pyrxd.security.types.is_strict_hex` is new and exported.
 
 ### Changed
 
+- **Radiant checkpoints refreshed to block 483,840 (0.28.0 shipped 477,792) (#974, #997, #1001).**
+  `pyrxd verify` and the verification pages link at most 4,032 headers past the newest shipped
+  checkpoint, so 0.28.0 could prove a mark's block only up to block 481,824. This release reaches
+  block 487,872 (for the CLI, the mark's block plus `--min-confirmations` minus 1 must be at most
+  that, unless `pyrxd headers sync` has cached newer headers). Each refresh was written only after
+  every configured source agreed on every entry.
 - **`pyrxd glyph list` asks a second operator whether each token output is unspent (#788).**
   With two operators configured (the shipped mainnet default), each lists the wallet's token
   outputs itself, under script hashes derived from the wallet's keys, and each list is compared,
@@ -53,6 +222,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are checked: a server that hides a whole address from that scan is not caught.
 
 ### Added
+
+- **`AgentClient.state()` and `SignerBusyError`.** `state()` reports `live`, `busy` or `absent`.
+  `busy` is an agent whose socket has a listener that does not answer in time (or, on Linux, whose
+  queue is full; macOS refuses that connection like a dead listener, so it reads `absent`), which is what a running agent looks like while it waits for a person to confirm another
+  spend. `pyrxd agent status` reports the state, and its JSON gains a `state` field.
 
 - **`pyrxd swap build-eth-refund`: sign the taker's refund of an ETH or ERC-20 counter leg, and
   print it (#818).** For a swap whose resume was refused, there was no command for the ETH leg's
@@ -78,6 +252,100 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The signing agent's confirmation prompt is shown.** `TtyConfirmer` opened `/dev/tty` for
+  reading and writing in one buffered handle, which Python refuses on a terminal (it cannot seek),
+  so every prompt failed before it was shown and the spend was declined. It now opens one handle
+  to read and one to write. The failure was closed: no spend was signed without a prompt.
+- **A refused request no longer postpones the signing agent's idle auto-lock.** Every request
+  counted as activity before it was checked, including a frame with no op, an unknown op and a
+  sign request that does not parse. Only a status, xpub or parsable sign request counts now. This
+  is hygiene, not a defence: a same-user process can still keep the agent unlocked by sending a
+  status request inside each idle window.
+- **The tower escalates a new page after it restarts.** The un-ACKed page escalation re-armed only
+  when the count of critical pages opened since the process started differed from the count it
+  last escalated. That count restarts from zero with the tower, so when it climbed back to exactly
+  the escalated value as a new page opened, the new page was not escalated. It now also re-arms
+  when the number of un-ACKed pages rises above the number it escalated, and a state file from
+  before these fields takes its first beat as the baseline.
+- **Glyph NFT transfers sign the amounts the chain holds.** `find_nft_utxo` and
+  `find_plain_rxd_utxo` returned the indexer's value for each input, and the transaction was signed
+  over it (Radiant's sighash commits to each input's amount), so an indexer that misreported a
+  value produced a transfer the node rejects, or a fee other than the one shown. Both now read the
+  value from the fetched source transaction, and the fee input is checked against it.
+- **`pyrxd glyph list`'s two-operator check asks each operator for at most 8 listings at once**
+  (`pyrxd.glyph.spentness.MAX_CONCURRENT_LISTINGS`), and keeps only each listing's outpoints. It
+  asked for every listing together, so a hostile server answering each at the client's size cap
+  could exhaust memory.
+- **A maker covenant refund answered with another txid is recorded.** `maker_refund_covenant`
+  raised the mismatch without recording the refund it sent, unlike the stall and mutual refunds;
+  it now records `asset_refund_txid` and persists the record before raising.
+- **`HdWallet.save` removes its temp file when interrupted, and flushes the directory.** Only an
+  `Exception` cleaned up, so a Ctrl-C between writing and renaming left a temp file holding the
+  wallet's ciphertext beside it. The directory is now also flushed after the rename (best effort,
+  as some filesystems cannot), so the new file's name survives a crash.
+- **One malformed request no longer stops the signing agent.** Bad hex in `unsigned_tx_hex` or
+  `source_tx_hex`, `Infinity` in a numeric field, a deeply nested JSON body and an over-long
+  integer literal each raised an error the daemon did not catch, which ended `serve_forever` and
+  locked the agent. Each is now a refusal, and any other unexpected error in one connection is
+  answered with its type name only.
+- **The signing agent's idle auto-lock fires under steady traffic.** It was checked only when
+  `accept()` timed out, so connections arriving more often than the poll interval (including ones
+  that never count as activity) kept the seed unlocked. It is now checked on every pass, and the
+  request read is a deadline for the whole frame, so a same-user client sending one byte at a time
+  cannot hold the loop while its request is read. The confirmation prompt that follows is bounded
+  separately (see `TtyConfirmer` under Changed (breaking)).
+- **`pyrxd agent lock` and `pyrxd wallet send` no longer treat a busy agent as absent.** `agent
+  lock` said "nothing to lock" while the agent still held the seed; it now fails with a busy
+  error. `wallet send` refuses to fall back to typing the mnemonic while the agent is busy.
+- **`mine()` refuses a `nonce_max` past the nonce width.** Above `2**(8*nonce_width)` the workers
+  died with `OverflowError` partway through the sweep.
+- **`SatoshisPerKilobyte.compute_fee` no longer rounds an exact fee up by one photon.** It
+  computed `ceil((size / 1000) * rate)` in floating point, so 280 bytes at 25 photons/kB came to
+  8 rather than 7. It now rounds up in exact arithmetic. The same float error made
+  `pyrxd.glyph.fees` report some sizes one byte too large. Over sizes 1 to 100,000 bytes at
+  integer rates 1, 10, 25, 100, 1,000, 10,000 and 100,000 per kB, 15,189 fees drop by one photon
+  and none rise (every caller in pyrxd passes an integer rate). A float rate is read by its
+  decimal value, so 0.1 per kB is exactly 1/10.
+
+- **`wait_for_confirmation` reads a fractional confirmation depth as zero.** A server's
+  `{"confirmations": 1.5}` was floored to 1 and satisfied a threshold of 1, though
+  `_confirmations_of` documents that such a value never counts. A whole-number float such as
+  `2.0` still counts.
+- **`FailoverElectrumXClient` discards only the client a failing call used.** When another call
+  had already replaced an endpoint's client (for example while a chain check on the old one was
+  still in flight), the old client's failure discarded the endpoint and so closed the
+  replacement under the call that built it. A read or broadcast now discards the endpoint's
+  client only if it is still the one that failed.
+- **`SameSourceFailover.close` closes every member when one fails to close.** It stopped at the
+  first member whose `close` raised, leaving the remaining members' sessions open. It now closes
+  them all and then raises the first failure.
+- **`FailoverElectrumXClient` never runs a call on a client it closed during that client's chain
+  check.** The check is awaited outside the creation lock; when another call's transport fault
+  discarded and closed the endpoint's client in that window, the waiting call still ran on the
+  closed client. It now takes the endpoint's current client, chain-checked as usual, and treats
+  three discards in a row as a failure of that endpoint.
+- **The Esplora sources return a mempool transaction from `get_raw_tx(min_confirmations=0)`.**
+  `MempoolSpaceSource` and `BlockstreamSource` raised "0 confirmations, required 0" for it, where
+  `BitcoinCoreRpcSource` returns it, so `GravityTrade.wait_confirmations`' visibility probe read a
+  mempool transaction as not found. Any depth of 1 or more still refuses an unconfirmed
+  transaction, and the wait's depth probe still never reports one as confirmed.
+- **`MempoolSpaceSource.get_merkle_proof` asks the JSON proof endpoint.** It requested
+  `/tx/{txid}/merkleblock-proof`, which the Esplora API documents as a hex-encoded merkleblock in
+  plain text, and parsed the answer as the JSON proof, so it could not succeed. It now requests
+  `/tx/{txid}/merkle-proof`, as `BlockstreamSource` does. Settled from the Esplora API
+  documentation; not yet checked against the live service.
+- **An ElectrumX frame nested past the recursion limit fails the calls in flight at once.** Such
+  a frame, well inside the size cap, raised `RecursionError` in the reader task, which no handler
+  named: the task died and every pending call on the connection waited out its full timeout. The
+  reader now fails the pending calls with `NetworkError` and drops the connection, as it does for
+  an oversized frame.
+- **`Script.from_asm` reads back the ref opcodes `to_asm` writes.** `OP_PUSHINPUTREF <ref>` and
+  the other four ref opcodes were read as an opcode followed by a separate 36-byte push, which gave
+  different bytes or raised `ScriptMalformedError`. An operand that is not exactly 36 bytes of
+  lowercase hex now raises `ScriptMalformedError`.
+- **`Script.from_asm("")` returns the empty script**, which is what `to_asm` writes for it, not
+  `OP_0`. Any other input is split on single spaces as before, so the empty token `to_asm` writes
+  for a non-minimal empty push still reads back as a push.
 - **`glyph transfer-nft`, `transfer-ft`, `airdrop-ft` and `swap take` of an FT demand find the
   wallet's tokens.** They chose the token from `HdWallet.collect_spendable`, which reads each
   address's P2PKH script hash only, and a Radiant ElectrumX lists a token output under the token
@@ -165,6 +433,35 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hold the HTLC rebuild and the output-0 check the leg's resume already used. Known gap: a fund
   that has not engaged (unconfirmed, seen by no source, or confirmed but not yet `min(G, t_btc)` deep)
   is not paged, even near or past t_rxd; the runbook says what to check by hand.
+- **`Xprv.from_seed` accepts any seed BIP32 allows, 16 to 64 bytes.** It refused every seed that
+  was not 64 bytes, so BIP32 test vector 1 could not be loaded.
+- **`step_to_index` accepts `0xFFFFFFFF`,** the hardened index `2147483647'`.
+- **`HdWallet.save` writes the whole file before replacing the old one.** It ignored the count
+  `os.write` returned, so a short write (a disk filling partway) replaced the wallet file with a
+  truncated one. A write that makes no progress raises and leaves the old file in place.
+- **`PrivateKey.sign(..., k=...)` reduces `r` mod n.** An unreduced `x(R)` in `[n, p)` gave a
+  signature no verifier accepts; the chance per nonce is about 2^-128.
+- **`bytes_to_bits(b"")` returns `""`,** not `"0"`, and `bits_to_bytes("")` returns `b""`.
+- **`decode_payload` drops a malformed `creator`, `royalty`, `policy` or `rights` block instead of
+  raising.** These four blocks caught a narrower tuple than the decoder's other optional fields, so
+  a royalty whose `splits` is not a list (`"splits": 5`) raised `TypeError` out of the decoder and
+  the whole token failed to decode. They now catch the same refusals as `crypto` and `timelock`.
+- **`GlyphRef.from_contract_hex` refuses whitespace in the vout half.** It parsed the vout with
+  `bytes.fromhex`, which skips whitespace, so `"<txid> 000004 "` was read as vout 4. The whole
+  72-char id is now matched as lowercase hex; uppercase is refused in the vout half as it already
+  was in the txid half (`Txid` is lowercase only).
+- **`is_commit_script`, `is_commit_nft_script` and `is_commit_ft_script` refuse hex containing
+  whitespace.** They decoded the input with `bytes.fromhex`, which skips whitespace, so a commit
+  script's hex with spaces or a trailing newline was reported as a commit script.
+- **`select_ft_inputs` reads an FT holding's amount from the chain, and counts each outpoint
+  once.** The amount came from the ElectrumX index's `UtxoRecord.value` instead of the fetched
+  output, so a stale or lying index could raise the reported balance and the input amount of the
+  transfer. An outpoint the index listed twice was also counted twice and could be selected twice,
+  building a double-spend instead of raising `InsufficientFundsError`.
+- **`GlyphBuilder.prepare_wave_reveal(..., allow_unregistrable_wave=True)` takes the bare name.**
+  Recovering a commit made by pyrxd 0.24.0 or earlier refused `"alice"` for a payload carrying
+  `attrs.name = "alice.rxd"`, though the method documents the two as the same name. A bare name
+  is now also matched as `<name>.rxd`.
 
 ## [0.28.0] — 2026-11-07
 

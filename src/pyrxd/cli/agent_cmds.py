@@ -18,11 +18,13 @@ the same terminal if you want your shell back — ``/dev/tty`` still reaches you
 from __future__ import annotations
 
 import atexit
+import math
 import signal
 
 import click
 
-from ..agent import AgentClient, AgentDaemon, TtyConfirmer, agent_socket_path
+from ..agent import AgentClient, AgentDaemon, SignerBusyError, SignerError, TtyConfirmer, agent_socket_path
+from ..agent.confirm import DEFAULT_CONFIRM_TIMEOUT_S
 from ..agent.daemon import DEFAULT_IDLE_TIMEOUT_S
 from ..agent.hygiene import harden_process
 from ..hd.wallet import HdWallet
@@ -49,8 +51,9 @@ def agent_status(ctx: CliContext) -> None:
     """Report whether a signing agent is live on this wallet's socket."""
     sock = _socket_path(ctx)
     client = AgentClient(sock)
-    live = client.is_live()
-    payload: dict[str, object] = {"live": live, "socket": str(sock)}
+    state = client.state()
+    live = state == "live"
+    payload: dict[str, object] = {"live": live, "state": state, "socket": str(sock)}
     if live:
         payload["xpub"] = client.account_xpub()
 
@@ -59,7 +62,8 @@ def agent_status(ctx: CliContext) -> None:
     elif ctx.output_mode == "quiet":
         click.echo(emit(payload, mode="quiet", quiet_field="live"))
     else:
-        click.echo(f"agent: {'LIVE' if live else 'not running'}  ({sock})")
+        label = {"live": "LIVE", "busy": "BUSY (running, waiting for a confirmation)", "absent": "not running"}[state]
+        click.echo(f"agent: {label}  ({sock})")
         if live:
             click.echo(f"  account xpub: {payload['xpub']}")
 
@@ -69,11 +73,35 @@ def agent_status(ctx: CliContext) -> None:
 def agent_lock(ctx: CliContext) -> None:
     """Tell a running agent to lock (zeroize the seed) and shut down."""
     client = AgentClient(_socket_path(ctx))
-    if not client.is_live():
+    try:
+        locked = client.lock()
+    except SignerBusyError as exc:
+        # The agent is running (it accepted) but is waiting on a confirmation at its
+        # own terminal. Never report this as "nothing to lock": the seed may be held.
+        # If the connect succeeded, the request is queued and may take effect once that
+        # prompt is answered; if the queue was full it was never sent. Nothing confirmed
+        # either, so say so rather than claim an outcome.
+        raise UserError(
+            "the signing agent is busy and did not confirm the lock",
+            cause="it is waiting for a spend confirmation on its own terminal",
+            fix="answer that prompt (or press Ctrl-C there to lock), then check with `pyrxd agent status`",
+        ) from exc
+    except SignerError as exc:
+        raise UserError(
+            "the signing agent refused the lock request", cause=str(exc), fix="check with `pyrxd agent status`"
+        ) from exc
+    if not locked:
         click.echo("no agent running (nothing to lock)")
         return
-    client.lock()
     click.echo("agent locked (seed zeroized)")
+
+
+def _confirm_timeout(idle_timeout: float) -> float:
+    """The approve prompt waits at most the idle window, so a request nobody answers cannot hold the
+    unlocked seed past it; an idle window that is not a positive finite number gets the default."""
+    if math.isfinite(idle_timeout) and idle_timeout > 0:
+        return idle_timeout
+    return DEFAULT_CONFIRM_TIMEOUT_S
 
 
 @agent_group.command(name="unlock")
@@ -153,7 +181,7 @@ def agent_unlock(ctx: CliContext, idle_timeout: float, auto_confirm_under: int, 
     daemon = AgentDaemon(
         wallet,
         socket_path=sock,
-        confirm=TtyConfirmer(auto_confirm_under=auto_confirm_under),
+        confirm=TtyConfirmer(auto_confirm_under=auto_confirm_under, timeout_s=_confirm_timeout(idle_timeout)),
         idle_timeout_s=idle_timeout,
     )
 

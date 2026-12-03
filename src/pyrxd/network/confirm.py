@@ -154,6 +154,10 @@ def _confirmations_of(info: Any) -> int:
     # traceback. On the mint path that happens AFTER the commit is already on-chain.
     if isinstance(raw, float) and not math.isfinite(raw):
         return 0
+    # Nor a fraction: `int(1.5)` is 1, so `{"confirmations": 1.5}` satisfied a threshold of 1.
+    # No node reports a fractional depth; a value that is not a whole number is not a depth.
+    if isinstance(raw, float) and not raw.is_integer():
+        return 0
     depth = int(raw)
     return depth if depth > 0 else 0
 
@@ -197,7 +201,7 @@ async def wait_for_confirmation(
         clock: monotonic-ish time source — inject to reach the timeout branch. It is
             read once at entry, then twice per iteration (the deadline test and the sleep clamp); a clock that never advances
             never times out, which is why ``max_iterations`` exists.
-        max_iterations: hard bound on poll count. ``None`` = unbounded (the
+        max_iterations: hard bound on poll count, ``>= 1``. ``None`` = unbounded (the
             production default). Exhausting it raises the same timeout error with
             ``reason="max_iterations"`` — fail-closed, never a silent "confirmed".
     """
@@ -236,8 +240,12 @@ async def wait_for_confirmation(
             "node, not a faster confirmation"
         )
     _assert_positive_finite(timeout_s, what="wait_for_confirmation timeout_s", maximum=_MAX_WAIT_TIMEOUT_S)
-    if max_iterations is not None and (not isinstance(max_iterations, int) or max_iterations < 0):
-        raise ValidationError("wait_for_confirmation max_iterations must be a non-negative int or None")
+    # >= 1, and not a bool: the bound is tested AFTER each poll, so `0` still polled once (and
+    # could return a depth from a call it had said it would never make), and `True` passed as 1.
+    if max_iterations is not None and (
+        not isinstance(max_iterations, int) or isinstance(max_iterations, bool) or max_iterations < 1
+    ):
+        raise ValidationError("wait_for_confirmation max_iterations must be an int >= 1 or None")
 
     watched = Txid(str(txid))
     start = clock()

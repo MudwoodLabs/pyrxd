@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -7,6 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 from pyrxd.security.errors import ValidationError
 from pyrxd.security.types import Hex20, Txid
+
+#: The 72-char explorer contract id: display-order txid + big-endian vout, lowercase hex.
+_CONTRACT_HEX_RE = re.compile(r"^[0-9a-f]{72}\Z")
 
 if TYPE_CHECKING:
     # Imported only for type checking; at runtime PEP 563 makes the annotation
@@ -138,12 +142,12 @@ class GlyphRef:
             raise ValidationError(
                 f"contract_hex must be 72 hex chars (32-byte txid + 4-byte vout), got {len(contract_hex)}"
             )
-        try:
-            vout_bytes = bytes.fromhex(contract_hex[64:])
-        except ValueError as exc:
-            raise ValidationError("contract_hex contains non-hex characters") from exc
+        # A strict pattern, not `bytes.fromhex`, which skips whitespace: ' 000004 ' parsed as
+        # vout 4. Lowercase only, as `Txid` requires of the txid half.
+        if not _CONTRACT_HEX_RE.match(contract_hex):
+            raise ValidationError("contract_hex contains non-hex characters (lowercase hex only)")
         txid = contract_hex[:64]
-        vout = int.from_bytes(vout_bytes, "big")
+        vout = int(contract_hex[64:], 16)
         return cls(txid=Txid(txid), vout=vout)
 
 
