@@ -71,6 +71,7 @@ import json
 import logging
 import math
 import os
+import re
 import stat
 import sys
 import time
@@ -143,6 +144,8 @@ class BeatReading:
     schema_version: int | None
     error: str | None = None
     opened: int | None = None
+    #: The tower process's boot token (``None`` from an older tower). A change means a restart.
+    boot: str | None = None
 
     def __post_init__(self) -> None:
         if self.ts is not None and not isinstance(self.ts, (int, float)):
@@ -161,6 +164,10 @@ class BeatReading:
     @property
     def schema_known(self) -> bool:
         return self.schema_version == HEARTBEAT_SCHEMA_VERSION
+
+
+#: A heartbeat's boot token: what ``FileHeartbeat`` writes (16 hex characters), with room to spare.
+_BOOT_RE = re.compile(r"[0-9a-f]{1,64}")
 
 
 def read_beat(path: str | Path) -> BeatReading:
@@ -193,7 +200,12 @@ def read_beat(path: str | Path) -> BeatReading:
     opened = data.get("critical_opened")
     if not isinstance(opened, int) or isinstance(opened, bool) or opened < 0:
         opened = None
-    return BeatReading(ts=None if ts is None else float(ts), unacked=unacked, schema_version=version, opened=opened)
+    boot = data.get("boot")
+    if not isinstance(boot, str) or not _BOOT_RE.fullmatch(boot):
+        boot = None
+    return BeatReading(
+        ts=None if ts is None else float(ts), unacked=unacked, schema_version=version, opened=opened, boot=boot
+    )
 
 
 def preflight_heartbeat(path: str | Path) -> BeatReading:
@@ -267,6 +279,9 @@ class EscalationState:
     escalated_opened: int | None = None
     escalated_count: int | None = None
     rearm_since_ts: float | None = None
+    # The tower boot the last escalation went out on. The count and counter start again on a tower
+    # restart, so after one an equal pair can be different pages (release Mythos C-1).
+    escalated_boot: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("first_unacked_ts", "last_escalated_ts", "rearm_since_ts"):
@@ -280,6 +295,10 @@ class EscalationState:
         for name in ("fired", "blind_warned", "blind_fired"):
             if not isinstance(getattr(self, name), bool):
                 raise ValidationError(f"EscalationState {name} must be a bool")
+        if self.escalated_boot is not None and (
+            not isinstance(self.escalated_boot, str) or not _BOOT_RE.fullmatch(self.escalated_boot)
+        ):
+            raise ValidationError("EscalationState escalated_boot must be a boot token or None")
         if self.fired and self.first_unacked_ts is None and self.last_escalated_ts is None:
             raise ValidationError("EscalationState cannot be `fired` with no timestamps recorded")
 
@@ -293,6 +312,7 @@ class EscalationState:
             "escalated_opened": self.escalated_opened,
             "escalated_count": self.escalated_count,
             "rearm_since_ts": self.rearm_since_ts,
+            "escalated_boot": self.escalated_boot,
         }
 
 
@@ -362,6 +382,7 @@ def _load_state(path: Path) -> EscalationState:
             escalated_opened=parsed.get("escalated_opened"),
             escalated_count=parsed.get("escalated_count"),
             rearm_since_ts=parsed.get("rearm_since_ts"),
+            escalated_boot=parsed.get("escalated_boot"),
         )
     except (UnicodeDecodeError, ValueError, AttributeError, ValidationError) as exc:
         logger.error("escalation state %s is corrupt (%s) — starting FRESH", path, exc)
@@ -620,6 +641,7 @@ class EscalationMonitor:
                 last_escalated_ts=beat_ts,
                 escalated_opened=beat.opened,
                 escalated_count=beat.unacked,
+                escalated_boot=beat.boot,
                 rearm_since_ts=None,
             )
             escalated = True
@@ -660,9 +682,20 @@ class EscalationMonitor:
         # Either signal means a newer page. The counter alone is not enough: it lives in the tower's
         # memory and restarts from 0, so a restarted tower that reopens its live pages can climb back to
         # the escalated value exactly as a new CRITICAL opens, and only the count shows that one.
+        if st.escalated_boot is None and beat.boot is not None:
+            # Escalated before this monitor read boot tokens (or by an older tower): take this beat's
+            # boot as the baseline, as the counter keys above are for a pre-0.29 state file.
+            st = replace(st, escalated_boot=beat.boot)
+            self._state = st
         newer = st.escalated_count is not None and beat.unacked > st.escalated_count
         if beat.opened is not None and st.escalated_opened is not None:
             newer = newer or beat.opened != st.escalated_opened
+        # A tower restart: what is open now was re-opened or opened by the new process, and the pair
+        # it reports may equal the escalated one by coincidence (a resolved page replaced by a new
+        # one). Count it as newer; a page still un-ACKed past the threshold after a restart is worth
+        # the second channel again, the same as a counter that fell (release Mythos C-1).
+        if beat.boot is not None and st.escalated_boot is not None:
+            newer = newer or beat.boot != st.escalated_boot
         if not newer:
             if st.rearm_since_ts is not None:
                 # The count fell back to what was escalated: the newer page is gone, so a later rise
@@ -722,6 +755,7 @@ class EscalationMonitor:
             blind_fired=False,
             escalated_opened=None,
             escalated_count=None,
+            escalated_boot=None,
             rearm_since_ts=None,
         )
         return EscalationVerdict(
@@ -825,7 +859,12 @@ class EscalationMonitor:
             swap_id=_WATCHTOWER,
             intent=None,
             severity=Severity.INFO,
-            message="escalation cleared: all CRITICAL watchtower pages are acknowledged (unacked_critical=0)",
+            # Not "acknowledged": the count also reaches 0 when the situation closes or the tower
+            # restarts with nothing live, and nobody ACKed anything then (release Mythos C-2).
+            message=(
+                "escalation cleared: no un-ACKed CRITICAL watchtower page is outstanding now "
+                "(unacked_critical=0). This does not mean anyone acknowledged it; check the tower's pages."
+            ),
             recommended_action=None,
             deadline_rxd_height=None,
             low_corroboration=False,

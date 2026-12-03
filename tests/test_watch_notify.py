@@ -142,7 +142,10 @@ def test_file_heartbeat_writes_atomically(tmp_path):
         ReconcileResult("b", Decision(Intent.WATCH, reason="y")),
     ]
     hb(5, results)
-    assert json.loads((tmp_path / "hb.json").read_text()) == {
+    written = json.loads((tmp_path / "hb.json").read_text())
+    boot = written.pop("boot")  # a fresh random token per writer (release Mythos C-1)
+    assert isinstance(boot, str) and len(boot) == 16 and int(boot, 16) >= 0
+    assert written == {
         # `schema_version` is additive: `heartbeat_age_s`/`DeadMansSwitch` read only `ts`, but a
         # consumer that interprets MORE than ts (the escalation monitor reads unacked_critical)
         # must be able to refuse a payload shape it does not know.

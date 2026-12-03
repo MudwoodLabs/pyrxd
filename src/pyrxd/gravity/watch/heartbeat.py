@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -53,7 +54,8 @@ _CLOCK_SKEW_TOLERANCE_S = 60.0
 #: v1 = ``{schema_version, ts, tick, swaps, paged, squeezed, undelivered, errored,
 #: min_deadline_rxd_height}`` plus ``unacked_critical`` when the count source is wired, and
 #: ``critical_opened`` (additive) when its counter is wired: how many CRITICAL situations have opened
-#: since the tower started, which only rises within one tower process.
+#: since the tower started, which only rises within one tower process. ``boot`` (additive): a random
+#: token drawn once per heartbeat writer, so a change shows the tower restarted.
 HEARTBEAT_SCHEMA_VERSION = 1
 
 
@@ -87,6 +89,11 @@ class FileHeartbeat:
         self._clock = clock
         self._unacked = unacked_critical
         self._opened = critical_opened
+        # Drawn once per heartbeat writer, i.e. per tower process. The un-ACK'd count and the opened
+        # counter live in the tower's memory and start again on a restart, so equal values after one
+        # do not mean the same pages; this tells the escalation monitor a restart happened (release
+        # Mythos C-1). Additive: readers that do not know the key ignore it.
+        self._boot = secrets.token_hex(8)
 
     def __call__(self, iteration: int, results) -> None:
         paged = sum(1 for r in results if r.decision.intent.value.startswith("page_"))
@@ -112,6 +119,7 @@ class FileHeartbeat:
             "undelivered": undelivered,
             "errored": errored,
             "min_deadline_rxd_height": min(deadlines) if deadlines else None,
+            "boot": self._boot,
         }
         if self._unacked is not None:
             # The count source must never crash the liveness write — degrade to a -1 sentinel
