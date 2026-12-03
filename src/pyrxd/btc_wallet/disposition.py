@@ -387,7 +387,8 @@ async def read_btc_counter_disposition(
     Each reader needs ``outpoint_spender(txid, vout) -> bytes | None`` (``None`` only for "unspent",
     raising when it cannot tell), ``confirmations(txid) -> int`` and ``tx_block(txid) -> (height,
     hash) | None``. Readers are counted one per source (:func:`require_distinct_sources`), and
-    *quorum* of them must answer each read a decision rests on. Never raises for an unreadable chain:
+    *quorum* of them must answer each read a decision rests on, and a spender's depth and block need
+    the quorum and a majority of the readers, ``max(quorum, n // 2 + 1)``. Never raises for an unreadable chain:
     that is :attr:`BtcDispositionKind.UNKNOWN` with the reason."""
     readers = list(readers)
     if not readers:

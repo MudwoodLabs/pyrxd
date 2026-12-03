@@ -163,3 +163,24 @@ async def test_three_operators_still_bury_a_refund_with_one_down():
     swap.sources[2].down = True
     spend = await _spend(swap)
     assert spend.buried and spend.depth == 10, spend.reason
+
+
+async def test_one_operator_answering_alone_of_five_cannot_bury_a_mempool_refund():
+    """Re-review F1: one operator answering alone of five fell to the least-reported branch and
+    buried the refund, while two could not."""
+    swap = _covenant_swap(5)
+    swap.chain.add(swap.refund_tx())  # in the mempool
+    swap.sources[0].depth_bonus = 100
+    for down in swap.sources[1:]:
+        down.down = True
+    spend = await _spend(swap)
+    assert not spend.buried and spend.disputed, spend.reason
+
+
+async def test_HONEST_one_operator_asked_still_buries_on_its_own_depth():
+    """The single-source shape (regtest): one operator asked, at depth 10, buries; whether that ends
+    a record on a value-bearing chain is the coordinator's rule."""
+    swap = _covenant_swap(1)
+    swap.chain.add(swap.refund_tx(), height=swap.chain.tip - 9)
+    spend = await _spend(swap)
+    assert spend.buried and spend.depth == 10, spend.reason

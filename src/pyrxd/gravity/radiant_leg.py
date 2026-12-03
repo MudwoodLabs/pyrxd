@@ -1240,8 +1240,8 @@ class CovenantSpend:
     the larger of :data:`~pyrxd.gravity.funding_spv.MIN_REPORTING_OPERATORS` and ``n // 2 + 1`` of the ``n``
     identified operators asked, one depth per operator, the least it reports), so operators that
     over-report, through however many hosts, cannot bury the spend unless they are a majority of those
-    asked, and, among three or more operators, one that under-reports cannot hold it down; with fewer
-    operators answering it is the least any source reports, and with at least two but fewer than that
+    asked, and, among three or more operators, one that under-reports cannot hold it down; with one
+    operator asked it is the least any source reports, and with two or more asked but fewer than that
     majority answering the spend is never ``buried``. ``disputed`` is a spend not buried at that depth
     that some source reports buried, the reports differing by more than the burial or too few operators
     answering: the caller must not wait that out in silence. ``operators`` counts the distinct identified operators among the answering sources
@@ -1918,7 +1918,7 @@ class RadiantCovenantLeg:
         bytes by the leaf it took, never by its txid: the refund leaf's scriptSig is the selector
         ``OP_1`` alone and its single output pays the maker's holder script; the claim leaf's opens
         ``H`` and pays the taker's. Consensus binds each leaf to its output, so a spend that matches
-        neither is ``UNKNOWN``. ``buried`` is the depth a quorum vouches for at or above *burial_blocks*
+        neither is ``UNKNOWN``. ``buried`` is the depth a majority of the operators asked vouches for at or above *burial_blocks*
         (:class:`CovenantSpend`).
         A source whose history of the covenant script is too long to read
         (:data:`MAX_COVENANT_HISTORY`) makes the answer ``UNKNOWN`` too; the record's own refund
@@ -1992,9 +1992,10 @@ class RadiantCovenantLeg:
         if len(per_operator) >= need:
             depth = depth_vouched_by_quorum(list(per_operator.values()), need)
             said = f"at depth {depth} (vouched by {need} of {asked} operators)"
-        elif len(per_operator) >= MIN_REPORTING_OPERATORS:
-            # Enough operators for a quorum, too few of those asked for a majority: they cannot bury it
-            # alone, and the wait is reported (``disputed``) rather than held in silence.
+        elif asked >= MIN_REPORTING_OPERATORS:
+            # Two or more operators asked, too few of them answering for a majority: those that answer
+            # cannot bury it alone, one included (re-review F1), and the wait is reported
+            # (``disputed``) rather than held in silence.
             short = True
             depth = min(a.depth for a in answers)
             said = (
@@ -2002,6 +2003,8 @@ class RadiantCovenantLeg:
                 f"and a burial needs {need})"
             )
         else:
+            # One operator asked (or none identified): the least any source reports. Whether that may
+            # end a record is the coordinator's rule (fewer than MIN_REPORTING_OPERATORS, design D4).
             depth = min(a.depth for a in answers)
             said = f"at depth {depth} (least reported)"
         known = kind is not CovenantSpendKind.UNKNOWN
