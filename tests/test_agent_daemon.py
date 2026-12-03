@@ -826,14 +826,17 @@ def test_a_sign_request_the_signer_refuses_is_not_activity() -> None:
     assert d._should_autolock(now[0]) is True
 
 
-def test_a_sign_request_that_reaches_a_person_is_activity_from_when_it_ends() -> None:
-    # The pair: a request that was shown and answered counts, timed from the answer, so a long
-    # prompt does not leave the idle clock already run out.
+@pytest.mark.parametrize("approve", [True, False])
+def test_a_sign_request_that_reaches_a_person_is_activity(approve: bool) -> None:
+    """The pair of the refusal above. An approved spend counts from when it was approved, so a slow
+    approval does not leave the idle clock already run out. A declined one (including a prompt
+    nobody answered, which declines at its deadline) counts from when it arrived, so it cannot hold
+    the seed for a further idle window after the prompt ends (re-review round 3)."""
     now = [1000.0]
 
     def slow_person(_summary) -> bool:
-        now[0] += 50.0  # the person takes 50 s to answer
-        return False
+        now[0] += 50.0  # the person (or the prompt's deadline) takes 50 s
+        return approve
 
     d = AgentDaemon(
         _wallet(),
@@ -853,9 +856,13 @@ def test_a_sign_request_that_reaches_a_person_is_activity_from_when_it_ends() ->
         unsigned_tx_hex=unsigned.serialize().hex(), inputs=(InputToSign(0, 0, 0, src.serialize().hex()),)
     )
     now[0] += 30.0
-    assert d._dispatch({"op": "sign", "request": req.to_dict()})["kind"] == "declined"
-    assert d._should_autolock(now[0] + 59.0) is False
-    assert d._should_autolock(now[0] + 60.0) is True
+    arrived = now[0]
+    reply = d._dispatch({"op": "sign", "request": req.to_dict()})
+    assert reply["ok"] is approve
+    counted_from = now[0] if approve else arrived
+    assert now[0] == arrived + 50.0
+    assert d._should_autolock(counted_from + 59.0) is False
+    assert d._should_autolock(counted_from + 60.0) is True
     d.lock()
 
 

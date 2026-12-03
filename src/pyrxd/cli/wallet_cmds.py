@@ -19,6 +19,7 @@ import click
 from ..agent import AgentClient, SignerDeclined, WatchOnlyTxBuilder, agent_socket_path, collect_watch_only_utxos
 from ..agent.confirm import format_spend_summary
 from ..agent.protocol import ExternalOutput, SpendSummary
+from ..agent.signer import change_dest, output_dest
 from ..constants import Network
 from ..hd.bip32 import Xpub
 from ..hd.bip39 import mnemonic_from_entropy
@@ -744,7 +745,7 @@ def _send_summary(
             # Mythos A-2). Its prompt is the person's only view of what is signed, so the person
             # is shown here the exact lines it must carry: a payee swapped, a payee added, or the
             # change dropped into the fee each changes one of them (re-review rounds 1 and 2).
-            click.echo("  Approve it only if the agent's prompt shows exactly these lines:")
+            click.echo("  If the agent asks, approve only if its prompt shows exactly these lines (after its header):")
             for line in format_spend_summary(agent_prompt).splitlines()[2:]:
                 if not line.lstrip().startswith("sighash"):
                     click.echo(line)
@@ -848,6 +849,8 @@ def _send_via_agent(
             )
             fee = built.input_total - sum(o.satoshis for o in built.transaction.outputs)
             change = sum(o.satoshis for o in built.transaction.outputs[1:])  # output 0 pays --to
+            shown_net = _address_network(ctx)
+            outs = built.transaction.outputs
             _send_summary(
                 ctx,
                 to_address=to_address,
@@ -861,6 +864,14 @@ def _send_via_agent(
                     change_total=change,
                     input_total=built.input_total,
                     fee=fee,
+                    change_outputs=tuple(
+                        ExternalOutput(
+                            output_index=c.output_index,
+                            dest=change_dest(output_dest(outs[c.output_index], shown_net), c.change, c.index),
+                            amount=outs[c.output_index].satoshis,
+                        )
+                        for c in built.request.change_claims
+                    ),
                 ),
             )
             try:

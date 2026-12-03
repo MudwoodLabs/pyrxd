@@ -253,14 +253,16 @@ class AgentDaemon:
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             # OverflowError: int() of a JSON Infinity in a numeric field (#46 class).
             return {"ok": False, "kind": "error", "error": f"bad signing request: {exc}"}
-        # Activity is counted when the request reached a person (signed or declined), and from the
-        # moment it ends, so a long prompt does not leave the idle clock already run out. A request
-        # the signer refuses (a garbage transaction in well-formed fields) is not activity, the same
-        # as one that does not parse (release Mythos A-8).
+        # A request the signer refuses (a garbage transaction in well-formed fields) is not activity,
+        # the same as one that does not parse (release Mythos A-8). A signed one counts from when it
+        # was approved, so a slow approval does not leave the idle clock already run out. A declined
+        # one counts from when it arrived: a prompt nobody answers (it declines at its deadline, the
+        # idle window) must not then hold the seed for a further idle window (re-review round 3).
+        arrived = self._clock()
         try:
             result = self._signer.sign(request, confirm=self._confirm)
         except SignerDeclined as exc:
-            self._last_activity = self._clock()
+            self._last_activity = max(self._last_activity, arrived)
             return {"ok": False, "kind": "declined", "error": str(exc)}
         except SignerError as exc:
             return {"ok": False, "kind": "error", "error": str(exc)}

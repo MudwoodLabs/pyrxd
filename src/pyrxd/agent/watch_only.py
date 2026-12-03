@@ -197,10 +197,11 @@ class WatchOnlyTxBuilder:
                 source_txid=u.txid,
                 source_output_index=u.vout,
                 unlocking_script=Script(b""),  # UNSIGNED — the agent fills this in
+                sequence=0xFFFFFFFF,  # final: the agent signs nothing else (it cannot show it)
             )
             for u in selected
         ]
-        tx = Transaction(tx_inputs=inputs, tx_outputs=outputs)
+        tx = Transaction(tx_inputs=inputs, tx_outputs=outputs, locktime=0)
 
         request = SigningRequest(
             unsigned_tx_hex=tx.serialize().hex(),

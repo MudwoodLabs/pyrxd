@@ -46,6 +46,8 @@ _VALID_CHANGE = (0, 1)
 #: any real gap-limited wallet; caps an attacker-chosen index from driving unbounded
 #: secp256k1 derivations on the seed-holding loop before any confirmation (M5).
 _MAX_DERIVATION_INDEX = 100_000
+#: The sequence of a final input: no relative timelock, no nLockTime effect.
+_FINAL_SEQUENCE = 0xFFFFFFFF
 
 
 def _check_coords(change: int, index: int, *, what: str) -> None:
@@ -68,7 +70,7 @@ def _is_p2pkh(script: bytes) -> bool:
     return len(script) == 25 and script[:3] == b"\x76\xa9\x14" and script[23:] == b"\x88\xac"
 
 
-def _dest_of(out: TransactionOutput, network: Network) -> str:
+def output_dest(out: TransactionOutput, network: Network) -> str:
     """Human-displayable destination for an output.
 
     A P2PKH payee is shown as its address on the wallet's network, the form the person typed into
@@ -82,6 +84,11 @@ def _dest_of(out: TransactionOutput, network: Network) -> str:
     if script[:1] == b"\x6a":
         return "op_return"
     return f"script:{script[:16].hex()}…"
+
+
+def change_dest(address: str, chain: int, index: int) -> str:
+    """How a change output is named in the prompt: its address and its place in the wallet."""
+    return f"{address} (wallet {chain}/{index})"
 
 
 class AgentSigner:
@@ -101,6 +108,14 @@ class AgentSigner:
             raise SignerError("could not parse the unsigned transaction")
         if not tx.inputs or not tx.outputs:
             raise SignerError("transaction has no inputs or no outputs")
+        # The prompt does not show nLockTime or input sequences, so v1 signs only what a plain send
+        # has: no locktime and final sequences. Anything else would be approved unseen (re-review
+        # round 3: a relay could set a far locktime and keep the signed transaction).
+        if tx.locktime != 0 or any(i.sequence != _FINAL_SEQUENCE for i in tx.inputs):
+            raise SignerError(
+                "agent v1 signs only a final transaction (nLockTime 0, every input sequence 0xffffffff); "
+                "the approve prompt cannot show anything else"
+            )
 
         # v1 refuses partially-owned txs: every input must be in the request,
         # exactly once, so the agent can verify and attribute the whole tx.
@@ -180,6 +195,7 @@ class AgentSigner:
     def _summarize(self, tx: Transaction, request: SigningRequest) -> SpendSummary:
         # Verify each change claim by re-derivation; collect the verified set.
         change_indices: set[int] = set()
+        change_dests: dict[int, str] = {}
         for claim in request.change_claims:
             if not 0 <= claim.output_index < len(tx.outputs):
                 raise SignerError(f"change claim output_index {claim.output_index} out of range")
@@ -193,13 +209,18 @@ class AgentSigner:
                     "(output is not change to the claimed key)"
                 )
             change_indices.add(claim.output_index)
+            change_dests[claim.output_index] = change_dest(
+                output_dest(tx.outputs[claim.output_index], self._network), claim.change, claim.index
+            )
 
         network = self._network
         external: list[ExternalOutput] = []
+        change: list[ExternalOutput] = []
         change_total = 0
         for idx, out in enumerate(tx.outputs):
             if idx in change_indices:
                 change_total += out.satoshis
+                change.append(ExternalOutput(output_index=idx, dest=change_dests[idx], amount=out.satoshis))
             else:
                 # v1 attributes only P2PKH payees and OP_RETURN data. A non-P2PKH,
                 # non-OP_RETURN output cannot be meaningfully shown to the user (it would
@@ -211,7 +232,7 @@ class AgentSigner:
                         f"output {idx} is neither P2PKH nor OP_RETURN; agent v1 will not sign a "
                         "transaction with an unattributable output (cannot show it for confirmation)"
                     )
-                external.append(ExternalOutput(output_index=idx, dest=_dest_of(out, network), amount=out.satoshis))
+                external.append(ExternalOutput(output_index=idx, dest=output_dest(out, network), amount=out.satoshis))
 
         # All inputs are verified+bound at this point (fully-owned invariant).
         input_total = sum(int(ti.satoshis) for ti in tx.inputs)
@@ -227,4 +248,5 @@ class AgentSigner:
             input_total=input_total,
             fee=fee,
             sighash_flags=tuple(i.sighash for i in request.inputs),
+            change_outputs=tuple(change),
         )

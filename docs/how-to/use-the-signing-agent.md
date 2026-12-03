@@ -65,9 +65,9 @@ $ pyrxd wallet send --to 1Qq…recipient --amount 50000
     signed by:   agent
 
   Approve the spend in the agent's terminal to broadcast.
-  Approve it only if the agent's prompt shows exactly these lines:
+  If the agent asks, approve only if its prompt shows exactly these lines (after its header):
     send            50,000 photons  →  1Qq…recipient
-    change      …
+    change      …  photons  →  1Ch…change (wallet 1/4)
     inputs      …
     fee         …
   Any other payee, change or fee means the request changed on its way to the agent: decline it.
@@ -75,9 +75,12 @@ $ pyrxd wallet send --to 1Qq…recipient --amount 50000
 
 Compare the agent's prompt with those lines before you type the code. A program
 running as you can sit between `wallet send` and the agent and change the request
-on the way (a different payee, an extra one, or the change sent to the fee); the
-agent's prompt always shows what it would actually sign, so a difference there is
-the only sign of it. If the agent signs something other than what `wallet send`
+on the way (a different payee, an extra one, the change sent to the fee or to
+another of your addresses). The agent's prompt shows each payee, each change
+output with its address and wallet path, the inputs total and the fee of what it
+would sign, and it refuses a transaction with a locktime it could not show, so a
+difference there is the sign of it. It does not show which of your coins are
+spent, only their total. If the agent signs something other than what `wallet send`
 built, `wallet send` refuses to broadcast it and tells you to lock the agent.
 
 When the agent is live, `wallet send` builds the transaction **watch-only** from

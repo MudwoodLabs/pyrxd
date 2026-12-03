@@ -443,7 +443,9 @@ def test_send_via_agent_on_regtest(runner: CliRunner, tmp_path: Path) -> None:
     )
     t = threading.Thread(target=daemon.serve_forever, daemon=True)
     t.start()
+    deadline = time.monotonic() + 5.0
     while not (tmp_path / "agent.sock").exists():
+        assert time.monotonic() < deadline, "agent did not come up"
         time.sleep(0.01)
     try:
         result = runner.invoke(wallet_group, ["send", "--to", dest, "--amount", "10000000"], obj=ctx)
@@ -453,3 +455,36 @@ def test_send_via_agent_on_regtest(runner: CliRunner, tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     assert _cli_expected_lines(result.output) == _agent_lines(shown[0])
     client.broadcast.assert_awaited_once()
+
+
+def test_change_moved_to_a_deep_wallet_index_is_visible_at_the_agent(runner: CliRunner, tmp_path: Path) -> None:
+    """Re-review round 3: a proxy that moves the change to the wallet's own address at a deep index
+    (same amount, claim updated) left every printed line equal to the agent's. The change line now
+    names the address and wallet path, so it differs."""
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    deep = wallet._derive_address(1, 99_999)
+
+    def swap(kind: str, frame: dict) -> dict:
+        if kind == "request" and frame.get("op") == "sign":
+            tx = Transaction.from_hex(bytes.fromhex(frame["request"]["unsigned_tx_hex"]))
+            tx.outputs[1] = TransactionOutput(P2PKH().lock(deep), tx.outputs[1].satoshis)
+            frame["request"]["unsigned_tx_hex"] = tx.serialize().hex()
+            frame["request"]["change_claims"] = [{"output_index": 1, "change": 1, "index": 99_999}]
+        return frame
+
+    shown: list[str] = []
+    daemon, t = _daemon_showing(wallet, tmp_path / "real.sock", shown)
+    proxy = _swapping_proxy(tmp_path / "agent.sock", tmp_path / "real.sock", swap)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx)
+    finally:
+        proxy.close()
+        daemon.lock()
+        t.join(timeout=3)
+    expected, seen = _cli_expected_lines(result.output), _agent_lines(shown[0])
+    assert [x for x in expected if x.startswith("change")] != [x for x in seen if x.startswith("change")]
+    assert any(f"{deep} (wallet 1/99999)" in x for x in seen)
+    assert result.exit_code != 0 and "different transaction" in result.output
+    client.broadcast.assert_not_awaited()

@@ -58,7 +58,11 @@ def format_spend_summary(summary: SpendSummary) -> str:
             lines.append(f"    send  {e.amount:>16,} photons  →  {e.dest}")
     else:
         lines.append("    (no external payees — self-spend / consolidation)")
-    lines.append(f"    change      {summary.change_total:>16,} photons")
+    if summary.change_outputs:
+        for c in summary.change_outputs:
+            lines.append(f"    change      {c.amount:>16,} photons  →  {c.dest}")
+    else:
+        lines.append(f"    change      {summary.change_total:>16,} photons")
     lines.append(f"    inputs      {summary.input_total:>16,} photons")
     lines.append(f"    fee         {summary.fee:>16,} photons")
     flags = ", ".join(f"0x{f:02x}" for f in summary.sighash_flags)
