@@ -105,7 +105,7 @@ class TtyConfirmer:
             tty_out.write("\n  approve? [y/N]: ")
             tty_out.flush()
             if not _wait_readable(tty_in, self._timeout_s):
-                _discard_typeahead(tty_in)
+                # Whatever is typed from here on is discarded by the next prompt's own flush above.
                 tty_out.write("\n  no answer in time: declined\n")
                 tty_out.flush()
                 return False
