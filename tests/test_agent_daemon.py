@@ -326,6 +326,21 @@ def test_an_answer_for_an_earlier_prompt_does_not_approve_the_next(monkeypatch: 
         pty.close()
 
 
+def test_one_confirmer_shows_a_new_code_for_each_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``pyrxd agent unlock`` builds one TtyConfirmer for every prompt, so the code must be drawn per
+    prompt, not per instance: the first prompt's code, typed late, must not approve the second."""
+    confirm = TtyConfirmer(auto_confirm_under=0, timeout_s=0.3)
+    pty = _Pty(monkeypatch)
+    try:
+        assert confirm(_summary(120_000)) is False  # nobody answers
+        first = pty.code()
+        pty.flushed.clear()
+        pty.type_after_prompt(first.encode() + b"\n")
+        assert confirm(_summary(999_000)) is False  # the same instance, a second prompt
+    finally:
+        pty.close()
+
+
 def test_keys_pressed_before_the_prompt_is_written_do_not_answer_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """Even the right code, arriving before the prompt is on the terminal, is discarded."""
     monkeypatch.setattr(confirm_mod, "_new_code", lambda: "K7MQ")
@@ -346,11 +361,11 @@ def test_keys_pressed_before_the_prompt_is_written_do_not_answer_it(monkeypatch:
 def test_a_half_typed_answer_does_not_carry_into_the_next_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     """Part of a code left unfinished when prompt A timed out, then the rest typed at prompt B,
     must not combine into B's code."""
-    codes = iter(["K7MQ", "K7MQ"])
+    codes = iter(["AB23", "K7MQ"])
     monkeypatch.setattr(confirm_mod, "_new_code", lambda: next(codes))
     pty = _Pty(monkeypatch)
     try:
-        pty.type_after_prompt(b"K7")
+        pty.type_after_prompt(b"K7")  # the start of B's code, typed during A
         assert _ask(timeout_s=0.3) is False
         pty.flushed.clear()
         pty.type_after_prompt(b"MQ\n")
@@ -461,12 +476,16 @@ def test_another_reader_taking_the_line_does_not_hold_the_prompt(monkeypatch: py
         return ready
 
     monkeypatch.setattr(confirm_mod.select, "select", _select_then_steal)
+    result: list[bool] = []
     try:
         pty.type_after_prompt(b"K7MQ\n")
-        started = time.monotonic()
-        assert _ask(timeout_s=0.6) is False
+        # In a thread with a bounded join: a read that blocks must fail this test, not hang the run.
+        worker = threading.Thread(target=lambda: result.append(_ask(timeout_s=0.6)), daemon=True)
+        worker.start()
+        worker.join(5.0)
+        assert not worker.is_alive(), "the confirmer's read blocked past its deadline"
+        assert result == [False]
         assert stolen.is_set()
-        assert time.monotonic() - started < 3.0
     finally:
         pty.close()
 

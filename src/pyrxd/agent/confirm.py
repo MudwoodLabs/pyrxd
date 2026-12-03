@@ -10,6 +10,14 @@ the requesting process cannot drive — the daemon's own controlling terminal
 :func:`format_spend_summary` is pure (and unit-tested); :class:`TtyConfirmer`
 does the I/O. If there is no controlling tty (a detached daemon with nowhere to
 ask), confirmation FAILS CLOSED — the spend is declined, never auto-approved.
+
+What this does NOT cover: a same-uid process that opens the agent's own terminal device
+(``/dev/pts/N``) can write to it, so it can redraw the summary above a genuine code, and can read
+what the person types there. It cannot type into it (no ``TIOCSTI`` on a terminal that is not its
+own). So the prompt stops a requester from approving its own spend, and the per-prompt code stops a
+stale or in-flight answer from approving another; neither guarantees the person saw the true
+summary when such a process can reach the terminal. A same-uid process that can ptrace the agent
+reads the seed directly (see :mod:`pyrxd.agent.hygiene`).
 """
 
 from __future__ import annotations
