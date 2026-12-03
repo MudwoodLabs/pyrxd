@@ -40,8 +40,8 @@ from .protocol import SpendSummary
 #: passes its idle window, and this is the default for any other caller.
 DEFAULT_CONFIRM_TIMEOUT_S = 300.0
 
-#: Spends whose total to EXTERNAL payees is at/below this skip the prompt within
-#: an unlock window (the plan's UX-fatigue mitigation). 0 = always confirm.
+#: Spends that cost the wallet at most this much (external payees plus the fee) skip the prompt
+#: within an unlock window (the plan's UX-fatigue mitigation). 0 = always confirm.
 DEFAULT_AUTO_CONFIRM_UNDER = 0
 
 
@@ -58,7 +58,11 @@ def format_spend_summary(summary: SpendSummary) -> str:
             lines.append(f"    send  {e.amount:>16,} photons  →  {e.dest}")
     else:
         lines.append("    (no external payees — self-spend / consolidation)")
-    lines.append(f"    change      {summary.change_total:>16,} photons")
+    if summary.change_outputs:
+        for c in summary.change_outputs:
+            lines.append(f"    change      {c.amount:>16,} photons  →  {c.dest}")
+    else:
+        lines.append(f"    change      {summary.change_total:>16,} photons")
     lines.append(f"    inputs      {summary.input_total:>16,} photons")
     lines.append(f"    fee         {summary.fee:>16,} photons")
     flags = ", ".join(f"0x{f:02x}" for f in summary.sighash_flags)
@@ -66,11 +70,21 @@ def format_spend_summary(summary: SpendSummary) -> str:
     return "\n".join(lines)
 
 
+def spend_cost(summary: SpendSummary) -> int:
+    """What the spend takes out of the wallet: every external output plus the fee.
+
+    Equal to ``input_total - change_total``. Only verified change (re-derived by the
+    agent) is excluded; everything else leaves the wallet.
+    """
+    return summary.total_external + summary.fee
+
+
 class TtyConfirmer:
     """Confirms spends on the daemon's controlling terminal (``/dev/tty``).
 
-    ``auto_confirm_under`` lets small spends (total external ≤ threshold) skip
-    the prompt — documented as outside the trust boundary. With no tty available
+    ``auto_confirm_under`` lets small spends skip the prompt, where small means what
+    leaves the wallet (external payees plus the fee, :func:`spend_cost`) is at or below
+    the threshold — documented as outside the trust boundary. With no tty available
     the call fails closed (returns ``False``). An answer that does not arrive within
     ``timeout_s`` declines the spend, so a request nobody answers cannot keep the
     daemon busy, and the seed unlocked, past its idle window.
@@ -93,7 +107,10 @@ class TtyConfirmer:
         # Only skip the prompt when a POSITIVE threshold is set and the spend is under it.
         # At the default 0 this never skips — including a self-spend (total_external == 0),
         # which must still be confirmed, not silently signed (security-panel M1).
-        if self._threshold > 0 and summary.total_external <= self._threshold:
+        # The bound is on what the wallet loses, not on what the payees receive: a request
+        # paying 600 photons out and the rest of its inputs as fee is not a small spend
+        # (release Mythos A-1).
+        if self._threshold > 0 and spend_cost(summary) <= self._threshold:
             return True
         # utf-8 + replace: the summary uses box/arrow glyphs; under a C/non-UTF-8 locale
         # a default-encoding write would raise UnicodeEncodeError (a ValueError, NOT an
@@ -115,14 +132,26 @@ class TtyConfirmer:
         # prompt (one that timed out, still in flight over ssh or held by Ctrl-S when this one
         # appears) cannot match it, which no flush of the input can promise (re-review round 3).
         code = _new_code()
+        deadline = time.monotonic() + self._timeout_s
         try:
             tty_out.write(format_spend_summary(summary))
             tty_out.write(f"\n  to approve, type {code} and press Enter (anything else declines): ")
             tty_out.flush()
+            # An agent in the background of its terminal (`pyrxd agent unlock &`) must not touch the
+            # terminal's input: the kernel stops a background process that flushes or reads it
+            # (SIGTTOU, SIGTTIN), and a stopped agent never reaches its deadline or its idle
+            # auto-lock (release Mythos A-4). Wait for `fg` until the deadline instead.
+            if not _is_foreground(tty_in):
+                tty_out.write(f"\n  (the agent is in the background: run `fg` in this terminal, then type {code})")
+                tty_out.flush()
+                if not _wait_for_foreground(tty_in, deadline):
+                    tty_out.write("\n  no answer in time: declined\n")
+                    tty_out.flush()
+                    return False
             # Then discard anything typed so far, so keys pressed before the prompt was written
             # are not read as the answer. (No tcdrain: it waits without limit on a stopped terminal.)
             _discard_typeahead(tty_in)
-            answer = _read_answer(tty_in, self._timeout_s)
+            answer = _read_answer(tty_in, deadline - time.monotonic())
             if answer is None:
                 tty_out.write("\n  no answer in time: declined\n")
                 tty_out.flush()
@@ -144,6 +173,33 @@ CONFIRM_CODE_LENGTH = 4
 def _new_code() -> str:
     """A code for one prompt, drawn fresh each time."""
     return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(CONFIRM_CODE_LENGTH))
+
+
+#: How often a background agent checks whether it has been brought to the foreground.
+_FOREGROUND_POLL_S = 0.2
+
+
+def _is_foreground(tty) -> bool:
+    """True when this process's group owns the terminal's foreground, so it may read and flush it.
+
+    A descriptor that is not this process's controlling terminal has no answer (``ENOTTY``); it is
+    treated as foreground, which is how the confirmer behaved before it asked.
+    """
+    try:
+        return os.tcgetpgrp(tty.fileno()) == os.getpgrp()
+    except OSError:
+        return True
+
+
+def _wait_for_foreground(tty, deadline: float) -> bool:
+    """Wait, without touching the terminal's input, until this process is in the foreground or
+    *deadline* (``time.monotonic``) passes. True when it is in the foreground."""
+    while not _is_foreground(tty):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_FOREGROUND_POLL_S, remaining))
+    return True
 
 
 def _discard_typeahead(tty) -> None:
@@ -172,7 +228,11 @@ def _read_answer(tty, timeout_s: float) -> str | None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
-        ready, _, _ = select.select([fd], [], [], remaining)
+        if not _is_foreground(tty):
+            # Sent to the background mid-prompt: reading now would stop the process (SIGTTIN).
+            time.sleep(min(_FOREGROUND_POLL_S, remaining))
+            continue
+        ready, _, _ = select.select([fd], [], [], min(remaining, _FOREGROUND_POLL_S))
         if not ready:
             continue
         try:

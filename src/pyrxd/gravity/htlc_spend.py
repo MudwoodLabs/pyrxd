@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from dataclasses import dataclass, field
 
 from pyrxd.constants import DUST_THRESHOLD_PHOTONS, SEQUENCE_LOCKTIME_ENABLED, SIGHASH
@@ -161,6 +162,11 @@ def _fee_input(fee: FeeInput, *, sequence: int) -> TransactionInput:
     return fin
 
 
+#: ASCII decimal digits only, at most ten, as the sibling outpoint parsers accept
+#: (``radiant_leg._VOUT_RE``); the value is capped at uint32 below.
+_CANONICAL_VOUT_RE = re.compile(r"[0-9]{1,10}")
+
+
 def _validate_outpoint(outpoint: str) -> tuple[str, int]:
     if not isinstance(outpoint, str) or outpoint.count(":") != 1:
         raise ValidationError("covenant_outpoint must be 'txid:vout'")
@@ -169,13 +175,12 @@ def _validate_outpoint(outpoint: str) -> tuple[str, int]:
         raise ValidationError("covenant_outpoint txid must be 64-char hex")
     if not is_strict_hex(txid):
         raise ValidationError("covenant_outpoint txid must be hex")
-    try:
-        vout = int(vout_s)
-    except ValueError:
-        raise ValidationError("covenant_outpoint vout must be an int") from None
-    if vout < 0:
-        raise ValidationError("covenant_outpoint vout must be non-negative")
-    return txid, vout
+    # ASCII decimal digits only: `int()` also takes " 1", "+1", "1_0" (as 10) and Unicode digits, so
+    # "1_0" named another output than it appears to (release Mythos C-7). Leading zeros stay
+    # accepted, as the sibling outpoint parsers accept them. A vout is a uint32 on the wire.
+    if not _CANONICAL_VOUT_RE.fullmatch(vout_s) or int(vout_s) > 0xFFFFFFFF:
+        raise ValidationError("covenant_outpoint vout must be a decimal integer in 0..4294967295, no sign or spaces")
+    return txid, int(vout_s)
 
 
 def _check_carrier(carrier_value: int, fee: FeeInput) -> int:

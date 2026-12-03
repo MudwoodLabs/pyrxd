@@ -8,6 +8,41 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
+- **Signing agent: `--auto-confirm-under` bounds what leaves the wallet, payees plus fee.** It
+  compared only the total paid to external payees, so a request paying 600 photons out and the rest
+  of its inputs as fee skipped the prompt under a 1,000-photon threshold. The bound is per spend,
+  not a running total, and the docs now say so. A spend auto-confirmed this way shows no prompt, so
+  nobody checks where its change goes either.
+- **Signing agent: the approve prompt shows each payee as an address, and each change output with
+  its address and wallet path.** A payee was shown as 40 hex characters, which nobody can compare
+  with the address they typed, and change only as a total, so change moved to a deep wallet index
+  looked the same. Addresses are shown on the network the agent was unlocked for (`pyrxd --network
+  testnet agent unlock`; regtest uses testnet's prefix). `SpendSummary` gains `change_outputs`;
+  `AgentSigner` and `AgentDaemon` take a keyword `network` (default mainnet).
+- **Signing agent: signs only a final transaction (nLockTime 0, every input sequence
+  0xffffffff).** The prompt does not show either field, so a request carrying them was approved
+  unseen. `WatchOnlyTxBuilder` sets both explicitly.
+- **`pyrxd wallet send` through the agent prints the exact prompt lines to expect, and refuses to
+  broadcast a signed transaction other than the one it built.** Something listening on the agent's
+  socket could rewrite the payee on the way to the agent; the CLI then broadcast whatever came back
+  and printed "Sent ... to" the address typed. The reply must now match the built transaction in
+  everything but the signatures.
+- **Watch-only discovery reads each UTXO's value from its source transaction and refuses a
+  disputed one.** `collect_watch_only_utxos` used the indexer's value, so an under-report was sized
+  into the change and went to the fee while the CLI showed the smaller fee. It now raises
+  `NetworkError` when the indexer's value, output index or locking script disagrees with the
+  hash-bound source bytes.
+- **`pyrxd agent unlock`: Ctrl-Z locks the agent, and `--idle-timeout nan` or `inf` is refused.** A
+  suspended agent could not auto-lock; a non-finite idle window never fired. The docs no longer
+  suggest running the agent with `&` (it stops at the mnemonic prompt); run it in a terminal of
+  its own. An agent that ends up in the background waits for `fg` instead of being stopped by the
+  kernel at its first prompt.
+- **`check_tx_hash` and the HTLC covenant outpoint parser refuse signs, underscores, whitespace and non-ASCII digits.** The hash
+  check used `int(x, 16)`, which takes a sign, a second `0x`, underscores, whitespace and Unicode
+  digits; the outpoint's `vout` used `int()`, which reads `"1_0"` as 10. Both now take canonical
+  hex, or ASCII decimal digits only (`vout` up to 4294967295; leading zeros are still accepted,
+  as the other outpoint parsers accept them).
+
 - **`AgentClient.lock()` returns `bool` and can raise.** It returned `None` and swallowed every
   "unavailable" error. It now returns `True` once the agent confirms the lock and `False` when no
   agent is reachable, raises `SignerBusyError` when the agent is running but does not answer (the
@@ -35,8 +70,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     default 2-of-3 with one source down still passes. In effect a `quorum` below a majority of the
     configured readers (`len(readers) // 2 + 1`) no longer lowers the bar for an above-dust or
     disputed answer: for example `quorum=1` of two readers with one down now raises. This rule
-    covers the amount and the output read; the confirmation depth (`confirmations()`) still
-    counts only the sources that answered, at `quorum`.
+    covers the amount and the output read. The confirmation depth (`confirmations()`) follows the
+    same rule: it is the depth that `max(quorum, len(readers) // 2 + 1)` answering sources reach,
+    and an above-dust read with fewer answers raises. With the quorum alone, two colluding sources
+    of five set the depth against three honest ones that answered. The BTC counter-leg
+    disposition reader (`read_btc_counter_disposition`) still takes the spender's depth from the
+    bare quorum; that is a known residual, not changed here.
+  - when the output read is at or below the dust cap and another source answered that the output
+    is spent or unconfirmed. That answer was counted as silence, so one source's "unspent" was
+    accepted against every other source's "already spent". `BitcoinCoreFundingReader` now raises
+    `OutputStateAnswer` (a `NetworkError` subclass) when `gettxout` returns null, so a Core node's
+    "spent" counts too.
 - **`RxinDexerClient`: `IndexerStats.from_response` raises `RxinDexerError`, not `TypeError` or
   `ValueError`, and `wave_get_subdomains` refuses any entry that is not a string.** A stats field
   that is present must be a non-negative whole number (`null`, `"x"`, `1.9` and `true` used to
@@ -252,6 +296,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The tower escalates a new page after a restart even when the counts repeat.** After a restart
+  the un-ACKed count and the opened counter start again, so a new CRITICAL whose first beat
+  repeated the escalated pair (a resolved page replaced by a new one) was never escalated. The
+  heartbeat gains the additive key `boot`, a random token per tower process, and the escalation
+  monitor treats a change of it as a new episode.
+- **The escalation monitor's recovery page no longer says every page was acknowledged.** The count
+  also returns to 0 when the situation closes or the tower restarts with nothing live.
+- **The signing agent's idle clock.** A sign request the signer refuses (well-formed fields, a
+  garbage transaction) no longer counts as activity; an approved spend counts from its approval, and
+  a declined or unanswered one from when it arrived, so a prompt nobody answers cannot hold the seed
+  for a further idle window.
+- **`pyrxd --network regtest wallet send` and `agent unlock` no longer raise `ValueError`.**
 - **The signing agent's confirmation prompt is shown.** `TtyConfirmer` opened `/dev/tty` for
   reading and writing in one buffered handle, which Python refuses on a terminal (it cannot seek),
   so every prompt failed before it was shown and the spend was declined. It now opens one handle

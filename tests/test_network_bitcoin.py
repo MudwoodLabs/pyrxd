@@ -1244,6 +1244,19 @@ class TestBitcoinCoreFundingReader:
         with pytest.raises(NetworkError, match="returned null"):
             await reader.read_confirmed_unspent_output(_TXID, 0)
 
+    async def test_a_null_gettxout_is_an_answer_not_silence(self):
+        # Release Mythos B-3 (re-review): the node answered "spent, unconfirmed or unknown"; a
+        # multi-source dust read must see that as disagreement, not as an unreachable source.
+        from pyrxd.security.errors import OutputStateAnswer
+
+        core = BitcoinCoreFundingReader(_FakeBtcRpc(gettxout=None))
+        with pytest.raises(OutputStateAnswer):
+            await core.read_confirmed_unspent_output(_TXID, 0)
+        core.source_key = distinct_host()  # a panel counts sources by operator
+        panel = MultiSourceBtcFundingReader([_fake_reader(output=(b"\x51", 9_000)), core], quorum=2)
+        with pytest.raises(NetworkError, match="spent or unconfirmed"):
+            await panel.read_confirmed_unspent_output(_TXID, 0)
+
     async def test_read_confirmed_unspent_output_missing_spk_fails_closed(self):
         reader = BitcoinCoreFundingReader(_FakeBtcRpc(gettxout={"value": 0.001, "scriptPubKey": {}}))
         with pytest.raises(NetworkError, match="scriptPubKey"):
@@ -1253,3 +1266,104 @@ class TestBitcoinCoreFundingReader:
         reader = BitcoinCoreFundingReader(_FakeBtcRpc(gettxout={"scriptPubKey": {"hex": "0014" + "00" * 20}}))
         with pytest.raises(NetworkError, match="no value"):
             await reader.read_confirmed_unspent_output(_TXID, 0)
+
+
+# ── release Mythos B-1, B-3, B-4 ──
+
+_B_TXID = "ab" * 32
+
+
+def _panel(depths):
+    """A funding reader over one scripted source per entry; ``None`` is a source that fails."""
+    return MultiSourceBtcFundingReader(
+        [_fake_reader(confs=d) if d is not None else _fake_reader(confs_exc=NetworkError("down")) for d in depths],
+        quorum=2,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "depths",
+    [
+        (100, 100, 1, 1, 1),  # liars at index 0 and 1
+        (1, 1, 1, 100, 100),  # liars at the back
+        (100, 1, 1, 1, 100),  # liars at both ends
+        (100, 100, 1, 1),  # four sources, two liars
+    ],
+)
+async def test_a_minority_of_the_configured_sources_cannot_set_the_depth(depths):
+    """Release Mythos B-1: the depth was the quorum-th deepest answer, so on a panel of 2 x quorum or
+    more, `quorum` colluders set it against an answering honest majority, which the amount read on
+    the same panel refuses. The depth now needs a majority of the configured sources too."""
+    depth = await _panel(depths).confirmations(_B_TXID)
+    assert depth == 1
+
+
+@pytest.mark.asyncio
+async def test_a_majority_still_sets_the_depth_against_a_lagging_minority():
+    # The pair: three of five at 6, two under-reporting at 1 -> 6 (an under-reporter cannot hold it down).
+    assert await _panel((6, 6, 6, 1, 1)).confirmations(_B_TXID) == 6
+    # The shipped panel (3 sources, quorum 2) is unchanged: 2 of 3 vouch.
+    assert await _panel((5, 3, 4)).confirmations(_B_TXID) == 4
+
+
+@pytest.mark.asyncio
+async def test_two_liars_answering_while_the_honest_majority_is_silent_is_refused():
+    # Only the two colluders answer (the other three made unreachable): not a majority of five.
+    with pytest.raises(NetworkError, match="majority"):
+        await _panel((100, 100, None, None, None)).confirmations(_B_TXID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answers",
+    [
+        ((b"\x51", 20_000), (b"\x51", 20_000), None, None),  # 2 of 4 agree, two silent
+        ((b"\x51", 20_000), (b"\x51", 20_000), (b"\x51", 30_000), None),  # 2 of 4, one dissent, one silent
+    ],
+)
+async def test_exactly_half_of_the_configured_sources_is_not_a_majority(answers):
+    """Release Mythos B-4: every fixture used 3 or 5 sources, where `count <= configured - count` and
+    `count < configured - count` agree. With 4 sources, 2 agreeing is half, not a majority."""
+    readers = [
+        _fake_reader(output=a) if a is not None else _fake_reader(output_exc=NetworkError("down")) for a in answers
+    ]
+    with pytest.raises(NetworkError, match="majority"):
+        await MultiSourceBtcFundingReader(readers, quorum=2).read_confirmed_unspent_output(_B_TXID, 0)
+
+
+@pytest.mark.asyncio
+async def test_three_of_four_is_a_majority():
+    # The pair: 3 of 4 agreeing above dust is accepted.
+    readers = [_fake_reader(output=(b"\x51", 20_000)) for _ in range(3)] + [
+        _fake_reader(output_exc=NetworkError("down"))
+    ]
+    assert await MultiSourceBtcFundingReader(readers, quorum=2).read_confirmed_unspent_output(_B_TXID, 0) == (
+        b"\x51",
+        20_000,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("liar_index", [0, 2])
+async def test_a_dust_read_is_refused_when_other_sources_say_spent(liar_index):
+    """Release Mythos B-3: in dust mode one source's "unspent" was accepted while every other source
+    answered "already SPENT"; the typed answer was counted as silence."""
+    from pyrxd.security.errors import OutputStateAnswer
+
+    readers = [_fake_reader(output_exc=OutputStateAnswer("already SPENT")) for _ in range(3)]
+    readers[liar_index] = _fake_reader(output=(b"\x51", 9_000))
+    with pytest.raises(NetworkError, match="spent or unconfirmed"):
+        await MultiSourceBtcFundingReader(readers, quorum=2).read_confirmed_unspent_output(_B_TXID, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_dust_read_from_one_source_is_still_accepted_when_the_others_are_silent():
+    # The pair: the dust posture itself is kept; plain failures are silence, not disagreement.
+    readers = [_fake_reader(output=(b"\x51", 9_000))] + [
+        _fake_reader(output_exc=NetworkError("down")) for _ in range(2)
+    ]
+    assert await MultiSourceBtcFundingReader(readers, quorum=2).read_confirmed_unspent_output(_B_TXID, 0) == (
+        b"\x51",
+        9_000,
+    )

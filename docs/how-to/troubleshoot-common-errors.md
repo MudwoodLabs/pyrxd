@@ -103,7 +103,7 @@ NFKD hint pointing at this exact cause) and always re-raises this generic
 text —
 [`src/pyrxd/cli/prompts.py:166-174`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/cli/prompts.py)
 and
-[`src/pyrxd/cli/wallet_cmds.py:193-201`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/cli/wallet_cmds.py)
+[`src/pyrxd/cli/wallet_cmds.py:234-242`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/cli/wallet_cmds.py)
 both do this on purpose (never echo the user's input back). So at the CLI,
 this generic message is the *only* symptom you get — nothing on-screen
 mentions NFKD or normalization.

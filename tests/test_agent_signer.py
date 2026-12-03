@@ -18,6 +18,7 @@ from pyrxd.agent import (
     SigningRequest,
     SpendSummary,
 )
+from pyrxd.constants import Network
 from pyrxd.hd.wallet import HdWallet
 from pyrxd.keys import PrivateKey
 from pyrxd.script.type import P2PKH
@@ -314,3 +315,77 @@ def test_refuses_to_sign_a_transaction_that_spends_more_than_its_inputs() -> Non
     with pytest.raises(SignerError, match="negative fee"):
         AgentSigner(w).sign(req, confirm=lambda s: (shown.append(s), True)[1])
     assert shown == [], "must refuse before the operator is asked to confirm a money-creating spend"
+
+
+@pytest.mark.parametrize("network", [Network.MAINNET, Network.TESTNET])
+def test_payee_is_shown_as_its_address_on_the_agents_network(network: Network) -> None:
+    """Release Mythos A-2: the prompt showed a payee as raw hash160 hex, which nobody can compare
+    with the address they typed. It is the address on the network the agent was unlocked for, the
+    form `wallet send --to` takes there. The wallet's own key cannot say which: it is
+    mainnet-prefixed on every chain (re-review round 1), so a testnet agent showed `1…` addresses."""
+    w = _wallet()
+    payee = PrivateKey()
+    typed = payee.public_key().address(network=network)  # what the person types, derived independently
+    src = _src(w, 0, 0, 100_000)
+    unsigned = Transaction()
+    unsigned.add_input(_unsigned_input(src, 0))
+    unsigned.add_output(TransactionOutput(P2PKH().lock(payee.public_key().hash160()), 90_000))
+    req = SigningRequest(
+        unsigned_tx_hex=unsigned.serialize().hex(), inputs=(InputToSign(0, 0, 0, src.serialize().hex()),)
+    )
+    seen: list[SpendSummary] = []
+    AgentSigner(w, network=network).sign(req, confirm=lambda s: (seen.append(s), True)[1])
+    assert [e.dest for e in seen[0].external_outputs] == [typed]
+    assert (typed[0] == "1") == (network is Network.MAINNET)  # the two cases really differ
+
+
+def test_the_default_display_network_is_mainnet() -> None:
+    w = _wallet()
+    payee = PrivateKey()
+    src = _src(w, 0, 0, 100_000)
+    unsigned = Transaction()
+    unsigned.add_input(_unsigned_input(src, 0))
+    unsigned.add_output(TransactionOutput(P2PKH().lock(payee.public_key().hash160()), 90_000))
+    req = SigningRequest(
+        unsigned_tx_hex=unsigned.serialize().hex(), inputs=(InputToSign(0, 0, 0, src.serialize().hex()),)
+    )
+    seen: list[SpendSummary] = []
+    AgentSigner(w).sign(req, confirm=lambda s: (seen.append(s), True)[1])
+    assert seen[0].external_outputs[0].dest == payee.public_key().address(network=Network.MAINNET)
+
+
+# ── re-review round 3: what the prompt cannot show is refused; change shows where it goes ──
+
+
+@pytest.mark.parametrize(("locktime", "sequence"), [(499_999_999, 0xFFFFFFFF), (0, 0), (0, 0xFFFFFFFE)])
+def test_a_locktime_or_non_final_sequence_is_refused(locktime: int, sequence: int) -> None:
+    """The prompt shows neither nLockTime nor input sequences, so a relay could set them and the
+    person would approve a transaction they could not see. v1 signs only a final transaction."""
+    w, req, unsigned, _srcs = _scenario()
+    unsigned.locktime = locktime
+    unsigned.inputs[0].sequence = sequence
+    req = SigningRequest(unsigned_tx_hex=unsigned.serialize().hex(), inputs=req.inputs, change_claims=req.change_claims)
+    with pytest.raises(SignerError, match="final transaction"):
+        AgentSigner(w).sign(req, confirm=_ACCEPT)
+
+
+def test_a_final_transaction_is_signed() -> None:
+    # The pair: nLockTime 0 and final sequences, what WatchOnlyTxBuilder builds, still signs.
+    w, req, unsigned, _srcs = _scenario()
+    assert unsigned.locktime == 0 and all(i.sequence == 0xFFFFFFFF for i in unsigned.inputs)
+    assert AgentSigner(w).sign(req, confirm=_ACCEPT).signed_tx_hex
+
+
+def test_change_is_shown_with_its_address_and_wallet_path() -> None:
+    """Change parked at a deep index (beyond the wallet's gap scan) looked the same in the prompt
+    as change at the next index: only the total was shown. Each change output now names its address
+    and its wallet path."""
+    w, req, _unsigned, _srcs = _scenario()  # change claimed at 1/0
+    seen: list[SpendSummary] = []
+    AgentSigner(w).sign(req, confirm=lambda s: (seen.append(s), True)[1])
+    [c] = seen[0].change_outputs
+    assert c.amount == 29_000
+    assert c.dest == f"{w._derive_address(1, 0)} (wallet 1/0)"
+    from pyrxd.agent.confirm import format_spend_summary
+
+    assert f"29,000 photons  →  {w._derive_address(1, 0)} (wallet 1/0)" in format_spend_summary(seen[0])

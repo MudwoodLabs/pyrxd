@@ -153,3 +153,56 @@ def test_no_site_in_the_tree_has_the_shape() -> None:
     assert len(files) > 100, "the scan read almost nothing: did the source tree move?"
     hits = [f"{p.relative_to(_SRC)}:{n}" for p in files for n in _sites_with_the_shape(p.read_text())]
     assert not hits, f"length-checked hex read with bytes.fromhex and no strict-hex check: {hits}"
+
+
+# ── release Mythos C-4, C-7, C-10 ──
+
+
+@pytest.mark.parametrize("bad", ["ab\n", "ab\r\n", "\nab", "ab ", "ab\t"])
+def test_is_strict_hex_refuses_a_trailing_or_leading_newline_or_space(bad: str) -> None:
+    """Release Mythos C-10: no test gave `is_strict_hex` a trailing newline, so a change that accepts
+    one (spelled other than as a `$`-anchored regex) passed the whole suite."""
+    assert is_strict_hex(bad) is False
+    assert is_strict_hex(bad.strip()) is True  # the pair: the same digits alone pass
+
+
+_ETH_BAD_HASHES = [
+    "0x+" + "a" * 63,  # a sign
+    "0x0x" + "a" * 62,  # a second prefix
+    "0x" + "a" * 31 + "_" + "a" * 32,  # an underscore between digits
+    "0x " + "a" * 63,  # leading whitespace
+    "0x" + "a" * 63 + "\n",  # trailing newline
+    "0x" + "a" * 63 + "١",  # an Arabic-Indic digit
+]
+
+
+@pytest.mark.parametrize("bad", _ETH_BAD_HASHES)
+def test_check_tx_hash_refuses_what_int_base_16_accepts(bad: str) -> None:
+    """Release Mythos C-4: `int(x, 16)` takes each of these, so 66-character strings that name no
+    transaction were stored in durable records."""
+    from pyrxd.eth_wallet.locator import check_tx_hash
+
+    assert len(bad) == 66
+    with pytest.raises(ValidationError, match="not hex"):
+        check_tx_hash(bad)
+
+
+def test_check_tx_hash_accepts_a_real_hash() -> None:
+    from pyrxd.eth_wallet.locator import check_tx_hash
+
+    assert check_tx_hash("0x" + "aB" * 32) == "0x" + "aB" * 32
+
+
+@pytest.mark.parametrize("vout", [" 1", "1 ", "+1", "-1", "1_0", "١", "1\n", "4294967296", "9" * 20, ""])
+def test_the_outpoint_vout_must_be_ascii_decimal_digits(vout: str) -> None:
+    """Release Mythos C-7: `int()` took these, so two strings named one outpoint and "1_0" named
+    output 10."""
+    with pytest.raises(ValidationError, match="vout"):
+        _validate_outpoint(f"{GOOD}:{vout}")
+
+
+@pytest.mark.parametrize(("vout", "expected"), [("0", 0), ("1", 1), ("01", 1), ("10", 10), ("4294967295", 4294967295)])
+def test_a_decimal_vout_is_accepted(vout: str, expected: int) -> None:
+    # "01" stays accepted, as every sibling outpoint parser accepts it (radiant_leg._VOUT_RE): a
+    # stored outpoint that parses there must still build a claim here.
+    assert _validate_outpoint(f"{GOOD}:{vout}") == (GOOD, expected)

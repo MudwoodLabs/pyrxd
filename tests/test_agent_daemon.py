@@ -24,6 +24,7 @@ import pytest
 from pyrxd.agent import (
     AgentClient,
     AgentDaemon,
+    InputToSign,
     SignerBusyError,
     SignerDeclined,
     SignerError,
@@ -44,6 +45,7 @@ from pyrxd.keys import PrivateKey
 from pyrxd.script.type import P2PKH
 from pyrxd.security.errors import KeyMaterialError
 from pyrxd.transaction.transaction import Transaction
+from pyrxd.transaction.transaction_input import TransactionInput
 from pyrxd.transaction.transaction_output import TransactionOutput
 
 TEST_MNEMONIC = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
@@ -175,9 +177,57 @@ def test_format_spend_summary_shows_payees_and_fee() -> None:
     assert "fee" in text and "0x41" in text
 
 
-def test_tty_confirmer_auto_confirms_under_threshold() -> None:
-    # total_external (100) <= threshold (100) → approved without touching any tty.
-    assert TtyConfirmer(auto_confirm_under=100)(_summary(100)) is True
+def _no_tty(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Make every ``/dev/tty`` open fail (a detached agent) and record the attempts, so a test can
+    tell "auto-confirmed without asking" (no attempt, True) from "asked and failed closed"."""
+    attempts: list[str] = []
+
+    def _open(path, *a, **k):
+        attempts.append(path)
+        raise OSError("no controlling terminal")
+
+    monkeypatch.setattr(confirm_mod, "open", _open, raising=False)
+    return attempts
+
+
+def test_tty_confirmer_auto_confirms_under_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    # payees (100) + fee (100) = 200 <= threshold (200) → approved without touching any tty.
+    attempts = _no_tty(monkeypatch)
+    assert TtyConfirmer(auto_confirm_under=200)(_summary(100)) is True
+    assert attempts == []
+
+
+def test_auto_confirm_threshold_counts_the_fee(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Release Mythos A-1: the threshold bounded only what the payees receive, so a request paying
+    600 photons out and the rest of its inputs as fee skipped the prompt under a 1,000 threshold.
+    What leaves the wallet (payees plus fee) is what the threshold must bound."""
+    attempts = _no_tty(monkeypatch)
+    summary = SpendSummary(
+        external_outputs=(ExternalOutput(output_index=0, dest="p2pkh:deadbeef", amount=600),),
+        total_external=600,
+        change_total=0,
+        input_total=50_000_000,
+        fee=49_999_400,
+        sighash_flags=(0x41,),
+    )
+    assert TtyConfirmer(auto_confirm_under=1_000)(summary) is False
+    assert attempts == ["/dev/tty"]  # it went to the prompt (and failed closed: no terminal)
+
+
+def test_auto_confirm_threshold_counts_the_fee_of_a_self_spend(monkeypatch: pytest.MonkeyPatch) -> None:
+    # No external payee at all: the whole loss is the fee, and a large one must still be asked.
+    attempts = _no_tty(monkeypatch)
+    summary = SpendSummary(
+        external_outputs=(), total_external=0, change_total=1_000, input_total=50_000_000, fee=49_999_000
+    )
+    assert TtyConfirmer(auto_confirm_under=1_000)(summary) is False
+    assert attempts == ["/dev/tty"]
+
+
+def test_auto_confirm_threshold_is_inclusive_of_payees_plus_fee(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = _no_tty(monkeypatch)
+    assert TtyConfirmer(auto_confirm_under=199)(_summary(100)) is False  # 100 + 100 fee = 200 > 199
+    assert attempts == ["/dev/tty"]
 
 
 class _Pty:
@@ -543,6 +593,124 @@ def test_zero_threshold_does_not_auto_confirm_self_spend(monkeypatch: pytest.Mon
     assert TtyConfirmer(auto_confirm_under=0)(_summary(0)) is False
 
 
+# ───────────── release Mythos A-4: an agent in the background of its terminal ─────────────
+
+# Runs in a fresh process: pty.fork makes the pty the session's controlling terminal (the confirmer's
+# real /dev/tty), and the confirmer runs in a grandchild put in its own process group, which is what
+# `pyrxd agent unlock &` is. The session leader optionally hands it the foreground (`fg`) after a
+# delay, then reports how the grandchild ended: 10 approved, 11 declined, 3 stopped by the kernel.
+_BACKGROUND_SCENARIO = r"""
+import os, pty, sys, time
+from pyrxd.agent import TtyConfirmer
+from pyrxd.agent.protocol import SpendSummary
+
+timeout_s, fg_after = float(sys.argv[1]), float(sys.argv[2])
+pid, fd = pty.fork()
+if pid == 0:
+    g = os.fork()
+    if g == 0:
+        os.setpgid(0, 0)
+        s = SpendSummary(external_outputs=(), total_external=0, change_total=1, input_total=2, fee=1)
+        os._exit(10 if TtyConfirmer(timeout_s=timeout_s)(s) else 11)
+    os.setpgid(g, g)
+    start = time.monotonic()
+    handed = False
+    while time.monotonic() - start < timeout_s + 8:
+        if fg_after >= 0 and not handed and time.monotonic() - start >= fg_after:
+            os.tcsetpgrp(0, g)
+            handed = True
+        done, st = os.waitpid(g, os.WNOHANG | os.WUNTRACED)
+        if done:
+            if os.WIFSTOPPED(st):
+                os.kill(g, 9)
+                os._exit(3)
+            os._exit(os.WEXITSTATUS(st))
+        time.sleep(0.05)
+    os.kill(g, 9)
+    os._exit(4)
+screen = b""
+start = time.monotonic()
+while True:
+    try:
+        done, st = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        break
+    import select
+    if done:
+        while select.select([fd], [], [], 0.2)[0]:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            screen += chunk
+        print(os.WEXITSTATUS(st), round(time.monotonic() - start, 2))
+        print(screen.decode("utf-8", "replace"))
+        break
+    if select.select([fd], [], [], 0.1)[0]:
+        try:
+            screen += os.read(fd, 65536)
+        except OSError:
+            pass
+    if fg_after >= 0 and b"run `fg`" in screen:
+        import re
+        m = re.search(rb"type ([A-Z0-9]{4}) and press Enter", screen)
+        os.write(fd, m.group(1) + b"\n")
+        time.sleep(0.2)
+"""
+
+
+def _run_background_scenario(timeout_s: float, fg_after: float) -> tuple[int, float, str]:
+    import subprocess
+    import sys
+
+    out = subprocess.run(
+        [sys.executable, "-c", _BACKGROUND_SCENARIO, str(timeout_s), str(fg_after)],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s + 20,
+        check=False,
+    )
+    first, _, screen = out.stdout.partition("\n")
+    assert first, out.stderr
+    code, elapsed = first.split()
+    return int(code), float(elapsed), screen
+
+
+def test_the_answer_is_not_read_while_the_agent_is_in_the_background(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read from the background stops the process (SIGTTIN), so the read loop must not read while
+    another process group holds the terminal, even with a line waiting. Here the terminal is never
+    handed back, so the line stays unread and the wait ends at its deadline."""
+    master, slave = os.openpty()
+    try:
+        os.write(master, b"ABCD\n")
+        monkeypatch.setattr(confirm_mod, "_is_foreground", lambda _tty: False)
+        with open(slave, closefd=False) as tty:
+            assert confirm_mod._read_answer(tty, 0.5) is None
+            monkeypatch.setattr(confirm_mod, "_is_foreground", lambda _tty: True)
+            assert confirm_mod._read_answer(tty, 2.0) == "abcd"  # the pair: in the foreground it is read
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_a_background_agent_is_not_stopped_and_declines_at_its_deadline() -> None:
+    """Started with `&` and never brought back: the confirmer used to flush the terminal's input
+    from the background, the kernel stopped it (SIGTTOU), and it stayed stopped past its deadline
+    with the seed unlocked. It must stay running and decline when the deadline passes."""
+    code, elapsed, screen = _run_background_scenario(timeout_s=1.5, fg_after=-1)
+    assert code == 11, f"exit {code} (3 = stopped by the kernel)\n{screen}"
+    assert elapsed < 1.5 + 5
+    assert "run `fg`" in screen and "no answer in time" in screen
+
+
+def test_a_background_agent_brought_to_the_foreground_can_approve() -> None:
+    # The pair of the refusal above: `fg` within the deadline, then the shown code, approves.
+    code, _elapsed, screen = _run_background_scenario(timeout_s=8.0, fg_after=0.6)
+    assert code == 10, f"exit {code}\n{screen}"
+
+
 # ──────────────────────────────── hygiene ──────────────────────────────────────
 
 
@@ -628,6 +796,74 @@ def test_refused_requests_do_not_count_as_activity() -> None:
         now[0] += 59.0
         assert d._dispatch(req)["ok"] is False
     assert d._should_autolock(now[0]) is True
+
+
+def _garbage_sign_request() -> dict:
+    """Fields that parse, a transaction that does not: the signer refuses it before any prompt."""
+    return {
+        "op": "sign",
+        "request": {"unsigned_tx_hex": "00", "inputs": [], "change_claims": []},
+    }
+
+
+def test_a_sign_request_the_signer_refuses_is_not_activity() -> None:
+    """Release Mythos A-8: the idle timer was reset before the signer looked at the request, so a
+    well-formed sign request carrying a garbage transaction, sent inside every idle window, kept the
+    agent unlocked."""
+    now = [1000.0]
+    d = AgentDaemon(
+        _wallet(),
+        socket_path="/tmp/unused.sock",
+        confirm=_ACCEPT,
+        idle_timeout_s=60.0,
+        clock=lambda: now[0],
+        harden=False,
+    )
+    for _ in range(3):
+        now[0] += 59.0
+        reply = d._dispatch(_garbage_sign_request())
+        assert reply["ok"] is False and reply["kind"] == "error"
+    assert d._should_autolock(now[0]) is True
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_a_sign_request_that_reaches_a_person_is_activity(approve: bool) -> None:
+    """The pair of the refusal above. An approved spend counts from when it was approved, so a slow
+    approval does not leave the idle clock already run out. A declined one (including a prompt
+    nobody answered, which declines at its deadline) counts from when it arrived, so it cannot hold
+    the seed for a further idle window after the prompt ends (re-review round 3)."""
+    now = [1000.0]
+
+    def slow_person(_summary) -> bool:
+        now[0] += 50.0  # the person (or the prompt's deadline) takes 50 s
+        return approve
+
+    d = AgentDaemon(
+        _wallet(),
+        socket_path="/tmp/unused.sock",
+        confirm=slow_person,
+        idle_timeout_s=60.0,
+        clock=lambda: now[0],
+        harden=False,
+    )
+    w = _wallet()
+    src = Transaction()
+    src.add_output(TransactionOutput(P2PKH().lock(w._derive_address(0, 0)), 100_000))
+    unsigned = Transaction()
+    unsigned.add_input(TransactionInput(source_txid=src.txid(), source_output_index=0))
+    unsigned.add_output(TransactionOutput(P2PKH().lock(PrivateKey().public_key().hash160()), 90_000))
+    req = SigningRequest(
+        unsigned_tx_hex=unsigned.serialize().hex(), inputs=(InputToSign(0, 0, 0, src.serialize().hex()),)
+    )
+    now[0] += 30.0
+    arrived = now[0]
+    reply = d._dispatch({"op": "sign", "request": req.to_dict()})
+    assert reply["ok"] is approve
+    counted_from = now[0] if approve else arrived
+    assert now[0] == arrived + 50.0
+    assert d._should_autolock(counted_from + 59.0) is False
+    assert d._should_autolock(counted_from + 60.0) is True
+    d.lock()
 
 
 def test_accepted_requests_still_count_as_activity() -> None:
@@ -1154,3 +1390,73 @@ def test_dead_listener_reads_absent_not_busy(tmp_path) -> None:
     assert sock_path.exists()
     assert AgentClient(sock_path).state() == "absent"
     assert AgentClient(sock_path).lock() is False
+
+
+def test_the_daemon_shows_payees_on_the_network_it_was_given(tmp_path) -> None:
+    # Re-review round 1: `agent unlock --network testnet` must reach the prompt's payee display.
+    from pyrxd.agent import InputToSign, SigningRequest
+    from pyrxd.constants import Network
+    from pyrxd.transaction.transaction import Transaction
+    from pyrxd.transaction.transaction_input import TransactionInput
+    from pyrxd.transaction.transaction_output import TransactionOutput
+
+    wallet = HdWallet.from_mnemonic(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+    )
+    src = Transaction()
+    src.add_output(TransactionOutput(P2PKH().lock(wallet._derive_address(0, 0)), 100_000))
+    payee = PrivateKey()
+    unsigned = Transaction()
+    unsigned.add_input(TransactionInput(source_txid=src.txid(), source_output_index=0))
+    unsigned.add_output(TransactionOutput(P2PKH().lock(payee.public_key().hash160()), 90_000))
+    req = SigningRequest(
+        unsigned_tx_hex=unsigned.serialize().hex(), inputs=(InputToSign(0, 0, 0, src.serialize().hex()),)
+    )
+    seen: list[SpendSummary] = []
+    daemon = AgentDaemon(
+        wallet,
+        socket_path=tmp_path / "agent.sock",
+        confirm=lambda s: (seen.append(s), True)[1],
+        harden=False,
+        network=Network.TESTNET,
+    )
+    try:
+        assert daemon._dispatch({"op": "sign", "request": req.to_dict()})["ok"] is True
+    finally:
+        daemon.lock()
+    assert seen[0].external_outputs[0].dest == payee.public_key().address(network=Network.TESTNET)
+
+
+@pytest.mark.parametrize("peer_uid", [None, "other"])
+def test_a_connection_from_another_or_unknown_uid_is_refused(monkeypatch: pytest.MonkeyPatch, peer_uid) -> None:
+    """Release Mythos A-11: the peer-uid check in `_serve_conn` could fail open (an unreadable uid
+    served) or be removed, and no test noticed: the only test called the policy helper directly.
+    This goes through `_serve_conn` with a real socket pair."""
+    d = AgentDaemon(_wallet(), socket_path="/tmp/unused.sock", confirm=_ACCEPT, harden=False)
+    uid = None if peer_uid is None else os.getuid() + 1
+    monkeypatch.setattr(d, "_read_peer_uid", lambda _conn: uid)
+    server, client = socket.socketpair()
+    try:
+        send_frame(client, {"op": "xpub"})
+        d._serve_conn(server)
+        reply = recv_frame(client)
+    finally:
+        server.close()
+        client.close()
+        d.lock()
+    assert reply == {"ok": False, "kind": "error", "error": "peer not authorized"}
+
+
+def test_a_connection_from_the_owner_uid_is_served() -> None:
+    # The pair: the real SO_PEERCRED read on a socket pair gives this process's uid, which is served.
+    d = AgentDaemon(_wallet(), socket_path="/tmp/unused.sock", confirm=_ACCEPT, harden=False)
+    server, client = socket.socketpair()
+    try:
+        send_frame(client, {"op": "xpub"})
+        d._serve_conn(server)
+        reply = recv_frame(client)
+    finally:
+        server.close()
+        client.close()
+        d.lock()
+    assert reply["ok"] is True and reply["result"]["xpub"].startswith("xpub")

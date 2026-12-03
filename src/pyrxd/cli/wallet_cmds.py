@@ -17,6 +17,9 @@ from typing import cast
 import click
 
 from ..agent import AgentClient, SignerDeclined, WatchOnlyTxBuilder, agent_socket_path, collect_watch_only_utxos
+from ..agent.confirm import format_spend_summary
+from ..agent.protocol import ExternalOutput, SpendSummary
+from ..agent.signer import change_dest, output_dest
 from ..constants import Network
 from ..hd.bip32 import Xpub
 from ..hd.bip39 import mnemonic_from_entropy
@@ -25,6 +28,7 @@ from ..hd.wallet import HdWallet, raise_if_reads_failed
 from ..network.redaction import redacted_url
 from ..security.errors import NetworkError, ValidationError
 from ..security.rng import secure_random_bytes
+from ..transaction.transaction import Transaction
 from ..utils import validate_address
 from ..wallet import DEFAULT_FEE_RATE
 from .config import validated_fee_rate
@@ -597,7 +601,7 @@ def wallet_sweep(
     # Pin the destination to the ACTIVE network. Without this, a testnet-prefixed
     # address (m.../n...) passes validation on mainnet, and the sweep pays a
     # script no mainnet key can spend — an unrecoverable loss from a paste error.
-    if not validate_address(to_address, network=Network(ctx.network)):
+    if not validate_address(to_address, network=_address_network(ctx)):
         raise UserError(
             "invalid --to address",
             cause=f"not a valid {ctx.network} Radiant P2PKH address",
@@ -699,12 +703,28 @@ def wallet_sweep(
         click.echo(f"Transaction: {result['txid']}")
 
 
+def _address_network(ctx: CliContext) -> Network:
+    """The address prefix for ``--network``. ``Network`` has no regtest member and regtest addresses
+    carry testnet's version byte, so ``Network(ctx.network)`` raised a bare ``ValueError`` there
+    (the same fix as the pinned-address check in ``glyph_cmds``)."""
+    return Network.TESTNET if ctx.network == "regtest" else Network(ctx.network)
+
+
 def _agent_socket(ctx: CliContext):
     """The signing-agent socket co-located with the wallet (see `pyrxd agent`)."""
     return agent_socket_path(ctx.wallet_path)
 
 
-def _send_summary(ctx: CliContext, *, to_address: str, amount: int, fee: int, inputs: int, signer: str) -> bool:
+def _send_summary(
+    ctx: CliContext,
+    *,
+    to_address: str,
+    amount: int,
+    fee: int,
+    inputs: int,
+    signer: str,
+    agent_prompt: SpendSummary | None = None,
+) -> bool:
     """Show the spend and (for the in-process path) get y/N. The agent path does
     its OWN authoritative confirmation on the daemon's terminal, so it only displays."""
     lines = [
@@ -720,6 +740,18 @@ def _send_summary(ctx: CliContext, *, to_address: str, amount: int, fee: int, in
         for line in lines:
             click.echo(line)
         click.echo("  Approve the spend in the agent's terminal to broadcast.")
+        if agent_prompt is not None:
+            # The agent signs what reaches its socket, and something else can sit there (release
+            # Mythos A-2). Its prompt is the person's only view of what is signed, so the person
+            # is shown here the exact lines it must carry: a payee swapped, a payee added, or the
+            # change dropped into the fee each changes one of them (re-review rounds 1 and 2).
+            click.echo("  If the agent asks, approve only if its prompt shows exactly these lines (after its header):")
+            for line in format_spend_summary(agent_prompt).splitlines()[2:]:
+                if not line.lstrip().startswith("sighash"):
+                    click.echo(line)
+            click.echo(
+                "  Any other payee, change or fee means the request changed on its way to the agent: decline it."
+            )
         return True
     return confirm_action(lines, ctx=ctx, prompt_text="Broadcast this send?")
 
@@ -760,7 +792,7 @@ def wallet_send(
     ok, why = ctx.is_destructive_mode_safe()
     if not ok:
         raise UserError(why or "destructive op without --yes in --json mode")
-    if not validate_address(to_address, network=Network(ctx.network)):
+    if not validate_address(to_address, network=_address_network(ctx)):
         raise UserError(
             "invalid --to address",
             cause=f"not a valid {ctx.network} Radiant P2PKH address",
@@ -816,8 +848,31 @@ def _send_via_agent(
                 allow_overpay=allow_overpay,
             )
             fee = built.input_total - sum(o.satoshis for o in built.transaction.outputs)
+            change = sum(o.satoshis for o in built.transaction.outputs[1:])  # output 0 pays --to
+            shown_net = _address_network(ctx)
+            outs = built.transaction.outputs
             _send_summary(
-                ctx, to_address=to_address, amount=amount, fee=fee, inputs=len(built.request.inputs), signer="agent"
+                ctx,
+                to_address=to_address,
+                amount=amount,
+                fee=fee,
+                inputs=len(built.request.inputs),
+                signer="agent",
+                agent_prompt=SpendSummary(
+                    external_outputs=(ExternalOutput(output_index=0, dest=to_address, amount=amount),),
+                    total_external=amount,
+                    change_total=change,
+                    input_total=built.input_total,
+                    fee=fee,
+                    change_outputs=tuple(
+                        ExternalOutput(
+                            output_index=c.output_index,
+                            dest=change_dest(output_dest(outs[c.output_index], shown_net), c.change, c.index),
+                            amount=outs[c.output_index].satoshis,
+                        )
+                        for c in built.request.change_claims
+                    ),
+                ),
             )
             try:
                 signed = client.sign(built.request)
@@ -825,7 +880,8 @@ def _send_via_agent(
                 raise UserError(
                     "spend declined at the agent", cause=str(exc), fix="approve the spend, or send a different amount"
                 ) from exc
-            txid = await ex.broadcast(bytes.fromhex(signed.signed_tx_hex))
+            signed_raw = _signed_matches_built(signed.signed_tx_hex, built.transaction)
+            txid = await ex.broadcast(signed_raw)
             return {
                 "txid": str(txid),
                 "to": to_address,
@@ -835,6 +891,43 @@ def _send_via_agent(
             }
 
     return _run_async(ctx, _run())
+
+
+def _signed_matches_built(signed_tx_hex: str, built: Transaction) -> bytes:
+    """The agent's signed transaction, only if it is the one this command built.
+
+    Whatever answers on the agent socket returns a transaction, and ``wallet send`` used to broadcast
+    it and report "Sent <amount> to <--to>" without looking. Something that sits on the socket and
+    swaps the payee on the way to the agent got a redirected spend broadcast and reported as the
+    person's own (release Mythos A-2). Every field but the unlocking scripts must match what was built.
+    """
+    try:
+        raw = bytes.fromhex(signed_tx_hex)
+        signed = Transaction.from_hex(raw)
+    except (TypeError, ValueError):
+        signed = None
+    if signed is None or _unsigned_form(signed) != _unsigned_form(built):
+        raise UserError(
+            "the agent returned a different transaction from the one this command built",
+            cause=(
+                "its inputs or outputs do not match the send you asked for. This command did not broadcast "
+                "it, but whatever answered on the agent socket holds that signed transaction and can "
+                "broadcast it"
+            ),
+            fix="lock the agent now (`pyrxd agent lock`, or Ctrl-C in its terminal), check what is listening "
+            "on its socket, and check the wallet's balance",
+        )
+    return raw
+
+
+def _unsigned_form(tx: Transaction) -> tuple:
+    """Everything a signature commits to, without the signatures themselves."""
+    return (
+        tx.version,
+        tx.locktime,
+        tuple((i.source_txid, i.source_output_index, i.sequence) for i in tx.inputs),
+        tuple((o.satoshis, o.locking_script.serialize()) for o in tx.outputs),
+    )
 
 
 def _send_in_process(

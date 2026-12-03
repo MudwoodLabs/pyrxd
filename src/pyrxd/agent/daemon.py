@@ -28,6 +28,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from ..constants import Network
 from .errors import SignerDeclined, SignerError
 from .hygiene import harden_process
 from .protocol import SigningRequest
@@ -63,9 +64,11 @@ class AgentDaemon:
         poll_interval_s: float = 0.5,
         clock: Callable[[], float] = time.monotonic,
         harden: bool = True,
+        network: Network | None = None,
     ) -> None:
         self._wallet = wallet
-        self._signer: AgentSigner | None = AgentSigner(wallet)
+        # *network*: the chain payee addresses are shown for in the approve prompt (see AgentSigner).
+        self._signer: AgentSigner | None = AgentSigner(wallet, network=network)
         # The account xpub is public — cache it so it survives lock() and the CLI
         # can keep building watch-only after the seed is gone. Via the public seam
         # (no reach into wallet internals — security-panel M2).
@@ -250,13 +253,20 @@ class AgentDaemon:
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             # OverflowError: int() of a JSON Infinity in a numeric field (#46 class).
             return {"ok": False, "kind": "error", "error": f"bad signing request: {exc}"}
-        self._last_activity = self._clock()
+        # A request the signer refuses (a garbage transaction in well-formed fields) is not activity,
+        # the same as one that does not parse (release Mythos A-8). A signed one counts from when it
+        # was approved, so a slow approval does not leave the idle clock already run out. A declined
+        # one counts from when it arrived: a prompt nobody answers (it declines at its deadline, the
+        # idle window) must not then hold the seed for a further idle window (re-review round 3).
+        arrived = self._clock()
         try:
             result = self._signer.sign(request, confirm=self._confirm)
         except SignerDeclined as exc:
+            self._last_activity = max(self._last_activity, arrived)
             return {"ok": False, "kind": "declined", "error": str(exc)}
         except SignerError as exc:
             return {"ok": False, "kind": "error", "error": str(exc)}
+        self._last_activity = self._clock()
         return {"ok": True, "result": result.to_dict()}
 
     @staticmethod

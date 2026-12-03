@@ -5,14 +5,16 @@ Three subcommands:
 * ``unlock`` — prompt for the mnemonic once, then hold the unlocked wallet and
   serve signing requests in the FOREGROUND (this terminal). Per-spend
   confirmation prompts appear here, on the daemon's own terminal — the channel a
-  hostile same-uid requester cannot drive. Ctrl-C locks (zeroizes) and exits.
+  hostile same-uid requester cannot drive. Ctrl-C locks (zeroizes) and exits, and so
+  does Ctrl-Z: a suspended agent could not auto-lock.
 * ``status`` — is an agent live on this wallet's socket? (and its account xpub).
 * ``lock`` — tell a running agent to zeroize and shut down.
 
 The socket lives next to the wallet (``<wallet dir>/agent.sock``) so ``--wallet``
 co-locates it. Foreground is deliberate: a detached daemon has no terminal to
-confirm on, so non-trivial spends would fail closed. Background it with ``&`` in
-the same terminal if you want your shell back — ``/dev/tty`` still reaches you.
+confirm on, so non-trivial spends would fail closed. Run it in a terminal of its own:
+Ctrl-Z locks it rather than suspending it, and ``agent unlock &`` stops at the mnemonic
+prompt like any background job that reads its terminal.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from ..agent import AgentClient, AgentDaemon, SignerBusyError, SignerError, TtyC
 from ..agent.confirm import DEFAULT_CONFIRM_TIMEOUT_S
 from ..agent.daemon import DEFAULT_IDLE_TIMEOUT_S
 from ..agent.hygiene import harden_process
+from ..constants import Network
 from ..hd.wallet import HdWallet
 from ..security.errors import ValidationError
 from .context import CliContext
@@ -119,8 +122,9 @@ def _confirm_timeout(idle_timeout: float) -> float:
     default=0,
     show_default=True,
     metavar="PHOTONS",
-    help="Skip the confirmation prompt for spends whose total to external payees is at/below this. "
-    "0 = always confirm. Spends above the threshold ALWAYS require a keypress.",
+    help="Skip the confirmation prompt for each spend that costs the wallet at most this much "
+    "(external payees plus the network fee). Per spend, not a total. 0 = always confirm. Spends "
+    "above the threshold ALWAYS require the typed approval code.",
 )
 @click.option("--passphrase/--no-passphrase", default=False, help="Prompt for a BIP39 passphrase.")
 @click.pass_obj
@@ -137,6 +141,14 @@ def agent_unlock(ctx: CliContext, idle_timeout: float, auto_confirm_under: int, 
             f"no wallet at {ctx.wallet_path}",
             cause="the file does not exist",
             fix="run `pyrxd wallet new` to create one, or pass --wallet PATH",
+        )
+    if not math.isfinite(idle_timeout):
+        # click's float type takes `nan` and `inf`; with either the idle check is never true and the
+        # agent never auto-locks (release Mythos A-8). Refused before the mnemonic is asked for.
+        raise UserError(
+            "--idle-timeout must be a finite number of seconds",
+            cause=f"got {idle_timeout!r}, which would never auto-lock",
+            fix="pass a number of seconds, for example --idle-timeout 900",
         )
     # Harden BEFORE the mnemonic exists in this process, not after.
     #
@@ -183,6 +195,8 @@ def agent_unlock(ctx: CliContext, idle_timeout: float, auto_confirm_under: int, 
         socket_path=sock,
         confirm=TtyConfirmer(auto_confirm_under=auto_confirm_under, timeout_s=_confirm_timeout(idle_timeout)),
         idle_timeout_s=idle_timeout,
+        # Regtest addresses carry testnet's version byte (see glyph_cmds, the pinned-address check).
+        network=Network.TESTNET if ctx.network == "regtest" else Network(ctx.network),
     )
 
     # Scrub on any exit path, not just Ctrl-C (security-panel H2): SIGTERM/SIGHUP
@@ -195,6 +209,21 @@ def agent_unlock(ctx: CliContext, idle_timeout: float, auto_confirm_under: int, 
 
     for _sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(_sig, _scrub_and_exit)
+
+    # A stopped agent runs no code, so neither its idle auto-lock nor its prompt deadline can fire,
+    # and the seed stays unlocked for as long as it stays stopped (release Mythos A-4). Ctrl-Z
+    # (SIGTSTP) therefore locks instead of suspending. SIGTTIN/SIGTTOU are ignored so an agent that
+    # ends up in the background anyway (stopped with SIGSTOP, then `bg`) is not stopped again by the
+    # kernel for touching its terminal: a write goes through, and the confirmer waits for `fg`
+    # before it reads (pyrxd.agent.confirm), declining at its deadline.
+    def _lock_on_suspend(signum, _frame):
+        daemon.lock()
+        click.echo("\nagent locked (seed zeroized): it cannot be suspended. Run it in a terminal of its own.")
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTSTP, _lock_on_suspend)
+    for _sig in (signal.SIGTTIN, signal.SIGTTOU):
+        signal.signal(_sig, signal.SIG_IGN)
     atexit.register(daemon.lock)
 
     click.echo(f"pyrxd agent: unlocked. Serving on {sock}.")

@@ -120,6 +120,10 @@ class SpendSummary:
     input_total: int
     fee: int
     sighash_flags: tuple[int, ...] = field(default_factory=tuple)
+    #: Each verified change output, ``dest`` naming its address and wallet path, so the prompt shows
+    #: where the change goes and not only how much (re-review round 3: change parked at a deep index
+    #: looked the same as change at the next one).
+    change_outputs: tuple[ExternalOutput, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)

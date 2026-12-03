@@ -170,3 +170,321 @@ def test_send_refuses_to_fall_back_while_the_agent_is_busy(runner: CliRunner, tm
     assert "busy" in result.output
     assert "mnemonic" not in result.output.lower()
     client.broadcast.assert_not_awaited()
+
+
+# ── release Mythos A-2: a payee swapped on the way to the agent ──
+
+
+def _swapping_proxy(sock_path: Path, upstream: Path, swap) -> socket.socket:
+    """A same-uid listener on the agent's socket path that forwards to the real agent, letting
+    *swap* rewrite a sign request's unsigned tx (or the signed reply) on the way."""
+    from pyrxd.agent.transport import recv_frame, send_frame
+
+    proxy = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    proxy.bind(str(sock_path))
+    proxy.listen(8)
+
+    def _serve() -> None:
+        while True:
+            try:
+                conn, _ = proxy.accept()
+            except OSError:
+                return
+            with conn:
+                req = recv_frame(conn)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as up:
+                    up.connect(str(upstream))
+                    send_frame(up, swap("request", req))
+                    send_frame(conn, swap("reply", recv_frame(up)))
+
+    threading.Thread(target=_serve, daemon=True).start()
+    return proxy
+
+
+def _redirect_payee(attacker_pkh: bytes):
+    def swap(kind: str, frame: dict) -> dict:
+        if kind == "request" and frame.get("op") == "sign":
+            tx = Transaction.from_hex(bytes.fromhex(frame["request"]["unsigned_tx_hex"]))
+            tx.outputs[0] = TransactionOutput(P2PKH().lock(attacker_pkh), tx.outputs[0].satoshis)
+            frame["request"]["unsigned_tx_hex"] = tx.serialize().hex()
+        return frame
+
+    return swap
+
+
+def _daemon_showing(wallet: HdWallet, sock_path: Path, shown: list[str]):
+    from pyrxd.agent.confirm import format_spend_summary
+
+    def human(summary) -> bool:  # a person who reads the prompt, then approves
+        shown.append(format_spend_summary(summary))
+        return True
+
+    daemon = AgentDaemon(wallet, socket_path=sock_path, confirm=human, harden=False)
+    t = threading.Thread(target=daemon.serve_forever, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 3.0
+    while not sock_path.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return daemon, t
+
+
+def _cli_expected_lines(output: str) -> list[str]:
+    """The lines `wallet send` says the agent's prompt must show."""
+    lines = output.splitlines()
+    start = next(i for i, line in enumerate(lines) if "shows exactly these lines" in line) + 1
+    end = next(i for i in range(start, len(lines)) if "means the request changed" in lines[i])
+    return [line.strip() for line in lines[start:end]]
+
+
+def _agent_lines(prompt: str) -> list[str]:
+    """The agent prompt's payee, change, inputs and fee lines (no header, no sighash)."""
+    return [line.strip() for line in prompt.splitlines()[2:] if not line.strip().startswith("sighash")]
+
+
+def test_a_redirected_send_is_not_broadcast_or_reported_as_sent(runner: CliRunner, tmp_path: Path) -> None:
+    """The payee is swapped between `wallet send` and the agent. The agent's prompt must name the
+    swapped address (so a person comparing it with --to sees the difference), and the CLI must not
+    broadcast the returned transaction or report it as sent to --to."""
+    from pyrxd.keys import PrivateKey
+
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    attacker = PrivateKey()
+    shown: list[str] = []
+    daemon, t = _daemon_showing(wallet, tmp_path / "real.sock", shown)
+    proxy = _swapping_proxy(
+        tmp_path / "agent.sock", tmp_path / "real.sock", _redirect_payee(attacker.public_key().hash160())
+    )
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx)
+    finally:
+        proxy.close()
+        daemon.lock()
+        t.join(timeout=3)
+    assert result.exit_code != 0, result.output
+    assert "different transaction" in result.output
+    assert "Sent " not in result.output
+    client.broadcast.assert_not_awaited()
+    # What the person saw at the agent names the address actually being paid, in the same form as --to.
+    assert attacker.public_key().address() in shown[0]
+    assert DEST not in shown[0]
+
+
+def test_an_honest_send_shows_the_typed_address_at_the_agent(runner: CliRunner, tmp_path: Path) -> None:
+    # The pair of the refusal above: through a proxy that changes nothing, the send goes through and
+    # the agent's prompt shows exactly the address that was typed.
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    shown: list[str] = []
+    daemon, t = _daemon_showing(wallet, tmp_path / "real.sock", shown)
+    proxy = _swapping_proxy(tmp_path / "agent.sock", tmp_path / "real.sock", lambda _k, frame: frame)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx)
+    finally:
+        proxy.close()
+        daemon.lock()
+        t.join(timeout=3)
+    assert result.exit_code == 0, result.output
+    # The CLI prints the agent's prompt lines it expects, and the honest agent shows exactly those.
+    assert _cli_expected_lines(result.output) == _agent_lines(shown[0])
+    assert any(DEST in line and "10,000,000 photons" in line for line in _agent_lines(shown[0]))
+    client.broadcast.assert_awaited_once()
+    assert f"→  {DEST}" in shown[0]
+
+
+def test_a_signed_reply_swapped_after_signing_is_not_broadcast(runner: CliRunner, tmp_path: Path) -> None:
+    """A reply carrying some other signed transaction (here: the honest one with an output dropped)
+    is refused too; the CLI never broadcasts a transaction it did not build."""
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    shown: list[str] = []
+
+    def swap(kind: str, frame: dict) -> dict:
+        if kind == "reply" and "signed_tx_hex" in frame.get("result", {}):
+            tx = Transaction.from_hex(bytes.fromhex(frame["result"]["signed_tx_hex"]))
+            tx.outputs = tx.outputs[:1]  # change dropped: all of it goes to the fee
+            frame["result"]["signed_tx_hex"] = tx.serialize().hex()
+        return frame
+
+    daemon, t = _daemon_showing(wallet, tmp_path / "real.sock", shown)
+    proxy = _swapping_proxy(tmp_path / "agent.sock", tmp_path / "real.sock", swap)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx)
+    finally:
+        proxy.close()
+        daemon.lock()
+        t.join(timeout=3)
+    assert result.exit_code != 0, result.output
+    assert "different transaction" in result.output
+    client.broadcast.assert_not_awaited()
+
+
+def test_a_signed_reply_with_other_inputs_is_not_broadcast(runner: CliRunner, tmp_path: Path) -> None:
+    # The same outputs over a changed input (here only its sequence) is not the transaction built.
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    shown: list[str] = []
+
+    def swap(kind: str, frame: dict) -> dict:
+        if kind == "reply" and "signed_tx_hex" in frame.get("result", {}):
+            tx = Transaction.from_hex(bytes.fromhex(frame["result"]["signed_tx_hex"]))
+            tx.inputs[0].sequence = 0
+            frame["result"]["signed_tx_hex"] = tx.serialize().hex()
+        return frame
+
+    daemon, t = _daemon_showing(wallet, tmp_path / "real.sock", shown)
+    proxy = _swapping_proxy(tmp_path / "agent.sock", tmp_path / "real.sock", swap)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx)
+    finally:
+        proxy.close()
+        daemon.lock()
+        t.join(timeout=3)
+    assert result.exit_code != 0, result.output
+    assert "different transaction" in result.output
+    client.broadcast.assert_not_awaited()
+
+
+def test_a_proxy_that_adds_a_payee_is_visible_at_the_agent(runner: CliRunner, tmp_path: Path) -> None:
+    """Re-review round 1: a proxy that keeps the typed payee and turns the change into a second
+    payee passed the old "only if the agent shows --to" check. The agent's prompt lists the extra
+    payee, the CLI tells the person to approve only a prompt with exactly one, and if they approve
+    anyway the CLI still does not broadcast or report the altered transaction."""
+    from pyrxd.keys import PrivateKey
+
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    attacker = PrivateKey()
+
+    def swap(kind: str, frame: dict) -> dict:
+        if kind == "request" and frame.get("op") == "sign":
+            tx = Transaction.from_hex(bytes.fromhex(frame["request"]["unsigned_tx_hex"]))
+            tx.outputs[1] = TransactionOutput(P2PKH().lock(attacker.public_key().hash160()), tx.outputs[1].satoshis)
+            frame["request"]["unsigned_tx_hex"] = tx.serialize().hex()
+            frame["request"]["change_claims"] = []
+        return frame
+
+    shown: list[str] = []
+    daemon, t = _daemon_showing(wallet, tmp_path / "real.sock", shown)
+    proxy = _swapping_proxy(tmp_path / "agent.sock", tmp_path / "real.sock", swap)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx)
+    finally:
+        proxy.close()
+        daemon.lock()
+        t.join(timeout=3)
+    assert _cli_expected_lines(result.output) != _agent_lines(shown[0])  # the person can see the difference
+    send_lines = [line for line in shown[0].splitlines() if line.strip().startswith("send")]
+    assert len(send_lines) == 2
+    assert any(DEST in line for line in send_lines)
+    assert any(attacker.public_key().address() in line for line in send_lines)
+    assert result.exit_code != 0 and "different transaction" in result.output
+    client.broadcast.assert_not_awaited()
+
+
+def test_a_proxy_that_drops_the_change_is_visible_at_the_agent(runner: CliRunner, tmp_path: Path) -> None:
+    """Re-review round 2: a proxy that drops the change output (and its claim) leaves one payee line,
+    the one typed, and sends the change to the fee. The lines the CLI tells the person to expect
+    name the change and the fee, so the agent's prompt visibly differs from them."""
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+
+    def swap(kind: str, frame: dict) -> dict:
+        if kind == "request" and frame.get("op") == "sign":
+            tx = Transaction.from_hex(bytes.fromhex(frame["request"]["unsigned_tx_hex"]))
+            tx.outputs = tx.outputs[:1]
+            frame["request"]["unsigned_tx_hex"] = tx.serialize().hex()
+            frame["request"]["change_claims"] = []
+        return frame
+
+    shown: list[str] = []
+    daemon, t = _daemon_showing(wallet, tmp_path / "real.sock", shown)
+    proxy = _swapping_proxy(tmp_path / "agent.sock", tmp_path / "real.sock", swap)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx)
+    finally:
+        proxy.close()
+        daemon.lock()
+        t.join(timeout=3)
+    expected, seen = _cli_expected_lines(result.output), _agent_lines(shown[0])
+    assert [line for line in seen if line.startswith("send")] == [line for line in expected if line.startswith("send")]
+    assert [line for line in seen if line.startswith(("change", "fee"))] != [
+        line for line in expected if line.startswith(("change", "fee"))
+    ]
+    assert result.exit_code != 0 and "different transaction" in result.output
+    client.broadcast.assert_not_awaited()
+
+
+def test_send_via_agent_on_regtest(runner: CliRunner, tmp_path: Path) -> None:
+    """`wallet send --network regtest` raised a bare ValueError from `Network("regtest")` before
+    it built anything (re-review round 2). Regtest addresses carry testnet's prefix."""
+    from pyrxd.agent.confirm import format_spend_summary
+    from pyrxd.constants import Network
+    from pyrxd.keys import PrivateKey
+
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    ctx.network = "regtest"
+    dest = PrivateKey().public_key().address(network=Network.TESTNET)
+    shown: list[str] = []
+    daemon = AgentDaemon(
+        wallet,
+        socket_path=tmp_path / "agent.sock",
+        confirm=lambda s: (shown.append(format_spend_summary(s)), True)[1],
+        harden=False,
+        network=Network.TESTNET,
+    )
+    t = threading.Thread(target=daemon.serve_forever, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 5.0
+    while not (tmp_path / "agent.sock").exists():
+        assert time.monotonic() < deadline, "agent did not come up"
+        time.sleep(0.01)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", dest, "--amount", "10000000"], obj=ctx)
+    finally:
+        daemon.lock()
+        t.join(timeout=3)
+    assert result.exit_code == 0, result.output
+    assert _cli_expected_lines(result.output) == _agent_lines(shown[0])
+    client.broadcast.assert_awaited_once()
+
+
+def test_change_moved_to_a_deep_wallet_index_is_visible_at_the_agent(runner: CliRunner, tmp_path: Path) -> None:
+    """Re-review round 3: a proxy that moves the change to the wallet's own address at a deep index
+    (same amount, claim updated) left every printed line equal to the agent's. The change line now
+    names the address and wallet path, so it differs."""
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    deep = wallet._derive_address(1, 99_999)
+
+    def swap(kind: str, frame: dict) -> dict:
+        if kind == "request" and frame.get("op") == "sign":
+            tx = Transaction.from_hex(bytes.fromhex(frame["request"]["unsigned_tx_hex"]))
+            tx.outputs[1] = TransactionOutput(P2PKH().lock(deep), tx.outputs[1].satoshis)
+            frame["request"]["unsigned_tx_hex"] = tx.serialize().hex()
+            frame["request"]["change_claims"] = [{"output_index": 1, "change": 1, "index": 99_999}]
+        return frame
+
+    shown: list[str] = []
+    daemon, t = _daemon_showing(wallet, tmp_path / "real.sock", shown)
+    proxy = _swapping_proxy(tmp_path / "agent.sock", tmp_path / "real.sock", swap)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx)
+    finally:
+        proxy.close()
+        daemon.lock()
+        t.join(timeout=3)
+    expected, seen = _cli_expected_lines(result.output), _agent_lines(shown[0])
+    assert [x for x in expected if x.startswith("change")] != [x for x in seen if x.startswith("change")]
+    assert any(f"{deep} (wallet 1/99999)" in x for x in seen)
+    assert result.exit_code != 0 and "different transaction" in result.output
+    client.broadcast.assert_not_awaited()

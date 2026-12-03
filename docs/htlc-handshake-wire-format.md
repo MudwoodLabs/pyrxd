@@ -46,7 +46,7 @@ re-derive from it.
 | Pre-fund validation gate (what a taker checks before locking) | `src/pyrxd/gravity/swap_coordinator.py:2013-2195` (`pre_btc_lock_check`) |
 | Post-asset-lock revalidation (what a taker checks after the maker locks) | `src/pyrxd/gravity/swap_coordinator.py:3489-3556` (`post_asset_lock_revalidate`) |
 | Preimage-length pin, BTC leg | `src/pyrxd/btc_wallet/taproot.py:335-357` (`claim_leaf_script`) |
-| Preimage-length pin, Radiant leg | `src/pyrxd/gravity/artifacts/GravityHtlcCovenantRxd.artifact.json` (`OP_SWAP OP_SIZE 20 OP_EQUALVERIFY OP_SHA256 …`), and `src/pyrxd/gravity/htlc_spend.py:327-328` (`len(preimage) != 32` ⇒ raise, in `build_htlc_claim_tx`) |
+| Preimage-length pin, Radiant leg | `src/pyrxd/gravity/artifacts/GravityHtlcCovenantRxd.artifact.json` (`OP_SWAP OP_SIZE 20 OP_EQUALVERIFY OP_SHA256 …`), and `src/pyrxd/gravity/htlc_spend.py:332-333` (`len(preimage) != 32` ⇒ raise, in `build_htlc_claim_tx`) |
 | Radiant covenant parameter binding | `src/pyrxd/gravity/htlc_covenant.py:202-222` (`holder_hash`), `src/pyrxd/gravity/htlc_covenant.py:404-419` (`_validate_common`), `src/pyrxd/gravity/htlc_covenant.py:429-566` (the three `build_htlc_covenant_*` builders) |
 | BTC counter-leg funding derivation | `src/pyrxd/btc_wallet/htlc_leg.py:446-466` (`BitcoinTaprootLeg._htlc`, `derive_funding_scriptpubkey` and `promised_funding_scriptpubkey`) |
 | ETH counter-leg binding | `src/pyrxd/gravity/eth_leg.py:121-213` (`EthLeg.fund`), `src/pyrxd/gravity/eth_leg.py:276-346` (`EthLeg.verify_counterparty_funded`), `src/pyrxd/eth_wallet/locator.py:126-227` (`EthHtlcLocator`) |
@@ -104,7 +104,7 @@ Every message is a JSON object carrying a `schema` string:
 | `eth_rxd_two_host_envelope_v1` | ETH counter leg (`scripts/eth_swap_two_host.py:858`) |
 
 **A conforming implementation MUST read `schema` and MUST refuse an unrecognised value**, exactly
-as `gravity/watch/escalation.py:223-227` does for the watchtower heartbeat's `schema_version`
+as `gravity/watch/escalation.py:235-239` does for the watchtower heartbeat's `schema_version`
 ("Refusing to guess at the meaning of the escalation count"). Be aware that **the shipped harnesses do not do this** — see
 **HZ-2**. The requirement is stated normatively here
 because the alternative is a silent misparse of a future format.
@@ -325,7 +325,7 @@ mixing them produces an unspendable covenant.
   (`taproot.py:335-357`). The leading three opcodes are the pin; the leaf hex begins `82 0120 88`.
 - Radiant covenant claim branch: `OP_SWAP OP_SIZE 20 OP_EQUALVERIFY OP_SHA256 <hashlock>
   OP_EQUALVERIFY`, compiled into all three covenant artifacts.
-- Builder-side, fail-closed before broadcast: `htlc_spend.py:327-328` (`len(preimage) != 32` ⇒
+- Builder-side, fail-closed before broadcast: `htlc_spend.py:332-333` (`len(preimage) != 32` ⇒
   raise) and `taproot.py:1061`.
 
 **Why the length rule is load-bearing.** A red-team pass found a preimage-length asset-theft vector
@@ -508,7 +508,7 @@ hashrate feed in the stack.
 
 **No fee parameter crosses the wire.** `NegotiatedTerms` has no fee field, and `DeadlineFeePolicy`
 has no `to_dict`/`from_dict` — it is only ever constructor-injected (`fee_policy.py:157-311`;
-`radiant_leg.py:1471`; `htlc_spend.py:310, 368`). Fees are node policy, not protocol.
+`radiant_leg.py:1471`; `htlc_spend.py:315, 373`). Fees are node policy, not protocol.
 
 This is worth stating explicitly because on Radiant it is unusually consequential: the chain
 supports **neither RBF nor CPFP**, so an under-fee'd time-critical spend is not slow, it is
