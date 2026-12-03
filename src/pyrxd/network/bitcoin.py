@@ -1702,7 +1702,9 @@ class BitcoinCoreFundingReader:
         index = _output_index(vout)  # `int(vout)` read 1.9 and True as output 1
         res = await self._rpc("gettxout", [tx, index, False])  # False: confirmed UTXO set only
         if not isinstance(res, dict):
-            raise NetworkError(
+            # An answer (the node says spent, unconfirmed or unknown), not silence: a multi-source
+            # dust read must count it as disagreement (release Mythos B-3).
+            raise OutputStateAnswer(
                 f"gettxout for {tx[:16]}…:{index} returned null — the output is spent, unconfirmed, or "
                 "unknown; fail-closed"
             )

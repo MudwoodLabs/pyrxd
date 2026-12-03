@@ -193,7 +193,7 @@ def test_check_tx_hash_accepts_a_real_hash() -> None:
     assert check_tx_hash("0x" + "aB" * 32) == "0x" + "aB" * 32
 
 
-@pytest.mark.parametrize("vout", [" 1", "1 ", "+1", "-1", "1_0", "١", "1\n", "01", "4294967296", "9" * 20, ""])
+@pytest.mark.parametrize("vout", [" 1", "1 ", "+1", "-1", "1_0", "١", "1\n", "4294967296", "9" * 20, ""])
 def test_the_outpoint_vout_must_be_canonical_decimal(vout: str) -> None:
     """Release Mythos C-7: `int()` took these, so two strings named one outpoint and "1_0" named
     output 10."""
@@ -201,6 +201,8 @@ def test_the_outpoint_vout_must_be_canonical_decimal(vout: str) -> None:
         _validate_outpoint(f"{GOOD}:{vout}")
 
 
-@pytest.mark.parametrize(("vout", "expected"), [("0", 0), ("1", 1), ("10", 10), ("4294967295", 4294967295)])
+@pytest.mark.parametrize(("vout", "expected"), [("0", 0), ("1", 1), ("01", 1), ("10", 10), ("4294967295", 4294967295)])
 def test_a_canonical_vout_is_accepted(vout: str, expected: int) -> None:
+    # "01" stays accepted, as every sibling outpoint parser accepts it (radiant_leg._VOUT_RE): a
+    # stored outpoint that parses there must still build a claim here.
     assert _validate_outpoint(f"{GOOD}:{vout}") == (GOOD, expected)

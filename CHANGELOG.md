@@ -11,7 +11,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Signing agent: `--auto-confirm-under` bounds what leaves the wallet, payees plus fee.** It
   compared only the total paid to external payees, so a request paying 600 photons out and the rest
   of its inputs as fee skipped the prompt under a 1,000-photon threshold. The bound is per spend,
-  not a running total, and the docs now say so.
+  not a running total, and the docs now say so. A spend auto-confirmed this way shows no prompt, so
+  nobody checks where its change goes either.
 - **Signing agent: the approve prompt shows each payee as an address, and each change output with
   its address and wallet path.** A payee was shown as 40 hex characters, which nobody can compare
   with the address they typed, and change only as a total, so change moved to a deep wallet index
@@ -39,7 +40,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`check_tx_hash` and the HTLC covenant outpoint parser refuse non-canonical input.** The hash
   check used `int(x, 16)`, which takes a sign, a second `0x`, underscores, whitespace and Unicode
   digits; the outpoint's `vout` used `int()`, which reads `"1_0"` as 10. Both now take canonical
-  hex or decimal only (`vout` up to 4294967295).
+  hex, or ASCII decimal digits only (`vout` up to 4294967295; leading zeros are still accepted,
+  as the other outpoint parsers accept them).
 
 - **`AgentClient.lock()` returns `bool` and can raise.** It returned `None` and swallowed every
   "unavailable" error. It now returns `True` once the agent confirms the lock and `False` when no
@@ -71,10 +73,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     covers the amount and the output read. The confirmation depth (`confirmations()`) follows the
     same rule: it is the depth that `max(quorum, len(readers) // 2 + 1)` answering sources reach,
     and an above-dust read with fewer answers raises. With the quorum alone, two colluding sources
-    of five set the depth against three honest ones that answered.
+    of five set the depth against three honest ones that answered. The BTC counter-leg
+    disposition reader (`read_btc_counter_disposition`) still takes the spender's depth from the
+    bare quorum; that is a known residual, not changed here.
   - when the output read is at or below the dust cap and another source answered that the output
     is spent or unconfirmed. That answer was counted as silence, so one source's "unspent" was
-    accepted against every other source's "already spent".
+    accepted against every other source's "already spent". `BitcoinCoreFundingReader` now raises
+    `OutputStateAnswer` (a `NetworkError` subclass) when `gettxout` returns null, so a Core node's
+    "spent" counts too.
 - **`RxinDexerClient`: `IndexerStats.from_response` raises `RxinDexerError`, not `TypeError` or
   `ValueError`, and `wave_get_subdomains` refuses any entry that is not a string.** A stats field
   that is present must be a non-negative whole number (`null`, `"x"`, `1.9` and `true` used to

@@ -162,7 +162,9 @@ def _fee_input(fee: FeeInput, *, sequence: int) -> TransactionInput:
     return fin
 
 
-_CANONICAL_VOUT_RE = re.compile(r"0|[1-9][0-9]{0,9}")
+#: ASCII decimal digits only, at most ten, as the sibling outpoint parsers accept
+#: (``radiant_leg._VOUT_RE``); the value is capped at uint32 below.
+_CANONICAL_VOUT_RE = re.compile(r"[0-9]{1,10}")
 
 
 def _validate_outpoint(outpoint: str) -> tuple[str, int]:

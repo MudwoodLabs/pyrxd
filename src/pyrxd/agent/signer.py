@@ -26,7 +26,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ..base58 import base58check_encode
-from ..constants import NETWORK_ADDRESS_PREFIX_DICT, SIGHASH, Network
+from ..constants import NETWORK_ADDRESS_PREFIX_DICT, SEQUENCE_FINAL, SIGHASH, Network
 from ..hash import hash256
 from ..hd.wallet import HdWallet
 from ..script.type import P2PKH
@@ -46,8 +46,6 @@ _VALID_CHANGE = (0, 1)
 #: any real gap-limited wallet; caps an attacker-chosen index from driving unbounded
 #: secp256k1 derivations on the seed-holding loop before any confirmation (M5).
 _MAX_DERIVATION_INDEX = 100_000
-#: The sequence of a final input: no relative timelock, no nLockTime effect.
-_FINAL_SEQUENCE = 0xFFFFFFFF
 
 
 def _check_coords(change: int, index: int, *, what: str) -> None:
@@ -111,7 +109,7 @@ class AgentSigner:
         # The prompt does not show nLockTime or input sequences, so v1 signs only what a plain send
         # has: no locktime and final sequences. Anything else would be approved unseen (re-review
         # round 3: a relay could set a far locktime and keep the signed transaction).
-        if tx.locktime != 0 or any(i.sequence != _FINAL_SEQUENCE for i in tx.inputs):
+        if tx.locktime != 0 or any(i.sequence != SEQUENCE_FINAL for i in tx.inputs):
             raise SignerError(
                 "agent v1 signs only a final transaction (nLockTime 0, every input sequence 0xffffffff); "
                 "the approve prompt cannot show anything else"

@@ -1244,6 +1244,19 @@ class TestBitcoinCoreFundingReader:
         with pytest.raises(NetworkError, match="returned null"):
             await reader.read_confirmed_unspent_output(_TXID, 0)
 
+    async def test_a_null_gettxout_is_an_answer_not_silence(self):
+        # Release Mythos B-3 (re-review): the node answered "spent, unconfirmed or unknown"; a
+        # multi-source dust read must see that as disagreement, not as an unreachable source.
+        from pyrxd.security.errors import OutputStateAnswer
+
+        core = BitcoinCoreFundingReader(_FakeBtcRpc(gettxout=None))
+        with pytest.raises(OutputStateAnswer):
+            await core.read_confirmed_unspent_output(_TXID, 0)
+        core.source_key = distinct_host()  # a panel counts sources by operator
+        panel = MultiSourceBtcFundingReader([_fake_reader(output=(b"\x51", 9_000)), core], quorum=2)
+        with pytest.raises(NetworkError, match="spent or unconfirmed"):
+            await panel.read_confirmed_unspent_output(_TXID, 0)
+
     async def test_read_confirmed_unspent_output_missing_spk_fails_closed(self):
         reader = BitcoinCoreFundingReader(_FakeBtcRpc(gettxout={"value": 0.001, "scriptPubKey": {}}))
         with pytest.raises(NetworkError, match="scriptPubKey"):

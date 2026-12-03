@@ -124,7 +124,10 @@ automatically on the idle timeout and on Ctrl-C in the agent's terminal.
   approve its own spend — a human at the agent has to. `--auto-confirm-under` is
   the one deliberate exception. It bounds what leaves the wallet (payees plus fee)
   per spend, not in total: a program running as you can make many small spends
-  without being asked, so keep it at 0 unless you need it.
+  without being asked, so keep it at 0 unless you need it. A spend under the
+  threshold shows no prompt, so nobody checks its change either: such a program
+  can send the change of a small spend to a far-off index of your own wallet,
+  where a normal balance scan will not find it.
 - **It does not defend against your own user account.** A program running as
   you can reach the agent's terminal: it can redraw the summary, read what you
   type, and, if the agent runs inside tmux, screen or an X11 terminal, read the
