@@ -4567,8 +4567,8 @@ class SwapCoordinator:
     async def _apply_covenant_spend(self, spend: Any) -> str:
         """Apply what spent the maker's covenant to the record (#850 PR 11). No broadcast. Returns
         ``"refunded"`` (the record went terminal and was persisted), ``"pending"`` (a refund not yet
-        buried), ``"disputed"`` (not buried at the depth a quorum vouches for, though some source
-        reports it buried), ``"single_source"`` (buried, but too few operators on a chain that carries value),
+        buried), ``"disputed"`` (not buried at the depth a majority of the operators asked vouches for,
+        though some source reports it buried), ``"single_source"`` (buried, but too few operators on a chain that carries value),
         ``"unspent"`` or ``"unknown"``.
 
         * ``REFUNDED`` and buried: NEGOTIATED, BTC_LOCKED and PARAMS_MISMATCH go to ABORTED
@@ -4649,9 +4649,10 @@ class SwapCoordinator:
         """The refusal for a covenant refund whose sources disagree about its depth by more than the
         burial (review A-1): one source holding it down must not hold the record in silence."""
         return NetworkError(
-            f"the covenant refund {spend.txid} is buried at some sources but not at the depth a quorum vouches for "
-            f"({spend.reason}). The record is unchanged and nothing was sent. The sources disagree about its depth "
-            "by more than the burial: one lags, under-reports or over-reports. Check them against a node you run."
+            f"the covenant refund {spend.txid} is buried at some sources but not at the depth a majority vouches for "
+            f"({spend.reason}). The record is unchanged and nothing was sent. Either the sources disagree about its "
+            "depth by more than the burial (one lags, under-reports or over-reports), or too few of the operators "
+            "asked answered to vouch for a burial. Check them against a node you run."
         )
 
     @_serialized_step
@@ -5159,7 +5160,7 @@ class SwapCoordinator:
 
         * ``CLAIM_SEEN``: nothing is sent; the claim is on record (:meth:`_apply_btc_counter_disposition`).
         * ``REFUND_PENDING`` (ours, or the watchtower's pre-signed one: both spend the refund leaf):
-          mined at the depth a quorum of sources vouches for (``depth_vouched_by_quorum``), or placed
+          mined at the depth the quorum and a majority of sources vouch for (``depth_vouched_by_quorum``), or placed
           in a block by a source when too few answered, it waits. At a quorum depth of 0 (fewer than a
           quorum of the answering sources hold it mined, however deep one says it is) for :data:`REFUND_REPLACE_AFTER_S` (counted by this
           coordinator), it is replaced by BIP125 at a higher fee. When our own last bump pays more

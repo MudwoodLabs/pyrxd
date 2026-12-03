@@ -40,11 +40,18 @@ Two options worth knowing:
 | Option | Default | What it does |
 |---|---|---|
 | `--idle-timeout SECONDS` | `900` | Auto-lock (zeroize the seed) after this many seconds with no activity. |
-| `--auto-confirm-under PHOTONS` | `0` | Skip the approval for each spend that costs the wallet **at or below** this: everything paid to external payees **plus the network fee**. Per spend, not a total. `0` = always confirm. Spends above the threshold **always** require the typed approval code. |
+| `--auto-confirm-under PHOTONS` | `0` | A **budget for the whole unlock**: spends skip the approval while everything they pay to external payees **plus the network fee**, added up, stays **at or below** this. A spend whose change is more than one index past change you approved at the prompt is always asked. `0` = always confirm. |
 
 So `pyrxd agent unlock --auto-confirm-under 100000` waves through small payments
-(at most 100,000 photons leaving the wallet, fee included) but still stops and asks
-before anything larger.
+until 100,000 photons in total have left the wallet unprompted, fee included, and
+asks for everything after that. Spends you approve at the prompt do not use up the
+budget. Change is checked too: a spend is let through unprompted only when each
+change output goes at most one index past the highest change index you have
+approved **at the prompt** in this unlock, on the same wallet chain; spends let
+through without a prompt do not move that mark. The first spend with change is
+therefore always asked, change sent without a prompt stays where a normal balance
+scan finds it, and since `wallet send` moves change to a new index each time, about
+every second spend with change is asked. Lock and unlock again to reset the budget.
 
 ---
 
@@ -122,12 +129,9 @@ automatically on the idle timeout and on Ctrl-C in the agent's terminal.
 - **You approve spends where the key is.** The confirmation prompt is on the
   agent's terminal, so a command that only talks to the agent's socket can't
   approve its own spend — a human at the agent has to. `--auto-confirm-under` is
-  the one deliberate exception. It bounds what leaves the wallet (payees plus fee)
-  per spend, not in total: a program running as you can make many small spends
-  without being asked, so keep it at 0 unless you need it. A spend under the
-  threshold shows no prompt, so nobody checks its change either: such a program
-  can send the change of a small spend to a far-off index of your own wallet,
-  where a normal balance scan will not find it.
+  the one deliberate exception: a program running as you can spend up to the
+  whole budget without being asked, so keep it at 0 unless you need it. It cannot
+  send unprompted change further than one index past change you approved.
 - **It does not defend against your own user account.** A program running as
   you can reach the agent's terminal: it can redraw the summary, read what you
   type, and, if the agent runs inside tmux, screen or an X11 terminal, read the

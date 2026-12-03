@@ -6,6 +6,28 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- **Signing agent: `--auto-confirm-under` is a budget for the whole unlock, and unprompted change
+  must land next to change approved at the prompt.** It bounded each spend alone, so a program
+  running as you could make any number of small spends without a prompt, and a spend under it showed no
+  prompt, so nobody checked where its change went: it could be parked at a far-off index of the
+  wallet that a balance scan does not reach. Now the costs (payees plus fee) of every spend let
+  through unprompted are summed against the threshold for the unlock window, and a spend skips the
+  prompt only when each change output is at most one index past the highest change index approved
+  at the prompt on that wallet chain (unprompted spends do not move it), so the first spend with
+  change is always asked, and so is about every second one after it. Spends approved at the prompt
+  do not use up the budget. `ExternalOutput` gains `wallet_path`, set on verified change.
+- **A spend's burial depth needs a majority of the sources asked, on the BTC counter-leg disposition
+  read and the Radiant covenant-spend read too.** `read_btc_counter_disposition` took the depth (and
+  the block placing it) from the bare `quorum`, and `RadiantCovenantLeg.covenant_spend` from two
+  operators, whatever the panel size: on five sources, two colluding ones that reported a shallow
+  refund 100 deep made it terminal against three honest ones. Both now need `max(quorum, n // 2 + 1)`
+  of the `n` sources (operators, on Radiant) asked, as `MultiSourceBtcFundingReader.confirmations`
+  already did. On the shipped three-source, quorum-2 panel nothing changes. With fewer than that
+  majority answering, a BTC spend has no depth (`confirmations` is `None`) and a Radiant one is never
+  `buried` and reads `disputed`.
+
 ## [0.29.0] — 2026-12-03
 
 Many breaking-class fixes, most of them in the signing agent, the network sources and input

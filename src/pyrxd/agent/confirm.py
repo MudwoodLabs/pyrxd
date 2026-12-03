@@ -40,8 +40,9 @@ from .protocol import SpendSummary
 #: passes its idle window, and this is the default for any other caller.
 DEFAULT_CONFIRM_TIMEOUT_S = 300.0
 
-#: Spends that cost the wallet at most this much (external payees plus the fee) skip the prompt
-#: within an unlock window (the plan's UX-fatigue mitigation). 0 = always confirm.
+#: A budget for spends that skip the prompt in one unlock window (the plan's UX-fatigue
+#: mitigation): what they take out of the wallet (external payees plus the fee), summed, stays at or
+#: below it. 0 = always confirm.
 DEFAULT_AUTO_CONFIRM_UNDER = 0
 
 
@@ -82,9 +83,22 @@ def spend_cost(summary: SpendSummary) -> int:
 class TtyConfirmer:
     """Confirms spends on the daemon's controlling terminal (``/dev/tty``).
 
-    ``auto_confirm_under`` lets small spends skip the prompt, where small means what
-    leaves the wallet (external payees plus the fee, :func:`spend_cost`) is at or below
-    the threshold — documented as outside the trust boundary. With no tty available
+    ``auto_confirm_under`` is a budget for spends that skip the prompt, documented as outside the
+    trust boundary. A spend skips it only when
+
+    * what it takes out of the wallet (external payees plus the fee, :func:`spend_cost`), added to
+      what every spend this confirmer let through unprompted took, stays at or below the budget. The
+      total is kept for the confirmer's life, which ``pyrxd agent unlock`` makes one unlock window;
+      and
+    * each change output goes to a wallet chain on which a spend a person approved AT THE PROMPT
+      already sent change, at an index at most one past the highest such index. Spends let through
+      unprompted do not move that mark. So the first spend with change is always asked, and change
+      let through unprompted lands at most one past change a person saw, where a gap-limited balance
+      scan finds it (release review residual: a small spend could park its change at a far-off index
+      of the wallet). A wallet that sends change to a new index each time is therefore asked about
+      every second spend with change.
+
+    Spends that are asked do not count against the budget. With no tty available
     the call fails closed (returns ``False``). An answer that does not arrive within
     ``timeout_s`` declines the spend, so a request nobody answers cannot keep the
     daemon busy, and the seed unlocked, past its idle window.
@@ -102,16 +116,50 @@ class TtyConfirmer:
             raise ValueError("timeout_s must be positive")
         self._threshold = auto_confirm_under
         self._timeout_s = float(timeout_s)
+        #: What the spends let through unprompted have taken out of the wallet, summed.
+        self._auto_spent = 0
+        #: Per wallet chain, the highest change index of a spend a PERSON approved at the prompt.
+        #: Unprompted spends never raise it: they are signed whether or not they are broadcast, so
+        #: a run of them, each one past the last and none broadcast, would walk it, and the change
+        #: of a final one, arbitrarily far (re-review of the budget, finding 1).
+        self._change_high: dict[int, int] = {}
+
+    def _may_skip_prompt(self, summary: SpendSummary) -> bool:
+        # Only with a POSITIVE budget. At the default 0 nothing skips, a self-spend
+        # (total_external == 0) included, which must be confirmed, not silently signed
+        # (security-panel M1). The bound is on what the wallet loses, not on what the payees
+        # receive (release Mythos A-1), and on the total of every unprompted spend, not each one.
+        if self._threshold <= 0 or self._auto_spent + spend_cost(summary) > self._threshold:
+            return False
+        if summary.change_total and not summary.change_outputs:
+            return False  # change this summary does not place cannot be checked
+        for c in summary.change_outputs:
+            if c.wallet_path is None:
+                return False
+            chain, index = c.wallet_path
+            high = self._change_high.get(chain)
+            if high is None or index > high + 1:
+                return False
+        return True
+
+    def _approved(self, summary: SpendSummary) -> None:
+        """Record the change of a spend a person approved at the prompt."""
+        for c in summary.change_outputs:
+            if c.wallet_path is not None:
+                chain, index = c.wallet_path
+                self._change_high[chain] = max(index, self._change_high.get(chain, index))
 
     def __call__(self, summary: SpendSummary) -> bool:
-        # Only skip the prompt when a POSITIVE threshold is set and the spend is under it.
-        # At the default 0 this never skips — including a self-spend (total_external == 0),
-        # which must still be confirmed, not silently signed (security-panel M1).
-        # The bound is on what the wallet loses, not on what the payees receive: a request
-        # paying 600 photons out and the rest of its inputs as fee is not a small spend
-        # (release Mythos A-1).
-        if self._threshold > 0 and spend_cost(summary) <= self._threshold:
+        if self._may_skip_prompt(summary):
+            self._auto_spent += spend_cost(summary)
             return True
+        approved = self._prompt(summary)
+        if approved:
+            self._approved(summary)
+        return approved
+
+    def _prompt(self, summary: SpendSummary) -> bool:
+        """Ask on ``/dev/tty``; True only when the person typed this prompt's code."""
         # utf-8 + replace: the summary uses box/arrow glyphs; under a C/non-UTF-8 locale
         # a default-encoding write would raise UnicodeEncodeError (a ValueError, NOT an
         # OSError) and escape the fail-closed guard below (M7).

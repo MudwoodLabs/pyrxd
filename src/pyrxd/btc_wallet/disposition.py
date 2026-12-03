@@ -24,14 +24,15 @@ anything, and in this PR nothing in the coordinator calls it yet.
   signatures both verify read :attr:`BtcDispositionKind.UNKNOWN`. A claim witness that does not
   verify beside a verified refund does not hold the refund off (anyone who knows ``p`` can write
   one over our refund's txid); it is still reported in ``claims_seen``.
-* **Burial decides.** A spender changes nothing until it is ``burial_blocks`` deep at the depth a
-  quorum of sources vouches for (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`), with
-  at least ``quorum`` sources answering the depth and every source that places it in a block placing
+* **Burial decides.** A spender changes nothing until it is ``burial_blocks`` deep at the depth
+  vouched for by ``max(quorum, n // 2 + 1)`` of the ``n`` sources, the quorum and a majority
+  (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`), with at least that many sources
+  answering the depth and placing it in a block, and every source that places it in a block placing
   it in the SAME block. Below that a claim is
   :attr:`BtcDispositionKind.CLAIM_SEEN` and a refund :attr:`BtcDispositionKind.REFUND_PENDING`: the
   claim leaf has no timelock and the refund signals BIP125, so an unburied refund can still be
   replaced by a claim, and either can be reorged out. One source that over-reports cannot raise
-  that depth, and one that under-reports cannot hold it down while a quorum of others answers (it
+  that depth, and one that under-reports cannot hold it down while that many others answer (it
   was the minimum until register R13). One source that places the spender in another block still
   holds every terminal answer back.
 * **Unspent** needs ``quorum`` sources saying so and none naming a spender that passes the checks:
@@ -386,7 +387,8 @@ async def read_btc_counter_disposition(
     Each reader needs ``outpoint_spender(txid, vout) -> bytes | None`` (``None`` only for "unspent",
     raising when it cannot tell), ``confirmations(txid) -> int`` and ``tx_block(txid) -> (height,
     hash) | None``. Readers are counted one per source (:func:`require_distinct_sources`), and
-    *quorum* of them must answer each read a decision rests on. Never raises for an unreadable chain:
+    *quorum* of them must answer each read a decision rests on, and a spender's depth and block need
+    the quorum and a majority of the readers, ``max(quorum, n // 2 + 1)``. Never raises for an unreadable chain:
     that is :attr:`BtcDispositionKind.UNKNOWN` with the reason."""
     readers = list(readers)
     if not readers:
@@ -403,6 +405,12 @@ async def read_btc_counter_disposition(
     keys = tuple(_key(r) for r in readers)
     # A quorum of one lets any one source decide, however many are asked (review of part 2, F1).
     single = len(readers) == 1 or quorum < 2
+    # A depth, and the block that places it, must be vouched for by the quorum AND a majority of the
+    # configured sources, as MultiSourceBtcFundingReader.confirmations requires (release review B-1
+    # residual): with the quorum alone, `quorum` colluders of a larger panel set the depth against an
+    # answering honest majority (2 of 5 reporting 100 buried a refund three others saw 1 deep). On a
+    # 3-source, quorum-2 panel the two rules agree.
+    vouch = max(quorum, len(readers) // 2 + 1)
     op = locator.funding_outpoint
 
     failed: dict[str, str] = {}
@@ -480,12 +488,12 @@ async def read_btc_counter_disposition(
         good_depths = [
             d for d in (_depth_or_none(x) for x in depths if not isinstance(x, BaseException)) if d is not None
         ]
-        confirmations = depth_vouched_by_quorum(good_depths, quorum) if len(good_depths) >= quorum else None
+        confirmations = depth_vouched_by_quorum(good_depths, vouch) if len(good_depths) >= vouch else None
         placed = [_block_or_none(b) for b in blocks if not isinstance(b, BaseException)]
         in_blocks = {b for b in placed if isinstance(b, tuple)}
         block = (
             next(iter(in_blocks))
-            if len(in_blocks) == 1 and sum(isinstance(b, tuple) for b in placed) >= quorum
+            if len(in_blocks) == 1 and sum(isinstance(b, tuple) for b in placed) >= vouch
             else None
         )
         spenders.append(

@@ -194,6 +194,7 @@ class AgentSigner:
         # Verify each change claim by re-derivation; collect the verified set.
         change_indices: set[int] = set()
         change_dests: dict[int, str] = {}
+        change_paths: dict[int, tuple[int, int]] = {}
         for claim in request.change_claims:
             if not 0 <= claim.output_index < len(tx.outputs):
                 raise SignerError(f"change claim output_index {claim.output_index} out of range")
@@ -207,6 +208,7 @@ class AgentSigner:
                     "(output is not change to the claimed key)"
                 )
             change_indices.add(claim.output_index)
+            change_paths[claim.output_index] = (claim.change, claim.index)
             change_dests[claim.output_index] = change_dest(
                 output_dest(tx.outputs[claim.output_index], self._network), claim.change, claim.index
             )
@@ -218,7 +220,11 @@ class AgentSigner:
         for idx, out in enumerate(tx.outputs):
             if idx in change_indices:
                 change_total += out.satoshis
-                change.append(ExternalOutput(output_index=idx, dest=change_dests[idx], amount=out.satoshis))
+                change.append(
+                    ExternalOutput(
+                        output_index=idx, dest=change_dests[idx], amount=out.satoshis, wallet_path=change_paths[idx]
+                    )
+                )
             else:
                 # v1 attributes only P2PKH payees and OP_RETURN data. A non-P2PKH,
                 # non-OP_RETURN output cannot be meaningfully shown to the user (it would
