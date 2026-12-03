@@ -227,9 +227,9 @@ class AgentDaemon:
     def _dispatch(self, req: dict) -> dict:
         if self._locked or self._signer is None:
             return {"ok": False, "kind": "locked", "error": "agent is locked"}
-        # Only a request the daemon accepts counts as activity. A refused frame (no op, an unknown op,
-        # a sign request that does not parse) must not postpone the idle auto-lock, or a same-uid
-        # process could keep the seed unlocked by sending junk inside every idle window.
+        # Only a request the daemon accepts counts as activity; a refused frame (no op, an unknown op,
+        # a sign request that does not parse) does not postpone the idle auto-lock. This is hygiene,
+        # not a defence: a same-uid process can send a status request inside every idle window.
         op = req.get("op")
         if op == "status":
             self._last_activity = self._clock()

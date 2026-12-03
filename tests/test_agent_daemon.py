@@ -195,6 +195,7 @@ def test_tty_confirmer_reads_yes_no(monkeypatch: pytest.MonkeyPatch) -> None:
         fake.seek(0)
         monkeypatch.setattr(confirm_mod, "open", lambda *_a, _f=fake, **_k: _f, raising=False)
         monkeypatch.setattr(confirm_mod, "_wait_readable", lambda _tty, _t: True)
+        monkeypatch.setattr(confirm_mod, "_discard_typeahead", lambda _tty: None)
         assert TtyConfirmer(auto_confirm_under=0)(_summary(120_000)) is expected
 
 
@@ -244,6 +245,47 @@ def test_tty_confirmer_takes_an_answer_typed_in_time(monkeypatch: pytest.MonkeyP
     try:
         threading.Timer(0.1, lambda: os.write(master, b"y\n")).start()
         assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(120_000)) is True
+    finally:
+        os.close(master)
+
+
+def test_a_late_answer_to_a_timed_out_prompt_does_not_approve_the_next(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prompt A times out and is declined; the person then types "y" meaning A. That "y" must not
+    approve prompt B, a different spend nobody has seen yet."""
+    master = _pty_tty(monkeypatch)
+    try:
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.2)(_summary(120_000)) is False
+        os.write(master, b"y\n")  # meant for A, typed after A declined
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.5)(_summary(999_000)) is False
+    finally:
+        os.close(master)
+
+
+def test_a_half_typed_answer_does_not_carry_into_the_next_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A "y" typed without Enter when prompt A timed out, then Enter alone (the default No) at
+    prompt B: B must read the empty answer, not "y"."""
+    master = _pty_tty(monkeypatch)
+    try:
+        threading.Timer(0.05, lambda: os.write(master, b"y")).start()
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.3)(_summary(120_000)) is False
+        threading.Timer(0.1, lambda: os.write(master, b"\n")).start()
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(999_000)) is False
+    finally:
+        os.close(master)
+
+
+def test_a_terminal_whose_input_cannot_be_flushed_declines(monkeypatch: pytest.MonkeyPatch) -> None:
+    import termios
+
+    master = _pty_tty(monkeypatch)
+
+    def _refuse(_fd, _queue):
+        raise termios.error(25, "Inappropriate ioctl for device")
+
+    monkeypatch.setattr(confirm_mod.termios, "tcflush", _refuse)
+    try:
+        os.write(master, b"y\n")  # an answer is waiting, but the input cannot be cleared first
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=1.0)(_summary(120_000)) is False
     finally:
         os.close(master)
 

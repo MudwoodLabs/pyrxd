@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import select
+import termios
 import time
 
 from .protocol import SpendSummary
@@ -97,20 +98,30 @@ class TtyConfirmer:
             tty_in.close()
             return False
         try:
+            # Discard anything typed before this prompt: a late "y" meant for a prompt that already
+            # timed out, or a half-typed line, must not answer this one (re-review of the timeout).
+            _discard_typeahead(tty_in)
             tty_out.write(format_spend_summary(summary))
             tty_out.write("\n  approve? [y/N]: ")
             tty_out.flush()
             if not _wait_readable(tty_in, self._timeout_s):
+                _discard_typeahead(tty_in)
                 tty_out.write("\n  no answer in time: declined\n")
                 tty_out.flush()
                 return False
             answer = tty_in.readline().strip().lower()
-        except OSError:
+        except (OSError, termios.error):
+            # termios.error is not an OSError: a terminal whose input cannot be flushed declines.
             return False
         finally:
             tty_out.close()
             tty_in.close()
         return answer in ("y", "yes")
+
+
+def _discard_typeahead(tty) -> None:
+    """Drop input the terminal has received but nobody has read yet (``tcflush(TCIFLUSH)``)."""
+    termios.tcflush(tty.fileno(), termios.TCIFLUSH)
 
 
 def _wait_readable(tty, timeout_s: float) -> bool:

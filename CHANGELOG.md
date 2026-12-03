@@ -178,12 +178,17 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unlocked past the idle window while a same-user request waited. It now declines after
   `timeout_s` (new keyword, default 300 seconds; `pyrxd agent unlock` passes its `--idle-timeout`),
   and refuses a non-finite, non-positive or boolean `timeout_s` with `ValueError`.
-- **Seven hex validators refuse whitespace.** They checked a string's length and then that
+  Anything typed before a prompt is shown, or left over when one times out, is discarded, so a late
+  answer to a declined prompt cannot answer the next one; a terminal whose input cannot be
+  discarded declines.
+- **Ten hex validators refuse whitespace.** They checked a string's length and then that
   `bytes.fromhex` accepted it, but `fromhex` skips whitespace, so a 64-character string holding
   spaces passed and named a shorter value. `BtcOutpoint`, `FeeInput`, the covenant outpoint of
   `pyrxd.gravity.htlc_spend`, the funding txid of `pyrxd.gravity.transactions`, an ETH HTLC
-  locator's `hashlock`, `NetworkProfile.genesis_hash` and `pyrxd.security.json_guards.hex_str` now
-  raise as for any other non-hex value. `pyrxd.security.types.is_strict_hex` is new and exported.
+  locator's `hashlock`, `NetworkProfile.genesis_hash`, `pyrxd.security.json_guards.hex_str`, a
+  Merkle sibling in `pyrxd.spv.merkle.build_branch`, `pyrxd.glyph.timelock.parse_cek_hash` and the
+  ETH key read by `pyrxd swap build-eth-refund` now raise as for any other non-hex value
+  (`parse_cek_hash` raises `ValueError`, as for its other refusals). `pyrxd.security.types.is_strict_hex` is new and exported.
 
 ### Changed
 
@@ -243,14 +248,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so every prompt failed before it was shown and the spend was declined. It now opens one handle
   to read and one to write. The failure was closed: no spend was signed without a prompt.
 - **A refused request no longer postpones the signing agent's idle auto-lock.** Every request
-  counted as activity before it was checked, so a same-user process sending a frame with no op, an
-  unknown op or a sign request that does not parse inside each idle window kept the seed unlocked.
-  Only a status, xpub or parsable sign request counts now.
-- **The tower escalates a new page after it restarts.** The un-ACKed page escalation compared the
-  count of critical pages opened since the process started with the count it last escalated, so
-  after a restart the count began again below it, and a page opened then went unescalated until
-  the count climbed past the old one. It now also compares the newest un-ACKed page's open time,
-  and a state file from before these fields re-arms from its first beat.
+  counted as activity before it was checked, including a frame with no op, an unknown op and a
+  sign request that does not parse. Only a status, xpub or parsable sign request counts now. This
+  is hygiene, not a defence: a same-user process can still keep the agent unlocked by sending a
+  status request inside each idle window.
+- **The tower escalates a new page after it restarts.** The un-ACKed page escalation re-armed only
+  when the count of critical pages opened since the process started differed from the count it
+  last escalated. That count restarts from zero with the tower, so when it climbed back to exactly
+  the escalated value as a new page opened, the new page was not escalated. It now also re-arms
+  when the number of un-ACKed pages rises above the number it escalated, and a state file from
+  before these fields takes its first beat as the baseline.
 - **Glyph NFT transfers sign the amounts the chain holds.** `find_nft_utxo` and
   `find_plain_rxd_utxo` returned the indexer's value for each input, and the transaction was signed
   over it (Radiant's sighash commits to each input's amount), so an indexer that misreported a

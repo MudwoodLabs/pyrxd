@@ -84,7 +84,16 @@ async def listed_token_outpoints(client: Any, owner_pkhs: Iterable[Hex20]) -> fr
             utxos = await client.get_utxos(h)
             return frozenset(outpoint_of(u.tx_hash, u.tx_pos) for u in utxos)
 
-    listings = await asyncio.gather(*[_one(h) for h in hashes])
+    tasks = [asyncio.ensure_future(_one(h)) for h in hashes]
+    try:
+        listings = await asyncio.gather(*tasks)
+    except BaseException:
+        # One listing failed (or the caller was cancelled): stop asking for the rest, which a plain
+        # gather would leave running, and still waiting on the semaphore, after this raised.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     return frozenset().union(*listings)
 
 

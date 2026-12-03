@@ -91,3 +91,31 @@ def test_an_error_that_is_not_a_network_fault_propagates() -> None:
     "that operator could not be read"."""
     with pytest.raises(KeyError):
         asyncio.run(cross_check_unspent(_Counting(), _Raising(KeyError("bug")), _owners(1), labels=("a", "b")))
+
+
+def test_a_failed_listing_stops_the_ones_still_waiting() -> None:
+    """Once one listing raises, the listings still queued behind the cap are not asked for."""
+    owners = _owners(20)
+    hashes = [h for o in owners for h in owned_token_script_hashes(o)]
+    assert len(hashes) > MAX_CONCURRENT_LISTINGS * 2
+
+    class _FirstFails(_Counting):
+        async def get_utxos(self, script_hash):
+            first = not self.asked
+            self.asked.append(script_hash)
+            await asyncio.sleep(0.01)
+            if first:
+                raise NetworkError("listing failed")
+            return []
+
+    client = _FirstFails()
+
+    async def _run() -> int:
+        with pytest.raises(NetworkError):
+            await listed_token_outpoints(client, owners)
+        asked_at_raise = len(client.asked)
+        await asyncio.sleep(0.2)
+        assert len(client.asked) == asked_at_raise, "listings kept being asked for after the raise"
+        return asked_at_raise
+
+    assert asyncio.run(_run()) < len(hashes)
