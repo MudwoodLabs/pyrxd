@@ -174,7 +174,7 @@ def test_unprompted_spends_cannot_walk_the_change_mark_forward(monkeypatch):
     """Re-review of the budget, finding 1: unprompted spends raised the mark, so a client could sign
     (and never broadcast) zero-cost self-spends to change 6, 7, ... 200, one past the last each, then
     send real funds to change 201 unprompted, past any gap-limited scan. Now only a prompt moves it."""
-    asked = _asked(monkeypatch, answer=False)
+    asked: list[SpendSummary] = []
     c = TtyConfirmer(auto_confirm_under=10_000)
     monkeypatch.setattr(confirm_mod.TtyConfirmer, "_prompt", lambda self, s: (asked.append(s), True)[1])
     c(_spend(100, change=((1, 5),)))  # the person approves change at 1/5
