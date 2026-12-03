@@ -14,8 +14,10 @@ ask), confirmation FAILS CLOSED — the spend is declined, never auto-approved.
 
 from __future__ import annotations
 
+import fcntl
 import math
 import os
+import secrets
 import select
 import termios
 import time
@@ -98,14 +100,16 @@ class TtyConfirmer:
         except OSError:
             tty_in.close()
             return False
+        # Approval is typing a code fresh to this prompt, not "y": an answer meant for an earlier
+        # prompt (one that timed out, still in flight over ssh or held by Ctrl-S when this one
+        # appears) cannot match it, which no flush of the input can promise (re-review round 3).
+        code = _new_code()
         try:
             tty_out.write(format_spend_summary(summary))
-            tty_out.write("\n  approve? [y/N]: ")
+            tty_out.write(f"\n  to approve, type {code} and press Enter (anything else declines): ")
             tty_out.flush()
-            # Then discard anything typed so far: a late "y" meant for a prompt that already timed
-            # out, a half-typed line, or keys pressed while this summary was being written must not
-            # answer it. Flushed after the write, not before, so typing that races the summary is
-            # dropped too. (No tcdrain: it would wait without limit on a terminal stopped by Ctrl-S.)
+            # Then discard anything typed so far, so keys pressed before the prompt was written
+            # are not read as the answer. (No tcdrain: it waits without limit on a stopped terminal.)
             _discard_typeahead(tty_in)
             answer = _read_answer(tty_in, self._timeout_s)
             if answer is None:
@@ -118,7 +122,17 @@ class TtyConfirmer:
         finally:
             tty_out.close()
             tty_in.close()
-        return answer in ("y", "yes")
+        return secrets.compare_digest(answer, code.lower())
+
+
+#: Letters and digits that are hard to misread for one another (no 0/O, 1/I/L).
+_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+CONFIRM_CODE_LENGTH = 4
+
+
+def _new_code() -> str:
+    """A code for one prompt, drawn fresh each time."""
+    return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(CONFIRM_CODE_LENGTH))
 
 
 def _discard_typeahead(tty) -> None:
@@ -126,19 +140,21 @@ def _discard_typeahead(tty) -> None:
     termios.tcflush(tty.fileno(), termios.TCIFLUSH)
 
 
-#: Longest answer read; anything longer is not "y" or "yes", so it declines without reading more.
+#: Longest answer read; anything longer is not the code, so it declines without reading more.
 _MAX_ANSWER_BYTES = 64
 
 
 def _read_answer(tty, timeout_s: float) -> str | None:
-    """The answer typed on *tty*, lower-cased and stripped, or None when none arrives in *timeout_s*.
+    """The first line typed on *tty*, lower-cased and stripped, or None when none arrives in *timeout_s*.
 
-    Reads the descriptor directly, never ``readline``, so the deadline holds whatever the terminal
-    hands over: ``y`` then Ctrl-D releases ``y`` with no newline, and a terminal left in raw mode
-    sends ``\\r`` and never ``\\n``; ``readline`` blocked past the deadline on both. End of input
-    (Ctrl-D on an empty line) is an empty answer, which declines.
+    Reads the descriptor directly, non-blocking, never ``readline``, so the deadline holds whatever
+    the terminal hands over: text then Ctrl-D releases it with no newline, a terminal left in raw
+    mode ends a line with ``\\r`` and never ``\\n``, and another reader of the same terminal can
+    take a line between ``select`` and the read. The line ends at the first ``\\n`` or ``\\r``.
+    End of input (Ctrl-D) ends the answer with what was typed so far; on an empty line it is empty.
     """
     fd = tty.fileno()
+    fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
     deadline = time.monotonic() + timeout_s
     buf = b""
     while True:
@@ -148,13 +164,19 @@ def _read_answer(tty, timeout_s: float) -> str | None:
         ready, _, _ = select.select([fd], [], [], remaining)
         if not ready:
             continue
-        chunk = os.read(fd, _MAX_ANSWER_BYTES)
+        try:
+            chunk = os.read(fd, _MAX_ANSWER_BYTES)
+        except BlockingIOError:
+            continue  # someone else read it first: wait again, within the same deadline
         if not chunk:
-            return buf.decode("utf-8", "replace").strip().lower()
+            return _decode(buf)
         buf += chunk
-        for end in (b"\n", b"\r"):
-            if end in buf:
-                buf = buf.split(end, 1)[0]
-                return buf.decode("utf-8", "replace").strip().lower()
+        ends = [i for i in (buf.find(b"\n"), buf.find(b"\r")) if i >= 0]
+        if ends:
+            return _decode(buf[: min(ends)])
         if len(buf) > _MAX_ANSWER_BYTES:
             return ""
+
+
+def _decode(line: bytes) -> str:
+    return line.decode("utf-8", "replace").strip().lower()

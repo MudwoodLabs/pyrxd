@@ -178,11 +178,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unlocked past the idle window while a same-user request waited. It now declines after
   `timeout_s` (new keyword, default 300 seconds; `pyrxd agent unlock` passes its `--idle-timeout`),
   and refuses a non-finite, non-positive or boolean `timeout_s` with `ValueError`.
-  Anything typed before the prompt has been written to the terminal is discarded, so a late or
-  half-typed answer to a declined prompt cannot answer the next one; a terminal whose input cannot
-  be discarded declines. The answer is read from the descriptor up to the deadline, so `y` then
-  Ctrl-D, or a terminal left in raw mode (Enter sends a carriage return), no longer holds the
-  prompt past it.
+  The answer is read from the descriptor up to the deadline, so text then Ctrl-D, a terminal left
+  in raw mode (Enter sends a carriage return) or another reader of the same terminal no longer
+  holds the prompt past it.
+- **The signing agent's confirmation prompt asks for a code, not `y`.** Each prompt shows a fresh
+  4-character code (for example `K7MQ`, case-insensitive); typing it and pressing Enter approves,
+  and anything else declines, `y` included. Once the prompt could time out, a late `y` meant for a
+  declined prompt could approve the next spend: input left in the terminal, or still in flight
+  over ssh or held by Ctrl-S when the next prompt appeared. Input typed before the prompt is
+  written is also discarded, but only the code closes the in-flight case.
 - **Ten hex validators refuse whitespace.** They checked a string's length and then that
   `bytes.fromhex` accepted it, but `fromhex` skips whitespace, so a 64-character string holding
   spaces passed and named a shorter value. `BtcOutpoint`, `FeeInput`, the covenant outpoint of

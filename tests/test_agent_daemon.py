@@ -11,10 +11,13 @@ unit checks — peer authorization and the idle auto-lock predicate.
 from __future__ import annotations
 
 import os
+import re
+import select
 import socket
 import stat
 import threading
 import time
+from collections.abc import Callable
 
 import pytest
 
@@ -177,173 +180,284 @@ def test_tty_confirmer_auto_confirms_under_threshold() -> None:
     assert TtyConfirmer(auto_confirm_under=100)(_summary(100)) is True
 
 
-_PTY_NAMES: dict[int, str] = {}
+class _Pty:
+    """A real pseudo-terminal standing in for the confirmer's ``/dev/tty``.
+
+    ``type`` sends keys only once the confirmer has flushed the terminal's input, which it does right
+    after writing the prompt, so a slow runner cannot make an honest answer arrive early and be
+    discarded. ``code`` is the approval code the prompt showed.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.master, slave = os.openpty()
+        self.name = os.ttyname(slave)
+        self.flushed = threading.Event()
+        self.shown = ""
+        real_open = open
+        monkeypatch.setattr(
+            confirm_mod,
+            "open",
+            lambda path, *a, **k: real_open(self.name if path == "/dev/tty" else path, *a, **k),
+            raising=False,
+        )
+        real_discard = confirm_mod._discard_typeahead
+
+        def _discard(tty) -> None:
+            real_discard(tty)
+            self.flushed.set()
+
+        monkeypatch.setattr(confirm_mod, "_discard_typeahead", _discard)
+
+    def type_after_prompt(self, keys: bytes | Callable[[], bytes]) -> None:
+        def _go() -> None:
+            if self.flushed.wait(10):
+                os.write(self.master, keys() if callable(keys) else keys)
+
+        threading.Thread(target=_go, daemon=True).start()
+
+    def read_screen(self) -> str:
+        """Everything written to the terminal so far (reads until nothing more arrives for 0.2 s)."""
+        while select.select([self.master], [], [], 0.2)[0]:
+            self.shown += os.read(self.master, 65536).decode("utf-8", "replace")
+        return self.shown
+
+    def code(self) -> str:
+        found = re.search(r"type ([A-Z0-9]{4}) and press Enter", self.read_screen())
+        assert found, self.shown
+        return found.group(1)
+
+    def close(self) -> None:
+        os.close(self.master)
 
 
-def _pty_tty(monkeypatch: pytest.MonkeyPatch) -> int:
-    """Point the confirmer's ``open("/dev/tty")`` at a real pseudo-terminal; return the master fd."""
-    master, slave = os.openpty()
-    name = os.ttyname(slave)
-    _PTY_NAMES[master] = name
-    real_open = open
-    monkeypatch.setattr(
-        confirm_mod,
-        "open",
-        lambda path, *a, **k: real_open(name if path == "/dev/tty" else path, *a, **k),
-        raising=False,
-    )
-    return master
+def _ask(timeout_s: float = 5.0, total: int = 120_000) -> bool:
+    return TtyConfirmer(auto_confirm_under=0, timeout_s=timeout_s)(_summary(total))
 
 
 def test_tty_confirmer_shows_the_prompt_on_a_real_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     """A terminal cannot seek, and the confirmer used to open it "r+", which Python refuses on a
     non-seekable file: every prompt was declined before it was shown. On a real pseudo-terminal the
-    summary must reach the screen and a typed "y" must approve."""
-    master = _pty_tty(monkeypatch)
+    summary must reach the screen and typing the shown code must approve."""
+    pty = _Pty(monkeypatch)
     try:
-        threading.Timer(0.2, lambda: os.write(master, b"y\n")).start()
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(120_000)) is True
-        shown = os.read(master, 65536).decode("utf-8", "replace")
-        assert "approve? [y/N]" in shown and "120,000" in shown
+        pty.type_after_prompt(lambda: pty.code().encode() + b"\n")
+        assert _ask() is True
+        assert "approve this spend" in pty.shown and "120,000" in pty.shown
     finally:
-        os.close(master)
+        pty.close()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [lambda c: c, lambda c: c.lower(), lambda c: f"  {c}  "],
+    ids=["as shown", "lower case", "padded"],
+)
+def test_typing_the_code_approves(monkeypatch: pytest.MonkeyPatch, answer) -> None:
+    pty = _Pty(monkeypatch)
+    try:
+        pty.type_after_prompt(lambda: answer(pty.code()).encode() + b"\n")
+        assert _ask() is True
+    finally:
+        pty.close()
+
+
+@pytest.mark.parametrize("typed", [b"y\n", b"yes\n", b"Y\n", b"\n", b"n\n"])
+def test_y_or_anything_but_the_code_declines(monkeypatch: pytest.MonkeyPatch, typed: bytes) -> None:
+    pty = _Pty(monkeypatch)
+    try:
+        pty.type_after_prompt(typed)
+        assert _ask() is False
+    finally:
+        pty.close()
+
+
+def test_a_wrong_code_declines(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(confirm_mod, "_new_code", lambda: "K7MQ")
+    pty = _Pty(monkeypatch)
+    try:
+        pty.type_after_prompt(b"K7MR\n")
+        assert _ask() is False
+    finally:
+        pty.close()
+
+
+def test_each_prompt_draws_a_new_code() -> None:
+    codes = {confirm_mod._new_code() for _ in range(200)}
+    assert len(codes) > 190  # 31**4 possible codes; 200 draws all but never collide
+    assert all(len(c) == confirm_mod.CONFIRM_CODE_LENGTH for c in codes)
 
 
 def test_tty_confirmer_declines_when_nobody_answers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Release panel M2: an unanswered prompt used to wait forever, holding the daemon loop and the
-    unlocked seed past the idle window. It now declines once its timeout passes."""
-    master = _pty_tty(monkeypatch)
+    """An unanswered prompt declines once timeout_s passes, rather than holding the daemon's
+    serial loop (and the unlocked seed) until someone answers."""
+    pty = _Pty(monkeypatch)
     try:
-        start = time.monotonic()
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.3)(_summary(120_000)) is False
-        assert 0.25 <= time.monotonic() - start < 5.0
+        started = time.monotonic()
+        assert _ask(timeout_s=0.3) is False
+        assert time.monotonic() - started < 3.0
+        assert "no answer in time" in pty.read_screen()
     finally:
-        os.close(master)
+        pty.close()
 
 
-def test_tty_confirmer_takes_an_answer_typed_in_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Honest path for the timeout: a "y" typed before the deadline approves the spend."""
-    master = _pty_tty(monkeypatch)
+def test_an_answer_for_an_earlier_prompt_does_not_approve_the_next(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prompt A times out. Its code, typed late, arrives after prompt B is on screen (in flight over
+    ssh, or held by Ctrl-S): no flush can catch that, but B's code is a different one."""
+    codes = iter(["AAAA", "BBBB"])
+    monkeypatch.setattr(confirm_mod, "_new_code", lambda: next(codes))
+    pty = _Pty(monkeypatch)
     try:
-        threading.Timer(0.1, lambda: os.write(master, b"y\n")).start()
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(120_000)) is True
+        assert _ask(timeout_s=0.2) is False
+        pty.flushed.clear()
+        pty.type_after_prompt(b"AAAA\n")  # A's answer, landing after B's prompt
+        assert _ask(timeout_s=2.0, total=999_000) is False
     finally:
-        os.close(master)
+        pty.close()
 
 
-def test_a_late_answer_to_a_timed_out_prompt_does_not_approve_the_next(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prompt A times out and is declined; the person then types "y" meaning A. That "y" must not
-    approve prompt B, a different spend nobody has seen yet."""
-    master = _pty_tty(monkeypatch)
+def test_keys_pressed_before_the_prompt_is_written_do_not_answer_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even the right code, arriving before the prompt is on the terminal, is discarded."""
+    monkeypatch.setattr(confirm_mod, "_new_code", lambda: "K7MQ")
+    pty = _Pty(monkeypatch)
+    real_format = confirm_mod.format_spend_summary
+
+    def _racing_format(summary):
+        os.write(pty.master, b"K7MQ\n")  # typed while the summary is still being produced
+        return real_format(summary)
+
+    monkeypatch.setattr(confirm_mod, "format_spend_summary", _racing_format)
     try:
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.2)(_summary(120_000)) is False
-        os.write(master, b"y\n")  # meant for A, typed after A declined
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.5)(_summary(999_000)) is False
+        assert _ask(timeout_s=0.5) is False
     finally:
-        os.close(master)
+        pty.close()
 
 
 def test_a_half_typed_answer_does_not_carry_into_the_next_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A "y" typed without Enter when prompt A timed out, then Enter alone (the default No) at
-    prompt B: B must read the empty answer, not "y"."""
-    master = _pty_tty(monkeypatch)
+    """Part of a code left unfinished when prompt A timed out, then the rest typed at prompt B,
+    must not combine into B's code."""
+    codes = iter(["K7MQ", "K7MQ"])
+    monkeypatch.setattr(confirm_mod, "_new_code", lambda: next(codes))
+    pty = _Pty(monkeypatch)
     try:
-        threading.Timer(0.05, lambda: os.write(master, b"y")).start()
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.3)(_summary(120_000)) is False
-        threading.Timer(0.1, lambda: os.write(master, b"\n")).start()
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(999_000)) is False
+        pty.type_after_prompt(b"K7")
+        assert _ask(timeout_s=0.3) is False
+        pty.flushed.clear()
+        pty.type_after_prompt(b"MQ\n")
+        assert _ask(timeout_s=2.0) is False
     finally:
-        os.close(master)
+        pty.close()
 
 
 def test_a_terminal_whose_input_cannot_be_flushed_declines(monkeypatch: pytest.MonkeyPatch) -> None:
     import termios
 
-    master = _pty_tty(monkeypatch)
+    pty = _Pty(monkeypatch)
 
     def _refuse(_fd, _queue):
         raise termios.error(25, "Inappropriate ioctl for device")
 
     monkeypatch.setattr(confirm_mod.termios, "tcflush", _refuse)
     try:
-        os.write(master, b"y\n")  # an answer is waiting, but the input cannot be cleared first
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=1.0)(_summary(120_000)) is False
+        assert _ask(timeout_s=1.0) is False
     finally:
-        os.close(master)
+        pty.close()
 
 
-@pytest.mark.parametrize(
-    ("typed", "expected"),
-    [(b"y\n", True), (b"yes\n", True), (b"Y\n", True), (b"n\n", False), (b"\n", False), (b"yess\n", False)],
-)
-def test_tty_confirmer_reads_yes_no(monkeypatch: pytest.MonkeyPatch, typed: bytes, expected: bool) -> None:
-    master = _pty_tty(monkeypatch)
+def test_text_then_ctrl_d_does_not_hold_the_prompt_past_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ctrl-D after some text hands it over with no newline; readline then blocked past the
+    timeout, holding the daemon's loop and the unlocked seed. The prompt must still end on time."""
+    pty = _Pty(monkeypatch)
     try:
-        threading.Timer(0.1, lambda: os.write(master, typed)).start()
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(120_000)) is expected
-    finally:
-        os.close(master)
-
-
-def test_keys_pressed_while_the_summary_is_written_do_not_answer_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A "y" that arrives before the prompt is on the terminal answers nothing the person has seen."""
-    master = _pty_tty(monkeypatch)
-    real_format = confirm_mod.format_spend_summary
-
-    def _racing_format(summary):
-        os.write(master, b"y\n")  # typed while the summary is still being produced
-        return real_format(summary)
-
-    monkeypatch.setattr(confirm_mod, "format_spend_summary", _racing_format)
-    try:
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.5)(_summary(120_000)) is False
-    finally:
-        os.close(master)
-
-
-def test_y_then_ctrl_d_does_not_hold_the_prompt_past_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ctrl-D after "y" hands over "y" with no newline; readline then blocked past the timeout,
-    holding the daemon's loop and the unlocked seed. The prompt must still decline on time."""
-    master = _pty_tty(monkeypatch)
-    try:
-        threading.Timer(0.1, lambda: os.write(master, b"y\x04")).start()
+        pty.type_after_prompt(b"K7\x04")
         started = time.monotonic()
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.6)(_summary(120_000)) is False
+        assert _ask(timeout_s=0.6) is False
         assert time.monotonic() - started < 3.0
     finally:
-        os.close(master)
+        pty.close()
 
 
 def test_ctrl_d_on_an_empty_line_declines_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    master = _pty_tty(monkeypatch)
+    pty = _Pty(monkeypatch)
     try:
-        threading.Timer(0.1, lambda: os.write(master, b"\x04")).start()
+        pty.type_after_prompt(b"\x04")
         started = time.monotonic()
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(120_000)) is False
+        assert _ask(timeout_s=5.0) is False
         assert time.monotonic() - started < 3.0
     finally:
-        os.close(master)
+        pty.close()
+
+
+def _raw(pty: _Pty) -> None:
+    """Put the terminal in raw mode, as a program that crashed in raw mode leaves it."""
+    import termios
+    import tty as tty_mod
+
+    fd = os.open(pty.name, os.O_RDWR | os.O_NOCTTY)
+    try:
+        tty_mod.setraw(fd, termios.TCSANOW)
+    finally:
+        os.close(fd)
 
 
 def test_a_raw_mode_terminal_answer_ends_at_carriage_return(monkeypatch: pytest.MonkeyPatch) -> None:
     """A terminal left in raw mode sends "\\r" for Enter and never "\\n"."""
-    import termios
-    import tty as tty_mod
-
-    master = _pty_tty(monkeypatch)
+    pty = _Pty(monkeypatch)
     try:
-        # Put the terminal's line discipline in raw mode, as a program that crashed in raw mode leaves it.
-        fd = os.open(_PTY_NAMES[master], os.O_RDWR | os.O_NOCTTY)
-        try:
-            tty_mod.setraw(fd, termios.TCSANOW)
-        finally:
-            os.close(fd)
-        threading.Timer(0.1, lambda: os.write(master, b"y\r")).start()
+        _raw(pty)
+        pty.type_after_prompt(lambda: pty.code().encode() + b"\r")
         started = time.monotonic()
-        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(120_000)) is True
+        assert _ask() is True
         assert time.monotonic() - started < 3.0
     finally:
-        os.close(master)
+        pty.close()
+
+
+def test_the_answer_is_the_first_line_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty Enter followed by the code is an empty answer, whichever line ending comes first."""
+    monkeypatch.setattr(confirm_mod, "_new_code", lambda: "K7MQ")
+    pty = _Pty(monkeypatch)
+    try:
+        _raw(pty)
+        pty.type_after_prompt(b"\rK7MQ\n")
+        assert _ask() is False
+    finally:
+        pty.close()
+
+
+def test_an_over_long_answer_declines(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(confirm_mod, "_new_code", lambda: "K7MQ")
+    pty = _Pty(monkeypatch)
+    try:
+        _raw(pty)
+        pty.type_after_prompt(b"x" * 200 + b"K7MQ\r")
+        assert _ask() is False
+    finally:
+        pty.close()
+
+
+def test_another_reader_taking_the_line_does_not_hold_the_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second reader of the same terminal can take the line between select and the read. The read
+    used to block then, with no deadline; it must wait again and still end on time."""
+    pty = _Pty(monkeypatch)
+    real_select = confirm_mod.select.select
+    stolen = threading.Event()
+
+    def _select_then_steal(r, w, x, timeout):
+        ready = real_select(r, w, x, timeout)
+        if ready[0] and not stolen.is_set():
+            os.read(r[0], 1024)  # the other reader wins the race
+            stolen.set()
+        return ready
+
+    monkeypatch.setattr(confirm_mod.select, "select", _select_then_steal)
+    try:
+        pty.type_after_prompt(b"K7MQ\n")
+        started = time.monotonic()
+        assert _ask(timeout_s=0.6) is False
+        assert stolen.is_set()
+        assert time.monotonic() - started < 3.0
+    finally:
+        pty.close()
 
 
 @pytest.mark.parametrize("bad", [0, -1.0, float("inf"), float("nan"), True, "5"])

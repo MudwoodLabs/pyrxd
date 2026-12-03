@@ -62,8 +62,11 @@ $ pyrxd wallet send --to 1Qq…recipient --amount 50000
 
 When the agent is live, `wallet send` builds the transaction **watch-only** from
 the account xpub (no mnemonic prompt), hands it to the agent to sign, and the
-**agent's terminal** shows the authoritative confirmation prompt. Approve it
-there and the send broadcasts. If no agent is running, `wallet send` falls back
+**agent's terminal** shows the authoritative confirmation prompt. To approve,
+type the short code that prompt shows (for example `K7MQ`) and press Enter;
+anything else, or no answer within the idle timeout, declines. The code is new
+for every prompt, so an answer typed for an earlier prompt cannot approve a
+later one. Then the send broadcasts. If no agent is running, `wallet send` falls back
 to the in-process path and prompts for the mnemonic as normal.
 
 > **Scope, honestly:** the agent currently signs for `wallet send`. Other
