@@ -6,18 +6,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.29.0] — 2026-12-03
-
-Many breaking-class fixes, most of them in the signing agent, the network sources and input
-parsing (see Changed (breaking)): read that section before upgrading code that uses the signing
-agent, `get_balance`, `AgentClient.lock()` or the BTC funding readers. New: `pyrxd swap
-build-eth-refund`, and `pyrxd glyph list` asks a second operator.
-
 ### Changed (breaking)
 
 - **Signing agent: `--auto-confirm-under` is a budget for the whole unlock, and unprompted change
-  must land next to change already approved.** It bounded each spend alone, so a program running as
-  you could make any number of small spends without a prompt, and a spend under it showed no
+  must land next to change approved at the prompt.** It bounded each spend alone, so a program
+  running as you could make any number of small spends without a prompt, and a spend under it showed no
   prompt, so nobody checked where its change went: it could be parked at a far-off index of the
   wallet that a balance scan does not reach. Now the costs (payees plus fee) of every spend let
   through unprompted are summed against the threshold for the unlock window, and a spend skips the
@@ -34,6 +27,16 @@ build-eth-refund`, and `pyrxd glyph list` asks a second operator.
   already did. On the shipped three-source, quorum-2 panel nothing changes. With fewer than that
   majority answering, a BTC spend has no depth (`confirmations` is `None`) and a Radiant one is never
   `buried` and reads `disputed`.
+
+## [0.29.0] — 2026-12-03
+
+Many breaking-class fixes, most of them in the signing agent, the network sources and input
+parsing (see Changed (breaking)): read that section before upgrading code that uses the signing
+agent, `get_balance`, `AgentClient.lock()` or the BTC funding readers. New: `pyrxd swap
+build-eth-refund`, and `pyrxd glyph list` asks a second operator.
+
+### Changed (breaking)
+
 - **Signing agent: `--auto-confirm-under` bounds what leaves the wallet, payees plus fee.** It
   compared only the total paid to external payees, so a request paying 600 photons out and the rest
   of its inputs as fee skipped the prompt under a 1,000-photon threshold. The bound is per spend,
