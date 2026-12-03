@@ -6,6 +6,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.29.0] — 2026-12-03
+
+Many breaking-class fixes, most of them in the signing agent, the network sources and input
+parsing (see Changed (breaking)): read that section before upgrading code that uses the signing
+agent, `get_balance`, `AgentClient.lock()` or the BTC funding readers. New: `pyrxd swap
+build-eth-refund`, and `pyrxd glyph list` asks a second operator.
+
 ### Changed (breaking)
 
 - **Signing agent: `--auto-confirm-under` is a budget for the whole unlock, and unprompted change
@@ -264,12 +271,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **Radiant checkpoints refreshed to block 483,840 (0.28.0 shipped 477,792) (#974, #997, #1001).**
-  `pyrxd verify` and the verification pages link at most 4,032 headers past the newest shipped
-  checkpoint, so 0.28.0 could prove a mark's block only up to block 481,824. This release reaches
-  block 487,872 (for the CLI, the mark's block plus `--min-confirmations` minus 1 must be at most
-  that, unless `pyrxd headers sync` has cached newer headers). Each refresh was written only after
-  every configured source agreed on every entry.
+- **Radiant checkpoints refreshed to block 485,856 (0.28.0 shipped 477,792) (#974, #997, #1001,
+  #1011).** `pyrxd verify` and the verification pages link at most 4,032 headers past the newest
+  shipped checkpoint, so 0.28.0 could prove a mark's block only up to block 481,824. This release
+  reaches block 489,888 (for the CLI, the mark's block plus `--min-confirmations` minus 1 must be
+  at most that, unless `pyrxd headers sync` has cached newer headers). The swap taker gate's reach
+  moves from block 497,952 to 506,016. Each refresh was written only after every configured source
+  agreed on every entry.
 - **`pyrxd glyph list` asks a second operator whether each token output is unspent (#788).**
   With two operators configured (the shipped mainnet default), each lists the wallet's token
   outputs itself, under script hashes derived from the wallet's keys, and each list is compared,
