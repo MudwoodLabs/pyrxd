@@ -14,7 +14,16 @@ ask), confirmation FAILS CLOSED — the spend is declined, never auto-approved.
 
 from __future__ import annotations
 
+import math
+import select
+import time
+
 from .protocol import SpendSummary
+
+#: How long the prompt waits for an answer before declining. An unanswered prompt holds the daemon's
+#: serial loop, and with it the unlocked seed, so the wait must be bounded: ``pyrxd agent unlock``
+#: passes its idle window, and this is the default for any other caller.
+DEFAULT_CONFIRM_TIMEOUT_S = 300.0
 
 #: Spends whose total to EXTERNAL payees is at/below this skip the prompt within
 #: an unlock window (the plan's UX-fatigue mitigation). 0 = always confirm.
@@ -47,11 +56,23 @@ class TtyConfirmer:
 
     ``auto_confirm_under`` lets small spends (total external ≤ threshold) skip
     the prompt — documented as outside the trust boundary. With no tty available
-    the call fails closed (returns ``False``).
+    the call fails closed (returns ``False``). An answer that does not arrive within
+    ``timeout_s`` declines the spend, so a request nobody answers cannot keep the
+    daemon busy, and the seed unlocked, past its idle window.
     """
 
-    def __init__(self, *, auto_confirm_under: int = DEFAULT_AUTO_CONFIRM_UNDER) -> None:
+    def __init__(
+        self,
+        *,
+        auto_confirm_under: int = DEFAULT_AUTO_CONFIRM_UNDER,
+        timeout_s: float = DEFAULT_CONFIRM_TIMEOUT_S,
+    ) -> None:
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s):
+            raise ValueError("timeout_s must be a finite number of seconds")
+        if timeout_s <= 0:
+            raise ValueError("timeout_s must be positive")
         self._threshold = auto_confirm_under
+        self._timeout_s = float(timeout_s)
 
     def __call__(self, summary: SpendSummary) -> bool:
         # Only skip the prompt when a POSITIVE threshold is set and the spend is under it.
@@ -59,21 +80,47 @@ class TtyConfirmer:
         # which must still be confirmed, not silently signed (security-panel M1).
         if self._threshold > 0 and summary.total_external <= self._threshold:
             return True
+        # utf-8 + replace: the summary uses box/arrow glyphs; under a C/non-UTF-8 locale
+        # a default-encoding write would raise UnicodeEncodeError (a ValueError, NOT an
+        # OSError) and escape the fail-closed guard below (M7).
+        # Two handles, not one "r+": a terminal cannot seek, and Python refuses a buffered
+        # read-write handle on anything that cannot, raising io.UnsupportedOperation (an
+        # OSError). With "r+" every prompt was declined before it was shown.
         try:
-            # utf-8 + replace: the summary uses box/arrow glyphs; under a C/non-UTF-8 locale
-            # a default-encoding write would raise UnicodeEncodeError (a ValueError, NOT an
-            # OSError) and escape the fail-closed guard below (M7).
-            tty = open("/dev/tty", "r+", encoding="utf-8", errors="replace")  # noqa: SIM115 — explicit lifetime
+            tty_in = open("/dev/tty", encoding="utf-8", errors="replace")  # noqa: SIM115 — explicit lifetime
         except OSError:
             # No controlling terminal (detached daemon) → cannot ask → fail closed.
             return False
         try:
-            tty.write(format_spend_summary(summary))
-            tty.write("\n  approve? [y/N]: ")
-            tty.flush()
-            answer = tty.readline().strip().lower()
+            tty_out = open("/dev/tty", "w", encoding="utf-8", errors="replace")  # noqa: SIM115 — explicit lifetime
+        except OSError:
+            tty_in.close()
+            return False
+        try:
+            tty_out.write(format_spend_summary(summary))
+            tty_out.write("\n  approve? [y/N]: ")
+            tty_out.flush()
+            if not _wait_readable(tty_in, self._timeout_s):
+                tty_out.write("\n  no answer in time: declined\n")
+                tty_out.flush()
+                return False
+            answer = tty_in.readline().strip().lower()
         except OSError:
             return False
         finally:
-            tty.close()
+            tty_out.close()
+            tty_in.close()
         return answer in ("y", "yes")
+
+
+def _wait_readable(tty, timeout_s: float) -> bool:
+    """Whether a line is ready on *tty* within *timeout_s*. A terminal in canonical mode becomes
+    readable only once the user presses Enter, so a ready ``readline`` does not block after this."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        ready, _, _ = select.select([tty], [], [], remaining)
+        if ready:
+            return True

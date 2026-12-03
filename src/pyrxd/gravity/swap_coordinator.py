@@ -4714,6 +4714,11 @@ class SwapCoordinator:
                 raise NetworkError(
                     f"what spent the covenant is unknown ({spend.reason}), and the refund was not sent: {exc}"
                 ) from exc
+            if isinstance(exc, BroadcastEchoMismatch):
+                # Record the txid of the bytes sent, as the stall and mutual refunds do: the refund may
+                # have relayed, and the record should name it rather than nothing (release panel, lane 2).
+                self.record = dataclasses.replace(self.record, asset_refund_txid=str(exc.local_txid).lower())
+                await self._persist_record(self.record, shield=True)
             raise
         try:
             self.record = dataclasses.replace(self.record, asset_refund_txid=str(txid).lower())

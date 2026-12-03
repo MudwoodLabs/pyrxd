@@ -641,8 +641,8 @@ class EscalationMonitor:
         the count never returned to zero, and the second never escalated however long it stayed
         un-ACKed. A new situation is seen as the tower's ``critical_opened`` counter rising past the
         value the last escalation went out on (a fall means the tower restarted, which re-opens what is
-        still live, so it counts too), or, from a tower that does not publish the counter, as the
-        un-ACK'd count rising past the count it went out on. The counter also catches an ACK of the old
+        still live, so it counts too), or as the un-ACK'd count rising past the count it went out on.
+        Both are checked, because a restarted tower's counter can climb back to the escalated value. The counter also catches an ACK of the old
         page and the open of a new one between two checks, which the count cannot.
 
         It errs toward paging: if the newer page is ACKed while the escalated one is not, the reminder
@@ -651,10 +651,18 @@ class EscalationMonitor:
         st = self._state
         if not st.fired or beat.unacked is None or beat.unacked <= 0:
             return None
+        if st.escalated_opened is None and st.escalated_count is None:
+            # A state file written before these keys existed (0.28.0 and earlier) says "fired" but not
+            # what that escalation covered. Take this beat as the baseline, so a later rise re-arms
+            # instead of the episode staying silent until the count returns to zero.
+            self._state = replace(st, escalated_opened=beat.opened, escalated_count=beat.unacked)
+            return None
+        # Either signal means a newer page. The counter alone is not enough: it lives in the tower's
+        # memory and restarts from 0, so a restarted tower that reopens its live pages can climb back to
+        # the escalated value exactly as a new CRITICAL opens, and only the count shows that one.
+        newer = st.escalated_count is not None and beat.unacked > st.escalated_count
         if beat.opened is not None and st.escalated_opened is not None:
-            newer = beat.opened != st.escalated_opened
-        else:
-            newer = st.escalated_count is not None and beat.unacked > st.escalated_count
+            newer = newer or beat.opened != st.escalated_opened
         if not newer:
             if st.rearm_since_ts is not None:
                 # The count fell back to what was escalated: the newer page is gone, so a later rise

@@ -116,6 +116,24 @@ _MAX_SCAN_ADDRESSES_PER_CHAIN = 100_000
 #   1. ``coin_type=`` kwarg on HdWallet.from_mnemonic / load_or_create
 #   2. RXD_PY_SDK_BIP44_DERIVATION_PATH env var
 #   3. Module default (SLIP-0044 spec, coin type 512)
+def _fsync_dir(directory: Path) -> None:
+    """Flush the directory entry after the rename, so the new wallet file's name survives a crash.
+
+    Best-effort, as in :func:`pyrxd.cli.glyph_timelock_cmds._fsync_dir`: the file's bytes are
+    already flushed, and some hosts (Windows, some network filesystems) cannot fsync a directory.
+    """
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _parse_radiant_path(path: str | None = None) -> tuple[str, int]:
     """Parse a BIP44 path into (path_without_account, coin_type).
 
@@ -890,7 +908,9 @@ class HdWallet:
             os.close(fd)
             fd = -1
             os.replace(tmp_path, path)
-        except Exception:
+        except BaseException:
+            # BaseException, not Exception: a Ctrl-C or SystemExit between mkstemp and the
+            # rename must not leave a partial temp file holding wallet ciphertext beside it.
             if fd != -1:
                 try:
                     os.close(fd)
@@ -903,6 +923,7 @@ class HdWallet:
                 # Best-effort cleanup; original exception is re-raised below.
                 pass
             raise
+        _fsync_dir(parent)
 
     # ------------------------------------------------------------------
     # Address derivation

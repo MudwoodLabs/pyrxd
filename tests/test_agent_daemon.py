@@ -194,7 +194,73 @@ def test_tty_confirmer_reads_yes_no(monkeypatch: pytest.MonkeyPatch) -> None:
         # so back it with a separate read buffer.
         fake.seek(0)
         monkeypatch.setattr(confirm_mod, "open", lambda *_a, _f=fake, **_k: _f, raising=False)
+        monkeypatch.setattr(confirm_mod, "_wait_readable", lambda _tty, _t: True)
         assert TtyConfirmer(auto_confirm_under=0)(_summary(120_000)) is expected
+
+
+def _pty_tty(monkeypatch: pytest.MonkeyPatch) -> int:
+    """Point the confirmer's ``open("/dev/tty")`` at a real pseudo-terminal; return the master fd."""
+    master, slave = os.openpty()
+    name = os.ttyname(slave)
+    real_open = open
+    monkeypatch.setattr(
+        confirm_mod,
+        "open",
+        lambda path, *a, **k: real_open(name if path == "/dev/tty" else path, *a, **k),
+        raising=False,
+    )
+    return master
+
+
+def test_tty_confirmer_shows_the_prompt_on_a_real_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A terminal cannot seek, and the confirmer used to open it "r+", which Python refuses on a
+    non-seekable file: every prompt was declined before it was shown. On a real pseudo-terminal the
+    summary must reach the screen and a typed "y" must approve."""
+    master = _pty_tty(monkeypatch)
+    try:
+        threading.Timer(0.2, lambda: os.write(master, b"y\n")).start()
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(120_000)) is True
+        shown = os.read(master, 65536).decode("utf-8", "replace")
+        assert "approve? [y/N]" in shown and "120,000" in shown
+    finally:
+        os.close(master)
+
+
+def test_tty_confirmer_declines_when_nobody_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Release panel M2: an unanswered prompt used to wait forever, holding the daemon loop and the
+    unlocked seed past the idle window. It now declines once its timeout passes."""
+    master = _pty_tty(monkeypatch)
+    try:
+        start = time.monotonic()
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.3)(_summary(120_000)) is False
+        assert 0.25 <= time.monotonic() - start < 5.0
+    finally:
+        os.close(master)
+
+
+def test_tty_confirmer_takes_an_answer_typed_in_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Honest path for the timeout: a "y" typed before the deadline approves the spend."""
+    master = _pty_tty(monkeypatch)
+    try:
+        threading.Timer(0.1, lambda: os.write(master, b"y\n")).start()
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(120_000)) is True
+    finally:
+        os.close(master)
+
+
+@pytest.mark.parametrize("bad", [0, -1.0, float("inf"), float("nan"), True, "5"])
+def test_tty_confirmer_refuses_an_unbounded_or_bad_timeout(bad) -> None:
+    with pytest.raises(ValueError):
+        TtyConfirmer(timeout_s=bad)
+
+
+def test_agent_unlock_bounds_the_prompt_by_the_idle_window() -> None:
+    from pyrxd.agent.confirm import DEFAULT_CONFIRM_TIMEOUT_S
+    from pyrxd.cli.agent_cmds import _confirm_timeout
+
+    assert _confirm_timeout(60.0) == 60.0
+    for odd in (0.0, -5.0, float("inf"), float("nan")):
+        assert _confirm_timeout(odd) == DEFAULT_CONFIRM_TIMEOUT_S
 
 
 def test_tty_confirmer_fails_closed_without_tty(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -282,6 +348,42 @@ def test_should_autolock_after_idle() -> None:
     assert d._should_autolock(1000.0 + 60.0) is True
     d.lock()
     assert d._should_autolock(1000.0 + 10_000.0) is False  # already locked → no re-lock
+
+
+def test_refused_requests_do_not_count_as_activity() -> None:
+    """Release panel (red-team lane): a well-formed frame the daemon refuses (no op, an unknown op, a
+    sign request that does not parse) used to refresh the idle timer, so junk sent inside every idle
+    window kept the seed unlocked."""
+    now = [1000.0]
+    d = AgentDaemon(
+        _wallet(),
+        socket_path="/tmp/unused.sock",
+        confirm=_ACCEPT,
+        idle_timeout_s=60.0,
+        clock=lambda: now[0],
+        harden=False,
+    )
+    for req in ({}, {"op": "bogus"}, {"op": "sign", "request": {"nope": 1}}, {"op": "sign"}):
+        now[0] += 59.0
+        assert d._dispatch(req)["ok"] is False
+    assert d._should_autolock(now[0]) is True
+
+
+def test_accepted_requests_still_count_as_activity() -> None:
+    """Honest path: status and xpub are accepted requests and keep the agent unlocked."""
+    now = [1000.0]
+    d = AgentDaemon(
+        _wallet(),
+        socket_path="/tmp/unused.sock",
+        confirm=_ACCEPT,
+        idle_timeout_s=60.0,
+        clock=lambda: now[0],
+        harden=False,
+    )
+    for req in ({"op": "status"}, {"op": "xpub"}, {"op": "status"}):
+        now[0] += 59.0
+        assert d._dispatch(req)["ok"] is True
+    assert d._should_autolock(now[0]) is False
 
 
 # ─────────────────────────── daemon ⇄ client (real socket) ─────────────────────

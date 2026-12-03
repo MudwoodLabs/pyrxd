@@ -161,9 +161,38 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   printed verbatim, as the prefix failed the all-hex test) become `<redacted:Nb>` and
   `<redacted>`. So a lone `0x` ETH address or tx hash passed as a whole exception argument is now
   redacted, as an unprefixed one already was; `0x` plus at most 8 hex digits is kept.
+- **The signing agent no longer loses a signed transaction when the person takes more than
+  2 seconds to confirm.** `AgentClient.sign` kept the connect timeout for the reply wait. The reply
+  wait for a sign is now unbounded; status, xpub and lock queries stay bounded, and a timeout or
+  reset after connecting is a typed `SignerUnavailableError` (or `SignerBusyError`), so
+  `AgentClient.is_live` no longer raises. Code that caught `OSError` or `TimeoutError` around
+  `AgentClient` calls must catch these (both are `SignerError`s).
+- **Three BTC funding reads raise `ValidationError` for a non-integral or boolean output index.**
+  `MempoolSpaceFundingReader.read_confirmed_unspent_output`,
+  `BitcoinCoreFundingReader.read_confirmed_unspent_output` and
+  `BitcoinCoreFundingReader.outpoint_spender` coerced the index with `int()`, so `1.9` and `True`
+  named output 1. They now raise `ValidationError` before any request, as the module's other
+  reads do.
+- **The signing agent's confirmation prompt declines a spend nobody answers.** `TtyConfirmer`
+  waited on its terminal with no limit, which held the daemon's serial loop and kept the seed
+  unlocked past the idle window while a same-user request waited. It now declines after
+  `timeout_s` (new keyword, default 300 seconds; `pyrxd agent unlock` passes its `--idle-timeout`),
+  and refuses a non-finite, non-positive or boolean `timeout_s` with `ValueError`.
+- **Seven hex validators refuse whitespace.** They checked a string's length and then that
+  `bytes.fromhex` accepted it, but `fromhex` skips whitespace, so a 64-character string holding
+  spaces passed and named a shorter value. `BtcOutpoint`, `FeeInput`, the covenant outpoint of
+  `pyrxd.gravity.htlc_spend`, the funding txid of `pyrxd.gravity.transactions`, an ETH HTLC
+  locator's `hashlock`, `NetworkProfile.genesis_hash` and `pyrxd.security.json_guards.hex_str` now
+  raise as for any other non-hex value. `pyrxd.security.types.is_strict_hex` is new and exported.
 
 ### Changed
 
+- **Radiant checkpoints refreshed to block 483,840 (0.28.0 shipped 477,792) (#974, #997, #1001).**
+  `pyrxd verify` and the verification pages link at most 4,032 headers past the newest shipped
+  checkpoint, so 0.28.0 could prove a mark's block only up to block 481,824. This release reaches
+  block 487,872 (for the CLI, the mark's block plus `--min-confirmations` minus 1 must be at most
+  that, unless `pyrxd headers sync` has cached newer headers). Each refresh was written only after
+  every configured source agreed on every entry.
 - **`pyrxd glyph list` asks a second operator whether each token output is unspent (#788).**
   With two operators configured (the shipped mainnet default), each lists the wallet's token
   outputs itself, under script hashes derived from the wallet's keys, and each list is compared,
@@ -209,11 +238,35 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **The signing agent no longer loses a signed transaction when the person takes more than
-  2 seconds to confirm.** `AgentClient.sign` kept the connect timeout for the reply wait. The reply
-  wait for a sign is now unbounded; status, xpub and lock queries stay bounded, and a timeout or
-  reset after connecting is a typed `SignerUnavailableError` (or `SignerBusyError`), so
-  `AgentClient.is_live` no longer raises.
+- **The signing agent's confirmation prompt is shown.** `TtyConfirmer` opened `/dev/tty` for
+  reading and writing in one buffered handle, which Python refuses on a terminal (it cannot seek),
+  so every prompt failed before it was shown and the spend was declined. It now opens one handle
+  to read and one to write. The failure was closed: no spend was signed without a prompt.
+- **A refused request no longer postpones the signing agent's idle auto-lock.** Every request
+  counted as activity before it was checked, so a same-user process sending a frame with no op, an
+  unknown op or a sign request that does not parse inside each idle window kept the seed unlocked.
+  Only a status, xpub or parsable sign request counts now.
+- **The tower escalates a new page after it restarts.** The un-ACKed page escalation compared the
+  count of critical pages opened since the process started with the count it last escalated, so
+  after a restart the count began again below it, and a page opened then went unescalated until
+  the count climbed past the old one. It now also compares the newest un-ACKed page's open time,
+  and a state file from before these fields re-arms from its first beat.
+- **Glyph NFT transfers sign the amounts the chain holds.** `find_nft_utxo` and
+  `find_plain_rxd_utxo` returned the indexer's value for each input, and the transaction was signed
+  over it (Radiant's sighash commits to each input's amount), so an indexer that misreported a
+  value produced a transfer the node rejects, or a fee other than the one shown. Both now read the
+  value from the fetched source transaction, and the fee input is checked against it.
+- **`pyrxd glyph list`'s two-operator check asks each operator for at most 8 listings at once**
+  (`pyrxd.glyph.spentness.MAX_CONCURRENT_LISTINGS`), and keeps only each listing's outpoints. It
+  asked for every listing together, so a hostile server answering each at the client's size cap
+  could exhaust memory.
+- **A maker covenant refund answered with another txid is recorded.** `maker_refund_covenant`
+  raised the mismatch without recording the refund it sent, unlike the stall and mutual refunds;
+  it now records `asset_refund_txid` and persists the record before raising.
+- **`HdWallet.save` removes its temp file when interrupted, and flushes the directory.** Only an
+  `Exception` cleaned up, so a Ctrl-C between writing and renaming left a temp file holding the
+  wallet's ciphertext beside it. The directory is now also flushed after the rename (best effort,
+  as some filesystems cannot), so the new file's name survives a crash.
 - **One malformed request no longer stops the signing agent.** Bad hex in `unsigned_tx_hex` or
   `source_tx_hex`, `Infinity` in a numeric field, a deeply nested JSON body and an over-long
   integer literal each raised an error the daemon did not catch, which ended `serve_forever` and
@@ -223,7 +276,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `accept()` timed out, so connections arriving more often than the poll interval (including ones
   that never count as activity) kept the seed unlocked. It is now checked on every pass, and the
   request read is a deadline for the whole frame, so a same-user client sending one byte at a time
-  cannot hold the loop either.
+  cannot hold the loop while its request is read. The confirmation prompt that follows is bounded
+  separately (see `TtyConfirmer` under Changed (breaking)).
 - **`pyrxd agent lock` and `pyrxd wallet send` no longer treat a busy agent as absent.** `agent
   lock` said "nothing to lock" while the agent still held the seed; it now fails with a busy
   error. `wallet send` refuses to fall back to typing the mnemonic while the agent is busy.
@@ -254,12 +308,6 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   discarded and closed the endpoint's client in that window, the waiting call still ran on the
   closed client. It now takes the endpoint's current client, chain-checked as usual, and treats
   three discards in a row as a failure of that endpoint.
-- **Three BTC funding reads refuse a non-integral or boolean output index.**
-  `MempoolSpaceFundingReader.read_confirmed_unspent_output`,
-  `BitcoinCoreFundingReader.read_confirmed_unspent_output` and
-  `BitcoinCoreFundingReader.outpoint_spender` coerced the index with `int()`, so `1.9` and `True`
-  named output 1. They now raise `ValidationError` before any request, as the module's other
-  reads do.
 - **The Esplora sources return a mempool transaction from `get_raw_tx(min_confirmations=0)`.**
   `MempoolSpaceSource` and `BlockstreamSource` raised "0 confirmations, required 0" for it, where
   `BitcoinCoreRpcSource` returns it, so `GravityTrade.wait_confirmations`' visibility probe read a

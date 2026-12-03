@@ -36,6 +36,7 @@ from ..security.types import Hex20
 from .scanner import Outpoint, outpoint_of, owned_token_script_hashes
 
 __all__ = [
+    "MAX_CONCURRENT_LISTINGS",
     "ListingVerdict",
     "OperatorNotTrusted",
     "Outpoint",
@@ -60,15 +61,31 @@ class OperatorNotTrusted(NetworkError):
         self.why = why
 
 
+#: Most listings one operator is asked for at once. The scan can find thousands of used addresses,
+#: each with several token script hashes, and one listing may be up to the client's response cap, so
+#: asking for all of them together let a hostile server's full-size answers exhaust memory (release
+#: panel, lane 5: about 22 MB per listing measured, 937 MB at 8 owners).
+MAX_CONCURRENT_LISTINGS = 8
+
+
 async def listed_token_outpoints(client: Any, owner_pkhs: Iterable[Hex20]) -> frozenset[Outpoint]:
     """Every outpoint *client* lists as unspent under the token script hashes of *owner_pkhs*.
 
     The hashes are derived from the owners, never taken from a server. A failed read raises,
-    as the client raises it: an answer that is missing a hash is not an empty one.
+    as the client raises it: an answer that is missing a hash is not an empty one. At most
+    :data:`MAX_CONCURRENT_LISTINGS` listings are in flight, and each is cut down to its
+    outpoints as soon as it arrives.
     """
     hashes = [h for pkh in dict.fromkeys(owner_pkhs) for h in owned_token_script_hashes(pkh)]
-    listings = await asyncio.gather(*[client.get_utxos(h) for h in hashes])
-    return frozenset(outpoint_of(u.tx_hash, u.tx_pos) for utxos in listings for u in utxos)
+    gate = asyncio.Semaphore(MAX_CONCURRENT_LISTINGS)
+
+    async def _one(h: Any) -> frozenset[Outpoint]:
+        async with gate:
+            utxos = await client.get_utxos(h)
+            return frozenset(outpoint_of(u.tx_hash, u.tx_pos) for u in utxos)
+
+    listings = await asyncio.gather(*[_one(h) for h in hashes])
+    return frozenset().union(*listings)
 
 
 @dataclass(frozen=True)

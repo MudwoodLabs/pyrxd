@@ -36,6 +36,7 @@ __all__ = [
     "Satoshis",
     "SighashFlag",
     "Txid",
+    "is_strict_hex",
 ]
 
 # --------------------------------------------------------------------------- Txid
@@ -69,6 +70,16 @@ _FB = TypeVar("_FB", bound="_FixedBytes")
 
 #: What ``_FixedBytes.from_hex`` accepts: hex digits only, either case, no whitespace or prefix.
 _STRICT_HEX_RE = re.compile(r"[0-9a-fA-F]*")
+
+
+def is_strict_hex(value: object) -> bool:
+    """Whether *value* is a ``str`` of hex digits only (either case, no whitespace, no prefix).
+
+    ``bytes.fromhex`` skips whitespace, so a validator that checks a string's length and then
+    that ``fromhex`` succeeds accepts a 64-character string that decodes to fewer than 32 bytes.
+    Check this instead of, or before, ``fromhex``.
+    """
+    return isinstance(value, str) and _STRICT_HEX_RE.fullmatch(value) is not None
 
 
 class _FixedBytes(bytes):

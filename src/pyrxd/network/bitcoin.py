@@ -1900,6 +1900,11 @@ class MultiSourceBtcFundingReader:
           not back it, the silent ones included (the rule ``MultiSourceBtcDataSource.
           _require_quorum`` applies). ``_gather`` drops failed sources, so counting responders
           let two colluders of five win once the honest sources were made unreachable.
+
+        The tie rule is implied by the silence rule today: a tie means at least ``2 * count``
+        sources answered, so ``count <= configured - count`` already refuses it, and no test can
+        tell the tie clause apart (release panel, lane 7). It is kept on purpose, so a tie stays
+        refused if the silence rule is ever relaxed.
         """
         ranked = Counter(answers).most_common()
         agreed, count = ranked[0]

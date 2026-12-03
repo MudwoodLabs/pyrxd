@@ -293,7 +293,10 @@ class Reconciler:
         self._error_repage_s = reconcile_error_repage_s(policy, safety_window_blocks)
         # swap_id -> {armed-claim situation: clock reading when it first appeared} (#988). Never dropped
         # while the process runs, so no tick in between (quiet, an error, another page, or a store that
-        # leaves the swap out) restarts a count. One float per outcome a swap has had.
+        # leaves the swap out) restarts a count. One float per outcome a swap has had. Not pruned when a
+        # swap retires either, on purpose: a store that drops a swap for a tick looks the same from here,
+        # and pruning on that would hand an earlier ACK its key back. It grows by one small dict per swap
+        # the process has watched, and a tower restart clears it.
         self._claim_since: dict[str, dict[str, float]] = {}
 
     @property

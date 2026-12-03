@@ -55,6 +55,7 @@ from pyrxd.constants import (
 from pyrxd.fee_sizing import bitcoin_virtual_size
 from pyrxd.hash import hash256
 from pyrxd.security.errors import ValidationError
+from pyrxd.security.types import is_strict_hex
 
 from .keys import _bech32_encode
 
@@ -591,10 +592,8 @@ class BtcOutpoint:
     def __post_init__(self) -> None:
         if not isinstance(self.txid, str) or len(self.txid) != 64:
             raise ValidationError("BtcOutpoint.txid must be 64-char hex")
-        try:
-            bytes.fromhex(self.txid)
-        except ValueError:
-            raise ValidationError("BtcOutpoint.txid must be hex") from None
+        if not is_strict_hex(self.txid):
+            raise ValidationError("BtcOutpoint.txid must be hex")
         if not isinstance(self.vout, int) or isinstance(self.vout, bool) or self.vout < 0:
             raise ValidationError("BtcOutpoint.vout must be a non-negative int")
         if self.vout > 0xFFFFFFFF:  # the wire field is a uint32; prevout_bytes would raise struct.error
