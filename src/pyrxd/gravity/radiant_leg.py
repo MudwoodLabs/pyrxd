@@ -1237,12 +1237,14 @@ class CovenantSpend:
 
     ``depth`` is the depth a quorum of identified operators vouch for
     (:func:`pyrxd.network.quorum_depth.depth_vouched_by_quorum` at
-    :data:`~pyrxd.gravity.funding_spv.MIN_REPORTING_OPERATORS`, one depth per operator, the least it
-    reports), so one operator that over-reports, through however many hosts, cannot bury the spend
-    and, among three or more operators, one that under-reports cannot hold it down; with fewer
-    operators it is the least any source reports. ``disputed`` is a spend not buried at that depth
-    that some source reports buried, the reports differing by more than the burial: the caller must
-    not wait that out in silence. ``operators`` counts the distinct identified operators among the answering sources
+    the larger of :data:`~pyrxd.gravity.funding_spv.MIN_REPORTING_OPERATORS` and ``n // 2 + 1`` of the ``n``
+    identified operators asked, one depth per operator, the least it reports), so operators that
+    over-report, through however many hosts, cannot bury the spend unless they are a majority of those
+    asked, and, among three or more operators, one that under-reports cannot hold it down; with fewer
+    operators answering it is the least any source reports, and with at least two but fewer than that
+    majority answering the spend is never ``buried``. ``disputed`` is a spend not buried at that depth
+    that some source reports buried, the reports differing by more than the burial or too few operators
+    answering: the caller must not wait that out in silence. ``operators`` counts the distinct identified operators among the answering sources
     (:func:`pyrxd.gravity.funding_spv.counted_operators`); ``failed`` names the sources that gave no
     answer."""
 
@@ -1980,16 +1982,32 @@ class RadiantCovenantLeg:
         for a in answers:
             if a.source in counted:
                 per_operator[a.source] = min(a.depth, per_operator.get(a.source, a.depth))
-        if len(per_operator) >= MIN_REPORTING_OPERATORS:
-            depth = depth_vouched_by_quorum(list(per_operator.values()), MIN_REPORTING_OPERATORS)
-            said = f"at depth {depth} (vouched by {MIN_REPORTING_OPERATORS} operators)"
+        # The depth must be vouched for by MIN_REPORTING_OPERATORS AND a majority of the operators asked
+        # (answering or failed), as MultiSourceBtcFundingReader.confirmations requires (release review
+        # B-1 residual): with the two alone, two colluding operators of five buried a mempool refund
+        # three honest ones saw at depth 0. With three operators asked the two rules agree.
+        asked = len(counted_operators((*sources, *failed)))
+        need = max(MIN_REPORTING_OPERATORS, asked // 2 + 1)
+        short = False
+        if len(per_operator) >= need:
+            depth = depth_vouched_by_quorum(list(per_operator.values()), need)
+            said = f"at depth {depth} (vouched by {need} of {asked} operators)"
+        elif len(per_operator) >= MIN_REPORTING_OPERATORS:
+            # Enough operators for a quorum, too few of those asked for a majority: they cannot bury it
+            # alone, and the wait is reported (``disputed``) rather than held in silence.
+            short = True
+            depth = min(a.depth for a in answers)
+            said = (
+                f"at depth {depth} (least reported; only {len(per_operator)} of {asked} operators answered, "
+                f"and a burial needs {need})"
+            )
         else:
             depth = min(a.depth for a in answers)
             said = f"at depth {depth} (least reported)"
         known = kind is not CovenantSpendKind.UNKNOWN
-        buried = known and depth >= burial_blocks
+        buried = known and depth >= burial_blocks and not short
         deepest = max(a.depth for a in answers)
-        disputed = known and not buried and deepest >= burial_blocks and deepest - depth > burial_blocks
+        disputed = known and not buried and deepest >= burial_blocks and (short or deepest - depth > burial_blocks)
         if len({a.depth for a in answers}) > 1:
             said += " of " + ", ".join(f"{a.source}: {a.depth}" for a in answers)
         return CovenantSpend(

@@ -8,6 +8,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
+- **A spend's burial depth needs a majority of the sources asked, on the BTC counter-leg disposition
+  read and the Radiant covenant-spend read too.** `read_btc_counter_disposition` took the depth (and
+  the block placing it) from the bare `quorum`, and `RadiantCovenantLeg.covenant_spend` from two
+  operators, whatever the panel size: on five sources, two colluding ones that reported a shallow
+  refund 100 deep made it terminal against three honest ones. Both now need `max(quorum, n // 2 + 1)`
+  of the `n` sources (operators, on Radiant) asked, as `MultiSourceBtcFundingReader.confirmations`
+  already did. On the shipped three-source, quorum-2 panel nothing changes. With fewer than that
+  majority answering, a BTC spend has no depth (`confirmations` is `None`) and a Radiant one is never
+  `buried` and reads `disputed`.
 - **Signing agent: `--auto-confirm-under` bounds what leaves the wallet, payees plus fee.** It
   compared only the total paid to external payees, so a request paying 600 photons out and the rest
   of its inputs as fee skipped the prompt under a 1,000-photon threshold. The bound is per spend,
