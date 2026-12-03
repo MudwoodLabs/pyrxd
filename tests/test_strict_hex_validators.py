@@ -4,8 +4,10 @@
 ``fromhex`` succeeds accepts a 64-character string that decodes to 31 bytes. #1012 and #1013 fixed
 that for some sites in ``spv/merkle.py``, ``glyph/types.py`` and ``glyph/script.py``; these are the
 sibling sites the panel and its re-review found with the same shape. Each now uses
-:func:`pyrxd.security.types.is_strict_hex`. :func:`test_no_site_in_the_tree_has_the_shape` scans the
-source for the shape, so the list below is not the only guard.
+:func:`pyrxd.security.types.is_strict_hex`. :func:`test_no_site_in_the_tree_has_the_shape` also
+scans the source for the common spelling of the shape (a length check of a bare name within 8
+lines above ``bytes.fromhex(name)``). It misses other spellings, such as a named length constant,
+``fromhex(s.lower())`` or a call split over lines, so it backs up the list below rather than replacing it.
 
 The predicate, for a future grep: a length check on the hex STRING, then ``bytes.fromhex`` used only
 as a validity test. Every case below pairs the refusal with the honest value passing.
