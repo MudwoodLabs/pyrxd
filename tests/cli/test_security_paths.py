@@ -228,6 +228,34 @@ class TestAgentUnlockLifecycle:
         assert result.exit_code == 0, result.output
         assert daemon_cls.call_args.kwargs["confirm"]._timeout_s == expected
 
+    def test_suspend_locks_and_background_terminal_signals_are_ignored(
+        self, runner: CliRunner, tmp_path: Path, daemon_cls: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Release Mythos A-4: a stopped agent runs no code, so its idle auto-lock and prompt deadline
+        never fire. Ctrl-Z must lock rather than suspend, and the kernel's stop signals for a
+        background process touching its terminal (SIGTTIN, SIGTTOU) must not stop it."""
+        import signal as real_signal
+        import types
+
+        installed: dict[int, object] = {}
+        fake = types.SimpleNamespace(
+            **{n: getattr(real_signal, n) for n in ("SIGTERM", "SIGHUP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIG_IGN")},
+            signal=lambda sig, handler: installed.__setitem__(sig, handler),
+        )
+        monkeypatch.setattr("pyrxd.cli.agent_cmds.signal", fake)
+        _saved_wallet(tmp_path / "wallet.dat")
+        ctx = _ctx(tmp_path / "wallet.dat")
+        result = runner.invoke(agent_group, ["unlock"], obj=ctx, input=f"{MNEMONIC}\n")
+        assert result.exit_code == 0, result.output
+        assert installed[real_signal.SIGTTIN] is real_signal.SIG_IGN
+        assert installed[real_signal.SIGTTOU] is real_signal.SIG_IGN
+        on_suspend = installed[real_signal.SIGTSTP]
+        assert callable(on_suspend)
+        daemon_cls.return_value.lock.reset_mock()
+        with pytest.raises(SystemExit):
+            on_suspend(real_signal.SIGTSTP, None)
+        daemon_cls.return_value.lock.assert_called_once()
+
     def test_unlock_empty_mnemonic_rejected(self, runner: CliRunner, tmp_path: Path, daemon_cls: MagicMock) -> None:
         _saved_wallet(tmp_path / "wallet.dat")
         ctx = _ctx(tmp_path / "wallet.dat")

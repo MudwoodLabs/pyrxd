@@ -5,7 +5,8 @@ Three subcommands:
 * ``unlock`` — prompt for the mnemonic once, then hold the unlocked wallet and
   serve signing requests in the FOREGROUND (this terminal). Per-spend
   confirmation prompts appear here, on the daemon's own terminal — the channel a
-  hostile same-uid requester cannot drive. Ctrl-C locks (zeroizes) and exits.
+  hostile same-uid requester cannot drive. Ctrl-C locks (zeroizes) and exits, and so
+  does Ctrl-Z: a suspended agent could not auto-lock.
 * ``status`` — is an agent live on this wallet's socket? (and its account xpub).
 * ``lock`` — tell a running agent to zeroize and shut down.
 
@@ -119,8 +120,9 @@ def _confirm_timeout(idle_timeout: float) -> float:
     default=0,
     show_default=True,
     metavar="PHOTONS",
-    help="Skip the confirmation prompt for spends whose total to external payees is at/below this. "
-    "0 = always confirm. Spends above the threshold ALWAYS require a keypress.",
+    help="Skip the confirmation prompt for spends that cost the wallet at most this much "
+    "(external payees plus the network fee). 0 = always confirm. Spends above the threshold "
+    "ALWAYS require approval.",
 )
 @click.option("--passphrase/--no-passphrase", default=False, help="Prompt for a BIP39 passphrase.")
 @click.pass_obj
@@ -195,6 +197,22 @@ def agent_unlock(ctx: CliContext, idle_timeout: float, auto_confirm_under: int, 
 
     for _sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(_sig, _scrub_and_exit)
+
+    # A stopped agent runs no code, so neither its idle auto-lock nor its prompt deadline can fire,
+    # and the seed stays unlocked for as long as it stays stopped (release Mythos A-4). Ctrl-Z
+    # (SIGTSTP) therefore locks instead of suspending. SIGTTIN/SIGTTOU are ignored so an agent
+    # started with `&` is never stopped by the kernel for touching its terminal: a write goes
+    # through, and the confirmer waits for `fg` before it reads (pyrxd.agent.confirm).
+    def _lock_on_suspend(signum, _frame):
+        daemon.lock()
+        click.echo(
+            "\nagent locked (seed zeroized): it cannot be suspended. Start it with `&` to run it in the background."
+        )
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTSTP, _lock_on_suspend)
+    for _sig in (signal.SIGTTIN, signal.SIGTTOU):
+        signal.signal(_sig, signal.SIG_IGN)
     atexit.register(daemon.lock)
 
     click.echo(f"pyrxd agent: unlocked. Serving on {sock}.")

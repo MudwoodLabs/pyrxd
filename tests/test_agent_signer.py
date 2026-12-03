@@ -314,3 +314,23 @@ def test_refuses_to_sign_a_transaction_that_spends_more_than_its_inputs() -> Non
     with pytest.raises(SignerError, match="negative fee"):
         AgentSigner(w).sign(req, confirm=lambda s: (shown.append(s), True)[1])
     assert shown == [], "must refuse before the operator is asked to confirm a money-creating spend"
+
+
+def test_payee_is_shown_as_its_address_on_the_wallets_network() -> None:
+    """Release Mythos A-2: the prompt showed a payee as raw hash160 hex, which nobody can compare
+    with the address they typed. It is the base58 address on the wallet's network now."""
+    w, req, _unsigned, _srcs = _scenario()
+    seen: list[SpendSummary] = []
+    AgentSigner(w).sign(req, confirm=lambda s: (seen.append(s), True)[1])
+    unsigned = Transaction.from_hex(bytes.fromhex(req.unsigned_tx_hex))
+    payee_pkh = unsigned.outputs[0].locking_script.serialize()[3:23]
+    expected = _address(payee_pkh, w.account_xpub().network)
+    assert [e.dest for e in seen[0].external_outputs] == [expected]
+    assert expected[0] == "1"  # mainnet wallet, mainnet address
+
+
+def _address(pkh: bytes, network) -> str:
+    from pyrxd.base58 import base58check_encode
+    from pyrxd.constants import NETWORK_ADDRESS_PREFIX_DICT
+
+    return base58check_encode(NETWORK_ADDRESS_PREFIX_DICT[network] + pkh)

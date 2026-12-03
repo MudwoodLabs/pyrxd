@@ -25,7 +25,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from ..constants import SIGHASH
+from ..base58 import base58check_encode
+from ..constants import NETWORK_ADDRESS_PREFIX_DICT, SIGHASH, Network
 from ..hash import hash256
 from ..hd.wallet import HdWallet
 from ..script.type import P2PKH
@@ -67,11 +68,17 @@ def _is_p2pkh(script: bytes) -> bool:
     return len(script) == 25 and script[:3] == b"\x76\xa9\x14" and script[23:] == b"\x88\xac"
 
 
-def _dest_of(out: TransactionOutput) -> str:
-    """Human-displayable destination for an output (best-effort, structured)."""
+def _dest_of(out: TransactionOutput, network: Network) -> str:
+    """Human-displayable destination for an output.
+
+    A P2PKH payee is shown as its address on the wallet's network, the form the person typed into
+    ``wallet send --to``. It used to be the raw hash160 in hex, which nobody can match against an
+    address by eye, so a request whose payee had been swapped on the way to the agent was approved
+    as if it were the person's own send (release Mythos A-2).
+    """
     script = out.locking_script.serialize()
     if _is_p2pkh(script):
-        return f"p2pkh:{script[3:23].hex()}"
+        return base58check_encode(NETWORK_ADDRESS_PREFIX_DICT[network] + script[3:23])
     if script[:1] == b"\x6a":
         return "op_return"
     return f"script:{script[:16].hex()}…"
@@ -183,6 +190,7 @@ class AgentSigner:
                 )
             change_indices.add(claim.output_index)
 
+        network = self._wallet.account_xpub().network
         external: list[ExternalOutput] = []
         change_total = 0
         for idx, out in enumerate(tx.outputs):
@@ -199,7 +207,7 @@ class AgentSigner:
                         f"output {idx} is neither P2PKH nor OP_RETURN; agent v1 will not sign a "
                         "transaction with an unattributable output (cannot show it for confirmation)"
                     )
-                external.append(ExternalOutput(output_index=idx, dest=_dest_of(out), amount=out.satoshis))
+                external.append(ExternalOutput(output_index=idx, dest=_dest_of(out, network), amount=out.satoshis))
 
         # All inputs are verified+bound at this point (fully-owned invariant).
         input_total = sum(int(ti.satoshis) for ti in tx.inputs)

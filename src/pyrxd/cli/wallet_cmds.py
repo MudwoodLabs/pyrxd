@@ -25,6 +25,7 @@ from ..hd.wallet import HdWallet, raise_if_reads_failed
 from ..network.redaction import redacted_url
 from ..security.errors import NetworkError, ValidationError
 from ..security.rng import secure_random_bytes
+from ..transaction.transaction import Transaction
 from ..utils import validate_address
 from ..wallet import DEFAULT_FEE_RATE
 from .config import validated_fee_rate
@@ -720,6 +721,7 @@ def _send_summary(ctx: CliContext, *, to_address: str, amount: int, fee: int, in
         for line in lines:
             click.echo(line)
         click.echo("  Approve the spend in the agent's terminal to broadcast.")
+        click.echo(f"  Approve it only if the agent shows {to_address} as the payee.")
         return True
     return confirm_action(lines, ctx=ctx, prompt_text="Broadcast this send?")
 
@@ -825,7 +827,8 @@ def _send_via_agent(
                 raise UserError(
                     "spend declined at the agent", cause=str(exc), fix="approve the spend, or send a different amount"
                 ) from exc
-            txid = await ex.broadcast(bytes.fromhex(signed.signed_tx_hex))
+            signed_raw = _signed_matches_built(signed.signed_tx_hex, built.transaction)
+            txid = await ex.broadcast(signed_raw)
             return {
                 "txid": str(txid),
                 "to": to_address,
@@ -835,6 +838,38 @@ def _send_via_agent(
             }
 
     return _run_async(ctx, _run())
+
+
+def _signed_matches_built(signed_tx_hex: str, built: Transaction) -> bytes:
+    """The agent's signed transaction, only if it is the one this command built.
+
+    Whatever answers on the agent socket returns a transaction, and ``wallet send`` used to broadcast
+    it and report "Sent <amount> to <--to>" without looking. Something that sits on the socket and
+    swaps the payee on the way to the agent got a redirected spend broadcast and reported as the
+    person's own (release Mythos A-2). Every field but the unlocking scripts must match what was built.
+    """
+    try:
+        raw = bytes.fromhex(signed_tx_hex)
+        signed = Transaction.from_hex(raw)
+    except (TypeError, ValueError):
+        signed = None
+    if signed is None or signed.serialize() != raw or _unsigned_form(signed) != _unsigned_form(built):
+        raise UserError(
+            "the agent returned a different transaction from the one this command built",
+            cause="its inputs or outputs do not match the send you asked for; it was NOT broadcast",
+            fix="lock the agent (`pyrxd agent lock`), check what is listening on its socket, then unlock again",
+        )
+    return raw
+
+
+def _unsigned_form(tx: Transaction) -> tuple:
+    """Everything a signature commits to, without the signatures themselves."""
+    return (
+        tx.version,
+        tx.locktime,
+        tuple((i.source_txid, i.source_output_index, i.sequence) for i in tx.inputs),
+        tuple((o.satoshis, o.locking_script.serialize()) for o in tx.outputs),
+    )
 
 
 def _send_in_process(

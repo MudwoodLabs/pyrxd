@@ -175,9 +175,57 @@ def test_format_spend_summary_shows_payees_and_fee() -> None:
     assert "fee" in text and "0x41" in text
 
 
-def test_tty_confirmer_auto_confirms_under_threshold() -> None:
-    # total_external (100) <= threshold (100) → approved without touching any tty.
-    assert TtyConfirmer(auto_confirm_under=100)(_summary(100)) is True
+def _no_tty(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Make every ``/dev/tty`` open fail (a detached agent) and record the attempts, so a test can
+    tell "auto-confirmed without asking" (no attempt, True) from "asked and failed closed"."""
+    attempts: list[str] = []
+
+    def _open(path, *a, **k):
+        attempts.append(path)
+        raise OSError("no controlling terminal")
+
+    monkeypatch.setattr(confirm_mod, "open", _open, raising=False)
+    return attempts
+
+
+def test_tty_confirmer_auto_confirms_under_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    # payees (100) + fee (100) = 200 <= threshold (200) → approved without touching any tty.
+    attempts = _no_tty(monkeypatch)
+    assert TtyConfirmer(auto_confirm_under=200)(_summary(100)) is True
+    assert attempts == []
+
+
+def test_auto_confirm_threshold_counts_the_fee(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Release Mythos A-1: the threshold bounded only what the payees receive, so a request paying
+    600 photons out and the rest of its inputs as fee skipped the prompt under a 1,000 threshold.
+    What leaves the wallet (payees plus fee) is what the threshold must bound."""
+    attempts = _no_tty(monkeypatch)
+    summary = SpendSummary(
+        external_outputs=(ExternalOutput(output_index=0, dest="p2pkh:deadbeef", amount=600),),
+        total_external=600,
+        change_total=0,
+        input_total=50_000_000,
+        fee=49_999_400,
+        sighash_flags=(0x41,),
+    )
+    assert TtyConfirmer(auto_confirm_under=1_000)(summary) is False
+    assert attempts == ["/dev/tty"]  # it went to the prompt (and failed closed: no terminal)
+
+
+def test_auto_confirm_threshold_counts_the_fee_of_a_self_spend(monkeypatch: pytest.MonkeyPatch) -> None:
+    # No external payee at all: the whole loss is the fee, and a large one must still be asked.
+    attempts = _no_tty(monkeypatch)
+    summary = SpendSummary(
+        external_outputs=(), total_external=0, change_total=1_000, input_total=50_000_000, fee=49_999_000
+    )
+    assert TtyConfirmer(auto_confirm_under=1_000)(summary) is False
+    assert attempts == ["/dev/tty"]
+
+
+def test_auto_confirm_threshold_is_inclusive_of_payees_plus_fee(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = _no_tty(monkeypatch)
+    assert TtyConfirmer(auto_confirm_under=199)(_summary(100)) is False  # 100 + 100 fee = 200 > 199
+    assert attempts == ["/dev/tty"]
 
 
 class _Pty:
@@ -541,6 +589,107 @@ def test_zero_threshold_does_not_auto_confirm_self_spend(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(confirm_mod, "open", _no_tty, raising=False)
     assert TtyConfirmer(auto_confirm_under=0)(_summary(0)) is False
+
+
+# ───────────── release Mythos A-4: an agent in the background of its terminal ─────────────
+
+# Runs in a fresh process: pty.fork makes the pty the session's controlling terminal (the confirmer's
+# real /dev/tty), and the confirmer runs in a grandchild put in its own process group, which is what
+# `pyrxd agent unlock &` is. The session leader optionally hands it the foreground (`fg`) after a
+# delay, then reports how the grandchild ended: 10 approved, 11 declined, 3 stopped by the kernel.
+_BACKGROUND_SCENARIO = r"""
+import os, pty, sys, time
+from pyrxd.agent import TtyConfirmer
+from pyrxd.agent.protocol import SpendSummary
+
+timeout_s, fg_after = float(sys.argv[1]), float(sys.argv[2])
+pid, fd = pty.fork()
+if pid == 0:
+    g = os.fork()
+    if g == 0:
+        os.setpgid(0, 0)
+        s = SpendSummary(external_outputs=(), total_external=0, change_total=1, input_total=2, fee=1)
+        os._exit(10 if TtyConfirmer(timeout_s=timeout_s)(s) else 11)
+    os.setpgid(g, g)
+    start = time.monotonic()
+    handed = False
+    while time.monotonic() - start < timeout_s + 8:
+        if fg_after >= 0 and not handed and time.monotonic() - start >= fg_after:
+            os.tcsetpgrp(0, g)
+            handed = True
+        done, st = os.waitpid(g, os.WNOHANG | os.WUNTRACED)
+        if done:
+            if os.WIFSTOPPED(st):
+                os.kill(g, 9)
+                os._exit(3)
+            os._exit(os.WEXITSTATUS(st))
+        time.sleep(0.05)
+    os.kill(g, 9)
+    os._exit(4)
+screen = b""
+start = time.monotonic()
+while True:
+    try:
+        done, st = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        break
+    import select
+    if done:
+        while select.select([fd], [], [], 0.2)[0]:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            screen += chunk
+        print(os.WEXITSTATUS(st), round(time.monotonic() - start, 2))
+        print(screen.decode("utf-8", "replace"))
+        break
+    if select.select([fd], [], [], 0.1)[0]:
+        try:
+            screen += os.read(fd, 65536)
+        except OSError:
+            pass
+    if fg_after >= 0 and b"run `fg`" in screen:
+        import re
+        m = re.search(rb"type ([A-Z0-9]{4}) and press Enter", screen)
+        os.write(fd, m.group(1) + b"\n")
+        time.sleep(0.2)
+"""
+
+
+def _run_background_scenario(timeout_s: float, fg_after: float) -> tuple[int, float, str]:
+    import subprocess
+    import sys
+
+    out = subprocess.run(
+        [sys.executable, "-c", _BACKGROUND_SCENARIO, str(timeout_s), str(fg_after)],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s + 20,
+        check=False,
+    )
+    first, _, screen = out.stdout.partition("\n")
+    assert first, out.stderr
+    code, elapsed = first.split()
+    return int(code), float(elapsed), screen
+
+
+def test_a_background_agent_is_not_stopped_and_declines_at_its_deadline() -> None:
+    """Started with `&` and never brought back: the confirmer used to flush the terminal's input
+    from the background, the kernel stopped it (SIGTTOU), and it stayed stopped past its deadline
+    with the seed unlocked. It must stay running and decline when the deadline passes."""
+    code, elapsed, screen = _run_background_scenario(timeout_s=1.5, fg_after=-1)
+    assert code == 11, f"exit {code} (3 = stopped by the kernel)\n{screen}"
+    assert elapsed < 1.5 + 5
+    assert "run `fg`" in screen and "no answer in time" in screen
+
+
+def test_a_background_agent_brought_to_the_foreground_can_approve() -> None:
+    # The pair of the refusal above: `fg` within the deadline, then the shown code, approves.
+    code, _elapsed, screen = _run_background_scenario(timeout_s=8.0, fg_after=0.6)
+    assert code == 10, f"exit {code}\n{screen}"
 
 
 # ──────────────────────────────── hygiene ──────────────────────────────────────

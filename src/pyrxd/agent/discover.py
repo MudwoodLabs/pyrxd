@@ -11,11 +11,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..hash import hash256
 from ..hd.bip32 import Xpub
 from ..hd.wallet import _has_token_history, refuse_unbounded_scan
-from ..network.electrumx import ElectrumXClient, script_hash_for_address
-from ..security.errors import ValidationError
+from ..network.electrumx import ElectrumXClient, UtxoRecord, script_hash_for_address
+from ..script.type import P2PKH
+from ..security.errors import NetworkError, ValidationError
 from ..security.types import Txid
+from ..transaction.transaction import Transaction
 from .watch_only import WatchOnlyUtxo
 
 #: BIP44 chains: 0 = external/receive, 1 = internal/change.
@@ -69,18 +72,45 @@ async def collect_watch_only_utxos(
                 if change == _INTERNAL_CHAIN:
                     next_change_index = index + 1
                 for utxo in await client.get_utxos(script_hash):
-                    raw = await client.get_transaction(Txid(utxo.tx_hash))
+                    raw = bytes(await client.get_transaction(Txid(utxo.tx_hash)))
                     utxos.append(
                         WatchOnlyUtxo(
                             txid=utxo.tx_hash,
                             vout=utxo.tx_pos,
-                            value=utxo.value,
+                            value=_value_from_source(utxo, raw, address),
                             change=change,
                             index=index,
-                            source_tx_hex=bytes(raw).hex(),
+                            source_tx_hex=raw.hex(),
                         )
                     )
             else:
                 consecutive_unused += 1
             index += 1
     return WatchOnlyScan(utxos=utxos, next_change_index=next_change_index)
+
+
+def _value_from_source(utxo: UtxoRecord, raw: bytes, address: str) -> int:
+    """The output's value read from its source transaction, not from the indexer's UTXO list.
+
+    The builder sizes change from this value, and the agent signs the value in the source tx. When
+    the indexer under-reported it, the difference went to the fee unseen: the CLI showed and reported
+    the indexer's fee while the signed transaction paid more (release Mythos A-3). The bytes are
+    bound to the outpoint by their hash, so they, not the list, decide the value. An indexer that
+    disagrees with them is lying or broken, and the send stops rather than pick one.
+    """
+    if hash256(raw)[::-1].hex() != utxo.tx_hash:
+        raise NetworkError(f"source transaction for {utxo.tx_hash[:16]}… does not hash to its txid; fail-closed")
+    src = Transaction.from_hex(raw)
+    if src is None or not 0 <= utxo.tx_pos < len(src.outputs):
+        raise NetworkError(f"indexer listed {utxo.tx_hash[:16]}…:{utxo.tx_pos}, which its source transaction lacks")
+    out = src.outputs[utxo.tx_pos]
+    if out.locking_script.serialize() != P2PKH().lock(address).serialize():
+        raise NetworkError(
+            f"indexer listed {utxo.tx_hash[:16]}…:{utxo.tx_pos} under {address}, but that output does not pay it"
+        )
+    if out.satoshis != utxo.value:
+        raise NetworkError(
+            f"indexer reports {utxo.value} photons for {utxo.tx_hash[:16]}…:{utxo.tx_pos}, but its source "
+            f"transaction says {out.satoshis}; refusing to size a send from a disputed value"
+        )
+    return int(out.satoshis)
