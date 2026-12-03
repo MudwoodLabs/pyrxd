@@ -213,6 +213,21 @@ class TestAgentUnlockLifecycle:
         assert "agent locked (seed zeroized)" in result.output
         daemon_cls.return_value.lock.assert_called()
 
+    @pytest.mark.parametrize(("idle", "expected"), [("60", 60.0), ("0", 300.0)])
+    def test_unlock_bounds_the_confirm_prompt_by_the_idle_window(
+        self, runner: CliRunner, tmp_path: Path, daemon_cls: MagicMock, idle: str, expected: float
+    ) -> None:
+        """An unanswered prompt must not hold the seed past the idle window, so the confirmer gets it.
+        An idle window that is not positive gets the confirmer's default instead."""
+        from pyrxd.agent.confirm import DEFAULT_CONFIRM_TIMEOUT_S
+
+        assert expected in (60.0, DEFAULT_CONFIRM_TIMEOUT_S)
+        _saved_wallet(tmp_path / "wallet.dat")
+        ctx = _ctx(tmp_path / "wallet.dat")
+        result = runner.invoke(agent_group, ["unlock", "--idle-timeout", idle], obj=ctx, input=f"{MNEMONIC}\n")
+        assert result.exit_code == 0, result.output
+        assert daemon_cls.call_args.kwargs["confirm"]._timeout_s == expected
+
     def test_unlock_empty_mnemonic_rejected(self, runner: CliRunner, tmp_path: Path, daemon_cls: MagicMock) -> None:
         _saved_wallet(tmp_path / "wallet.dat")
         ctx = _ctx(tmp_path / "wallet.dat")
