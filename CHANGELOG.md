@@ -178,9 +178,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unlocked past the idle window while a same-user request waited. It now declines after
   `timeout_s` (new keyword, default 300 seconds; `pyrxd agent unlock` passes its `--idle-timeout`),
   and refuses a non-finite, non-positive or boolean `timeout_s` with `ValueError`.
-  Anything typed before a prompt is shown is discarded, so a late or half-typed
-  answer to a declined prompt cannot answer the next one; a terminal whose input cannot be
-  discarded declines.
+  Anything typed before the prompt has been written to the terminal is discarded, so a late or
+  half-typed answer to a declined prompt cannot answer the next one; a terminal whose input cannot
+  be discarded declines. The answer is read from the descriptor up to the deadline, so `y` then
+  Ctrl-D, or a terminal left in raw mode (Enter sends a carriage return), no longer holds the
+  prompt past it.
 - **Ten hex validators refuse whitespace.** They checked a string's length and then that
   `bytes.fromhex` accepted it, but `fromhex` skips whitespace, so a 64-character string holding
   spaces passed and named a shorter value. `BtcOutpoint`, `FeeInput`, the covenant outpoint of

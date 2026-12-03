@@ -15,6 +15,7 @@ ask), confirmation FAILS CLOSED — the spend is declined, never auto-approved.
 from __future__ import annotations
 
 import math
+import os
 import select
 import termios
 import time
@@ -98,18 +99,19 @@ class TtyConfirmer:
             tty_in.close()
             return False
         try:
-            # Discard anything typed before this prompt: a late "y" meant for a prompt that already
-            # timed out, or a half-typed line, must not answer this one (re-review of the timeout).
-            _discard_typeahead(tty_in)
             tty_out.write(format_spend_summary(summary))
             tty_out.write("\n  approve? [y/N]: ")
             tty_out.flush()
-            if not _wait_readable(tty_in, self._timeout_s):
-                # Whatever is typed from here on is discarded by the next prompt's own flush above.
+            # Then discard anything typed so far: a late "y" meant for a prompt that already timed
+            # out, a half-typed line, or keys pressed while this summary was being written must not
+            # answer it. Flushed after the write, not before, so typing that races the summary is
+            # dropped too. (No tcdrain: it would wait without limit on a terminal stopped by Ctrl-S.)
+            _discard_typeahead(tty_in)
+            answer = _read_answer(tty_in, self._timeout_s)
+            if answer is None:
                 tty_out.write("\n  no answer in time: declined\n")
                 tty_out.flush()
                 return False
-            answer = tty_in.readline().strip().lower()
         except (OSError, termios.error):
             # termios.error is not an OSError: a terminal whose input cannot be flushed declines.
             return False
@@ -124,14 +126,35 @@ def _discard_typeahead(tty) -> None:
     termios.tcflush(tty.fileno(), termios.TCIFLUSH)
 
 
-def _wait_readable(tty, timeout_s: float) -> bool:
-    """Whether a line is ready on *tty* within *timeout_s*. A terminal in canonical mode becomes
-    readable only once the user presses Enter, so a ready ``readline`` does not block after this."""
+#: Longest answer read; anything longer is not "y" or "yes", so it declines without reading more.
+_MAX_ANSWER_BYTES = 64
+
+
+def _read_answer(tty, timeout_s: float) -> str | None:
+    """The answer typed on *tty*, lower-cased and stripped, or None when none arrives in *timeout_s*.
+
+    Reads the descriptor directly, never ``readline``, so the deadline holds whatever the terminal
+    hands over: ``y`` then Ctrl-D releases ``y`` with no newline, and a terminal left in raw mode
+    sends ``\\r`` and never ``\\n``; ``readline`` blocked past the deadline on both. End of input
+    (Ctrl-D on an empty line) is an empty answer, which declines.
+    """
+    fd = tty.fileno()
     deadline = time.monotonic() + timeout_s
+    buf = b""
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False
-        ready, _, _ = select.select([tty], [], [], remaining)
-        if ready:
-            return True
+            return None
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            continue
+        chunk = os.read(fd, _MAX_ANSWER_BYTES)
+        if not chunk:
+            return buf.decode("utf-8", "replace").strip().lower()
+        buf += chunk
+        for end in (b"\n", b"\r"):
+            if end in buf:
+                buf = buf.split(end, 1)[0]
+                return buf.decode("utf-8", "replace").strip().lower()
+        if len(buf) > _MAX_ANSWER_BYTES:
+            return ""

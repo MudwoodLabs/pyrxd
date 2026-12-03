@@ -10,7 +10,6 @@ unit checks — peer authorization and the idle auto-lock predicate.
 
 from __future__ import annotations
 
-import io
 import os
 import socket
 import stat
@@ -178,31 +177,14 @@ def test_tty_confirmer_auto_confirms_under_threshold() -> None:
     assert TtyConfirmer(auto_confirm_under=100)(_summary(100)) is True
 
 
-def test_tty_confirmer_reads_yes_no(monkeypatch: pytest.MonkeyPatch) -> None:
-    class _FakeTty(io.StringIO):
-        def __init__(self, answer: str) -> None:
-            super().__init__(answer)
-            self.written = ""
-
-        def write(self, s: str) -> int:  # capture prompt, count chars
-            self.written += s
-            return len(s)
-
-    for answer, expected in [("y\n", True), ("yes\n", True), ("n\n", False), ("\n", False)]:
-        fake = _FakeTty(answer)
-        # readline must return the answer; StringIO seeded with prompt-as-buffer won't,
-        # so back it with a separate read buffer.
-        fake.seek(0)
-        monkeypatch.setattr(confirm_mod, "open", lambda *_a, _f=fake, **_k: _f, raising=False)
-        monkeypatch.setattr(confirm_mod, "_wait_readable", lambda _tty, _t: True)
-        monkeypatch.setattr(confirm_mod, "_discard_typeahead", lambda _tty: None)
-        assert TtyConfirmer(auto_confirm_under=0)(_summary(120_000)) is expected
+_PTY_NAMES: dict[int, str] = {}
 
 
 def _pty_tty(monkeypatch: pytest.MonkeyPatch) -> int:
     """Point the confirmer's ``open("/dev/tty")`` at a real pseudo-terminal; return the master fd."""
     master, slave = os.openpty()
     name = os.ttyname(slave)
+    _PTY_NAMES[master] = name
     real_open = open
     monkeypatch.setattr(
         confirm_mod,
@@ -286,6 +268,80 @@ def test_a_terminal_whose_input_cannot_be_flushed_declines(monkeypatch: pytest.M
     try:
         os.write(master, b"y\n")  # an answer is waiting, but the input cannot be cleared first
         assert TtyConfirmer(auto_confirm_under=0, timeout_s=1.0)(_summary(120_000)) is False
+    finally:
+        os.close(master)
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [(b"y\n", True), (b"yes\n", True), (b"Y\n", True), (b"n\n", False), (b"\n", False), (b"yess\n", False)],
+)
+def test_tty_confirmer_reads_yes_no(monkeypatch: pytest.MonkeyPatch, typed: bytes, expected: bool) -> None:
+    master = _pty_tty(monkeypatch)
+    try:
+        threading.Timer(0.1, lambda: os.write(master, typed)).start()
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(120_000)) is expected
+    finally:
+        os.close(master)
+
+
+def test_keys_pressed_while_the_summary_is_written_do_not_answer_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A "y" that arrives before the prompt is on the terminal answers nothing the person has seen."""
+    master = _pty_tty(monkeypatch)
+    real_format = confirm_mod.format_spend_summary
+
+    def _racing_format(summary):
+        os.write(master, b"y\n")  # typed while the summary is still being produced
+        return real_format(summary)
+
+    monkeypatch.setattr(confirm_mod, "format_spend_summary", _racing_format)
+    try:
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.5)(_summary(120_000)) is False
+    finally:
+        os.close(master)
+
+
+def test_y_then_ctrl_d_does_not_hold_the_prompt_past_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ctrl-D after "y" hands over "y" with no newline; readline then blocked past the timeout,
+    holding the daemon's loop and the unlocked seed. The prompt must still decline on time."""
+    master = _pty_tty(monkeypatch)
+    try:
+        threading.Timer(0.1, lambda: os.write(master, b"y\x04")).start()
+        started = time.monotonic()
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=0.6)(_summary(120_000)) is False
+        assert time.monotonic() - started < 3.0
+    finally:
+        os.close(master)
+
+
+def test_ctrl_d_on_an_empty_line_declines_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    master = _pty_tty(monkeypatch)
+    try:
+        threading.Timer(0.1, lambda: os.write(master, b"\x04")).start()
+        started = time.monotonic()
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(120_000)) is False
+        assert time.monotonic() - started < 3.0
+    finally:
+        os.close(master)
+
+
+def test_a_raw_mode_terminal_answer_ends_at_carriage_return(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A terminal left in raw mode sends "\\r" for Enter and never "\\n"."""
+    import termios
+    import tty as tty_mod
+
+    master = _pty_tty(monkeypatch)
+    try:
+        # Put the terminal's line discipline in raw mode, as a program that crashed in raw mode leaves it.
+        fd = os.open(_PTY_NAMES[master], os.O_RDWR | os.O_NOCTTY)
+        try:
+            tty_mod.setraw(fd, termios.TCSANOW)
+        finally:
+            os.close(fd)
+        threading.Timer(0.1, lambda: os.write(master, b"y\r")).start()
+        started = time.monotonic()
+        assert TtyConfirmer(auto_confirm_under=0, timeout_s=5.0)(_summary(120_000)) is True
+        assert time.monotonic() - started < 3.0
     finally:
         os.close(master)
 
