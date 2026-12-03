@@ -1320,3 +1320,38 @@ def test_dead_listener_reads_absent_not_busy(tmp_path) -> None:
     assert sock_path.exists()
     assert AgentClient(sock_path).state() == "absent"
     assert AgentClient(sock_path).lock() is False
+
+
+def test_the_daemon_shows_payees_on_the_network_it_was_given(tmp_path) -> None:
+    # Re-review round 1: `agent unlock --network testnet` must reach the prompt's payee display.
+    from pyrxd.agent import InputToSign, SigningRequest
+    from pyrxd.constants import Network
+    from pyrxd.transaction.transaction import Transaction
+    from pyrxd.transaction.transaction_input import TransactionInput
+    from pyrxd.transaction.transaction_output import TransactionOutput
+
+    wallet = HdWallet.from_mnemonic(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+    )
+    src = Transaction()
+    src.add_output(TransactionOutput(P2PKH().lock(wallet._derive_address(0, 0)), 100_000))
+    payee = PrivateKey()
+    unsigned = Transaction()
+    unsigned.add_input(TransactionInput(source_txid=src.txid(), source_output_index=0))
+    unsigned.add_output(TransactionOutput(P2PKH().lock(payee.public_key().hash160()), 90_000))
+    req = SigningRequest(
+        unsigned_tx_hex=unsigned.serialize().hex(), inputs=(InputToSign(0, 0, 0, src.serialize().hex()),)
+    )
+    seen: list[SpendSummary] = []
+    daemon = AgentDaemon(
+        wallet,
+        socket_path=tmp_path / "agent.sock",
+        confirm=lambda s: (seen.append(s), True)[1],
+        harden=False,
+        network=Network.TESTNET,
+    )
+    try:
+        assert daemon._dispatch({"op": "sign", "request": req.to_dict()})["ok"] is True
+    finally:
+        daemon.lock()
+    assert seen[0].external_outputs[0].dest == payee.public_key().address(network=Network.TESTNET)
