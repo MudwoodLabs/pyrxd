@@ -256,6 +256,17 @@ class TestAgentUnlockLifecycle:
             on_suspend(real_signal.SIGTSTP, None)
         daemon_cls.return_value.lock.assert_called_once()
 
+    def test_unlock_shows_payees_on_its_network(self, runner: CliRunner, tmp_path: Path, daemon_cls: MagicMock) -> None:
+        # Re-review round 1: the agent showed every payee as a mainnet address, whatever --network.
+        from pyrxd.constants import Network
+
+        _saved_wallet(tmp_path / "wallet.dat")
+        ctx = _ctx(tmp_path / "wallet.dat")
+        ctx.network = "testnet"
+        result = runner.invoke(agent_group, ["unlock"], obj=ctx, input=f"{MNEMONIC}\n")
+        assert result.exit_code == 0, result.output
+        assert daemon_cls.call_args.kwargs["network"] is Network.TESTNET
+
     def test_unlock_empty_mnemonic_rejected(self, runner: CliRunner, tmp_path: Path, daemon_cls: MagicMock) -> None:
         _saved_wallet(tmp_path / "wallet.dat")
         ctx = _ctx(tmp_path / "wallet.dat")

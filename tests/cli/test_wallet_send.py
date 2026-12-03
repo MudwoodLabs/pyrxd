@@ -274,7 +274,7 @@ def test_an_honest_send_shows_the_typed_address_at_the_agent(runner: CliRunner, 
         daemon.lock()
         t.join(timeout=3)
     assert result.exit_code == 0, result.output
-    assert f"Approve it only if the agent shows {DEST}" in result.output
+    assert "lists exactly one payee: 10,000,000 photons" in result.output and DEST in result.output
     client.broadcast.assert_awaited_once()
     assert f"→  {DEST}" in shown[0]
 
@@ -331,4 +331,42 @@ def test_a_signed_reply_with_other_inputs_is_not_broadcast(runner: CliRunner, tm
         t.join(timeout=3)
     assert result.exit_code != 0, result.output
     assert "different transaction" in result.output
+    client.broadcast.assert_not_awaited()
+
+
+def test_a_proxy_that_adds_a_payee_is_visible_at_the_agent(runner: CliRunner, tmp_path: Path) -> None:
+    """Re-review round 1: a proxy that keeps the typed payee and turns the change into a second
+    payee passed the old "only if the agent shows --to" check. The agent's prompt lists the extra
+    payee, the CLI tells the person to approve only a prompt with exactly one, and if they approve
+    anyway the CLI still does not broadcast or report the altered transaction."""
+    from pyrxd.keys import PrivateKey
+
+    wallet = HdWallet.from_mnemonic(MNEMONIC)
+    client = _funded_client_for(wallet._derive_address(0, 0))
+    ctx = _ctx(tmp_path / "wallet.dat", client)
+    attacker = PrivateKey()
+
+    def swap(kind: str, frame: dict) -> dict:
+        if kind == "request" and frame.get("op") == "sign":
+            tx = Transaction.from_hex(bytes.fromhex(frame["request"]["unsigned_tx_hex"]))
+            tx.outputs[1] = TransactionOutput(P2PKH().lock(attacker.public_key().hash160()), tx.outputs[1].satoshis)
+            frame["request"]["unsigned_tx_hex"] = tx.serialize().hex()
+            frame["request"]["change_claims"] = []
+        return frame
+
+    shown: list[str] = []
+    daemon, t = _daemon_showing(wallet, tmp_path / "real.sock", shown)
+    proxy = _swapping_proxy(tmp_path / "agent.sock", tmp_path / "real.sock", swap)
+    try:
+        result = runner.invoke(wallet_group, ["send", "--to", DEST, "--amount", "10000000"], obj=ctx)
+    finally:
+        proxy.close()
+        daemon.lock()
+        t.join(timeout=3)
+    assert "exactly one payee" in result.output
+    send_lines = [line for line in shown[0].splitlines() if line.strip().startswith("send")]
+    assert len(send_lines) == 2
+    assert any(DEST in line for line in send_lines)
+    assert any(attacker.public_key().address() in line for line in send_lines)
+    assert result.exit_code != 0 and "different transaction" in result.output
     client.broadcast.assert_not_awaited()

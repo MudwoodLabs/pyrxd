@@ -29,8 +29,9 @@ signing requests on `<wallet dir>/agent.sock` (the socket sits next to the
 wallet file, so `--wallet PATH` co-locates it). Leave this terminal open — spend
 confirmations appear **here**, where you can see them. Press Ctrl-C to lock.
 Ctrl-Z locks too: a suspended agent could not auto-lock, so it does not suspend.
-To get your shell back, start it with `&` instead; a spend prompt then asks you to
-run `fg` before you type the code.
+Run the agent in a terminal (or tab) of its own and use another for your shell.
+Unlock it with the same `--network` you send with: the prompt shows each payee as
+an address on that network, so you can check it against the one you typed.
 
 Two options worth knowing:
 
@@ -102,7 +103,9 @@ automatically on the idle timeout and on Ctrl-C in the agent's terminal.
 - **You approve spends where the key is.** The confirmation prompt is on the
   agent's terminal, so a command that only talks to the agent's socket can't
   approve its own spend — a human at the agent has to. `--auto-confirm-under` is
-  the one deliberate exception, bounded by what leaves the wallet (payees plus fee).
+  the one deliberate exception. It bounds what leaves the wallet (payees plus fee)
+  per spend, not in total: a program running as you can make many small spends
+  without being asked, so keep it at 0 unless you need it.
 - **It does not defend against your own user account.** A program running as
   you can reach the agent's terminal: it can redraw the summary, read what you
   type, and, if the agent runs inside tmux, screen or an X11 terminal, read the

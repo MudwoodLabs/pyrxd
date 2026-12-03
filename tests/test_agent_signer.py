@@ -18,6 +18,7 @@ from pyrxd.agent import (
     SigningRequest,
     SpendSummary,
 )
+from pyrxd.constants import Network
 from pyrxd.hd.wallet import HdWallet
 from pyrxd.keys import PrivateKey
 from pyrxd.script.type import P2PKH
@@ -316,21 +317,38 @@ def test_refuses_to_sign_a_transaction_that_spends_more_than_its_inputs() -> Non
     assert shown == [], "must refuse before the operator is asked to confirm a money-creating spend"
 
 
-def test_payee_is_shown_as_its_address_on_the_wallets_network() -> None:
+@pytest.mark.parametrize("network", [Network.MAINNET, Network.TESTNET])
+def test_payee_is_shown_as_its_address_on_the_agents_network(network: Network) -> None:
     """Release Mythos A-2: the prompt showed a payee as raw hash160 hex, which nobody can compare
-    with the address they typed. It is the base58 address on the wallet's network now."""
-    w, req, _unsigned, _srcs = _scenario()
+    with the address they typed. It is the address on the network the agent was unlocked for, the
+    form `wallet send --to` takes there. The wallet's own key cannot say which: it is
+    mainnet-prefixed on every chain (re-review round 1), so a testnet agent showed `1…` addresses."""
+    w = _wallet()
+    payee = PrivateKey()
+    typed = payee.public_key().address(network=network)  # what the person types, derived independently
+    src = _src(w, 0, 0, 100_000)
+    unsigned = Transaction()
+    unsigned.add_input(_unsigned_input(src, 0))
+    unsigned.add_output(TransactionOutput(P2PKH().lock(payee.public_key().hash160()), 90_000))
+    req = SigningRequest(
+        unsigned_tx_hex=unsigned.serialize().hex(), inputs=(InputToSign(0, 0, 0, src.serialize().hex()),)
+    )
+    seen: list[SpendSummary] = []
+    AgentSigner(w, network=network).sign(req, confirm=lambda s: (seen.append(s), True)[1])
+    assert [e.dest for e in seen[0].external_outputs] == [typed]
+    assert (typed[0] == "1") == (network is Network.MAINNET)  # the two cases really differ
+
+
+def test_the_default_display_network_is_mainnet() -> None:
+    w = _wallet()
+    payee = PrivateKey()
+    src = _src(w, 0, 0, 100_000)
+    unsigned = Transaction()
+    unsigned.add_input(_unsigned_input(src, 0))
+    unsigned.add_output(TransactionOutput(P2PKH().lock(payee.public_key().hash160()), 90_000))
+    req = SigningRequest(
+        unsigned_tx_hex=unsigned.serialize().hex(), inputs=(InputToSign(0, 0, 0, src.serialize().hex()),)
+    )
     seen: list[SpendSummary] = []
     AgentSigner(w).sign(req, confirm=lambda s: (seen.append(s), True)[1])
-    unsigned = Transaction.from_hex(bytes.fromhex(req.unsigned_tx_hex))
-    payee_pkh = unsigned.outputs[0].locking_script.serialize()[3:23]
-    expected = _address(payee_pkh, w.account_xpub().network)
-    assert [e.dest for e in seen[0].external_outputs] == [expected]
-    assert expected[0] == "1"  # mainnet wallet, mainnet address
-
-
-def _address(pkh: bytes, network) -> str:
-    from pyrxd.base58 import base58check_encode
-    from pyrxd.constants import NETWORK_ADDRESS_PREFIX_DICT
-
-    return base58check_encode(NETWORK_ADDRESS_PREFIX_DICT[network] + pkh)
+    assert seen[0].external_outputs[0].dest == payee.public_key().address(network=Network.MAINNET)

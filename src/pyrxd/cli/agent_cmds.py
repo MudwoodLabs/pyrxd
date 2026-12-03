@@ -12,8 +12,9 @@ Three subcommands:
 
 The socket lives next to the wallet (``<wallet dir>/agent.sock``) so ``--wallet``
 co-locates it. Foreground is deliberate: a detached daemon has no terminal to
-confirm on, so non-trivial spends would fail closed. Background it with ``&`` in
-the same terminal if you want your shell back — ``/dev/tty`` still reaches you.
+confirm on, so non-trivial spends would fail closed. Run it in a terminal of its own:
+Ctrl-Z locks it rather than suspending it, and ``agent unlock &`` stops at the mnemonic
+prompt like any background job that reads its terminal.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from ..agent import AgentClient, AgentDaemon, SignerBusyError, SignerError, TtyC
 from ..agent.confirm import DEFAULT_CONFIRM_TIMEOUT_S
 from ..agent.daemon import DEFAULT_IDLE_TIMEOUT_S
 from ..agent.hygiene import harden_process
+from ..constants import Network
 from ..hd.wallet import HdWallet
 from ..security.errors import ValidationError
 from .context import CliContext
@@ -185,6 +187,7 @@ def agent_unlock(ctx: CliContext, idle_timeout: float, auto_confirm_under: int, 
         socket_path=sock,
         confirm=TtyConfirmer(auto_confirm_under=auto_confirm_under, timeout_s=_confirm_timeout(idle_timeout)),
         idle_timeout_s=idle_timeout,
+        network=Network(ctx.network),
     )
 
     # Scrub on any exit path, not just Ctrl-C (security-panel H2): SIGTERM/SIGHUP
@@ -200,14 +203,13 @@ def agent_unlock(ctx: CliContext, idle_timeout: float, auto_confirm_under: int, 
 
     # A stopped agent runs no code, so neither its idle auto-lock nor its prompt deadline can fire,
     # and the seed stays unlocked for as long as it stays stopped (release Mythos A-4). Ctrl-Z
-    # (SIGTSTP) therefore locks instead of suspending. SIGTTIN/SIGTTOU are ignored so an agent
-    # started with `&` is never stopped by the kernel for touching its terminal: a write goes
-    # through, and the confirmer waits for `fg` before it reads (pyrxd.agent.confirm).
+    # (SIGTSTP) therefore locks instead of suspending. SIGTTIN/SIGTTOU are ignored so an agent that
+    # ends up in the background anyway (stopped with SIGSTOP, then `bg`) is not stopped again by the
+    # kernel for touching its terminal: a write goes through, and the confirmer waits for `fg`
+    # before it reads (pyrxd.agent.confirm), declining at its deadline.
     def _lock_on_suspend(signum, _frame):
         daemon.lock()
-        click.echo(
-            "\nagent locked (seed zeroized): it cannot be suspended. Start it with `&` to run it in the background."
-        )
+        click.echo("\nagent locked (seed zeroized): it cannot be suspended. Run it in a terminal of its own.")
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTSTP, _lock_on_suspend)

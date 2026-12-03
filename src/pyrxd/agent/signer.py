@@ -88,8 +88,12 @@ class AgentSigner:
     """Signs transactions on behalf of an unlocked wallet, without ever
     exposing the wallet's keys."""
 
-    def __init__(self, wallet: HdWallet) -> None:
+    def __init__(self, wallet: HdWallet, *, network: Network | None = None) -> None:
+        """*network* is the one payee addresses are shown on; it must be the network the person
+        types addresses for (``pyrxd agent unlock`` passes ``--network``). The wallet cannot say:
+        its account key is mainnet-prefixed whatever chain it is used on. ``None`` means mainnet."""
         self._wallet = wallet
+        self._network = network if network is not None else Network.MAINNET
 
     def sign(self, request: SigningRequest, *, confirm: ConfirmFn) -> SignedResult:
         tx = Transaction.from_hex(_hex_bytes(request.unsigned_tx_hex, what="unsigned_tx_hex"))
@@ -190,7 +194,7 @@ class AgentSigner:
                 )
             change_indices.add(claim.output_index)
 
-        network = self._wallet.account_xpub().network
+        network = self._network
         external: list[ExternalOutput] = []
         change_total = 0
         for idx, out in enumerate(tx.outputs):

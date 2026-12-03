@@ -721,7 +721,8 @@ def _send_summary(ctx: CliContext, *, to_address: str, amount: int, fee: int, in
         for line in lines:
             click.echo(line)
         click.echo("  Approve the spend in the agent's terminal to broadcast.")
-        click.echo(f"  Approve it only if the agent shows {to_address} as the payee.")
+        click.echo(f"  Approve it only if the agent lists exactly one payee: {format_photons(amount)} to {to_address}.")
+        click.echo("  Any other payee line means the request changed on its way to the agent: decline it.")
         return True
     return confirm_action(lines, ctx=ctx, prompt_text="Broadcast this send?")
 
@@ -856,8 +857,12 @@ def _signed_matches_built(signed_tx_hex: str, built: Transaction) -> bytes:
     if signed is None or _unsigned_form(signed) != _unsigned_form(built):
         raise UserError(
             "the agent returned a different transaction from the one this command built",
-            cause="its inputs or outputs do not match the send you asked for; it was NOT broadcast",
-            fix="lock the agent (`pyrxd agent lock`), check what is listening on its socket, then unlock again",
+            cause=(
+                "its inputs or outputs do not match the send you asked for. This command did not broadcast "
+                "it, but whatever answered on the agent socket holds that signed transaction and can"
+            ),
+            fix="lock the agent now (`pyrxd agent lock`, or Ctrl-C in its terminal), check what is listening "
+            "on its socket, and check the wallet's balance",
         )
     return raw
 
