@@ -271,6 +271,17 @@ def test_y_or_anything_but_the_code_declines(monkeypatch: pytest.MonkeyPatch, ty
         pty.close()
 
 
+@pytest.mark.parametrize("typed", [b"\xff\xfe\n", "K7MQ\u00e9\n".encode()])
+def test_non_ascii_input_declines_without_raising(monkeypatch: pytest.MonkeyPatch, typed: bytes) -> None:
+    monkeypatch.setattr(confirm_mod, "_new_code", lambda: "K7MQ")
+    pty = _Pty(monkeypatch)
+    try:
+        pty.type_after_prompt(typed)
+        assert _ask() is False
+    finally:
+        pty.close()
+
+
 def test_a_wrong_code_declines(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(confirm_mod, "_new_code", lambda: "K7MQ")
     pty = _Pty(monkeypatch)

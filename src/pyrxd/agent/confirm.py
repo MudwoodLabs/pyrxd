@@ -122,7 +122,7 @@ class TtyConfirmer:
         finally:
             tty_out.close()
             tty_in.close()
-        return secrets.compare_digest(answer, code.lower())
+        return secrets.compare_digest(answer.encode(), code.lower().encode())  # str form raises on non-ASCII
 
 
 #: Letters and digits that are hard to misread for one another (no 0/O, 1/I/L).
