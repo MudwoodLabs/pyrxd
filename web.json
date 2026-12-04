@@ -155,7 +155,12 @@
       "/pyrxd/api/glyph.html": 1
     },
     "2026-12-02": {},
-    "2026-12-03": {}
+    "2026-12-03": {
+      "/pyrxd/reference/mutation-survivors/network.html": 1,
+      "/pyrxd/showcase.html": 1,
+      "/pyrxd/tutorials/": 2
+    },
+    "2026-12-04": {}
   },
   "visits": {
     "2026-11-09": {
@@ -313,6 +318,11 @@
       "/pyrxd/api/glyph.html": 1
     },
     "2026-12-02": {},
-    "2026-12-03": {}
+    "2026-12-03": {
+      "/pyrxd/reference/mutation-survivors/network.html": 1,
+      "/pyrxd/showcase.html": 1,
+      "/pyrxd/tutorials/": 2
+    },
+    "2026-12-04": {}
   }
 }
