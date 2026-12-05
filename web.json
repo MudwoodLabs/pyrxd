@@ -160,7 +160,10 @@
       "/pyrxd/showcase.html": 1,
       "/pyrxd/tutorials/": 2
     },
-    "2026-12-04": {}
+    "2026-12-04": {},
+    "2026-12-05": {
+      "/pyrxd/dmint-research-photonic-deploy.html": 1
+    }
   },
   "visits": {
     "2026-11-09": {
@@ -323,6 +326,9 @@
       "/pyrxd/showcase.html": 1,
       "/pyrxd/tutorials/": 2
     },
-    "2026-12-04": {}
+    "2026-12-04": {},
+    "2026-12-05": {
+      "/pyrxd/dmint-research-photonic-deploy.html": 1
+    }
   }
 }
