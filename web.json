@@ -176,7 +176,17 @@
       "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
       "/pyrxd/tutorials/quickstart.html": 1
     },
-    "2026-12-07": {}
+    "2026-12-07": {
+      "/pyrxd/brainstorms/2026-05-08-dmint-v1-deploy-m2-brainstorm.html": 1,
+      "/pyrxd/concepts/index.html": 1,
+      "/pyrxd/how-to/create-a-token-collection.html": 1,
+      "/pyrxd/how-to/issue-a-dmint-token.html": 1,
+      "/pyrxd/tutorials/": 1,
+      "/pyrxd/tutorials/index.html": 1,
+      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
+      "/pyrxd/tutorials/quickstart.html": 1
+    },
+    "2026-12-08": {}
   },
   "visits": {
     "2026-11-09": {
@@ -355,6 +365,16 @@
       "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
       "/pyrxd/tutorials/quickstart.html": 1
     },
-    "2026-12-07": {}
+    "2026-12-07": {
+      "/pyrxd/brainstorms/2026-05-08-dmint-v1-deploy-m2-brainstorm.html": 1,
+      "/pyrxd/concepts/index.html": 1,
+      "/pyrxd/how-to/create-a-token-collection.html": 1,
+      "/pyrxd/how-to/issue-a-dmint-token.html": 1,
+      "/pyrxd/tutorials/": 1,
+      "/pyrxd/tutorials/index.html": 1,
+      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
+      "/pyrxd/tutorials/quickstart.html": 1
+    },
+    "2026-12-08": {}
   }
 }
