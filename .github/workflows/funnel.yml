@@ -1,0 +1,127 @@
+# funnel — advisory PR-level checks (see .claude/verification-funnel.md).
+#
+# These jobs are ADVISORY: a red one is visible on the PR but blocks nothing, because none of them is a
+# required check. Making one required is a maintainer decision, and it means changing three things
+# together: branch protection, `_REQUIRED_CHECKS` in tests/test_ci_workflows_check_every_pr_base.py, and
+# the contexts list in scripts/post-public-flip.sh (that test reads the job name from here).
+#
+# The checks are the scripts in scripts/funnel/, each printing one final line `<NAME>: PASS` or
+# `<NAME>: FAIL — <reason>`:
+#   pr-checks     N5 review tier, N7 changelog or reason, N8 PR text leaks, N9 commit trailers
+#   fails-on-base N6 a `fix` PR's new test must fail on the base commit
+#   merged-tree   N10 on a push to main: the tree that landed is the tree whose checks passed
+#
+# PR title, body and head ref reach the scripts ONLY through `env:`, never through `${{ }}` inside a
+# `run:` block, so a crafted title cannot become shell. No `branches:` or `paths:` filter on the
+# pull_request trigger, so a stacked PR gets the same checks (tests/test_ci_workflows_check_every_pr_base.py).
+
+name: funnel
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  # A PR run is superseded by the next one for that PR. A push run keeps its own group per commit so
+  # none is displaced: N10 judges one specific merged commit.
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request'
+    && format('pr-{0}', github.event.pull_request.number)
+    || format('push-{0}', github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pr-checks:
+    name: funnel pr-checks
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: List the files this PR changes
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git diff --name-only "$PR_BASE...$PR_HEAD" > "$RUNNER_TEMP/changed.txt"
+          echo "changed files: $(wc -l < "$RUNNER_TEMP/changed.txt")"
+      - name: N5 review tier
+        if: ${{ !cancelled() }}
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 scripts/funnel/review_tier.py "$RUNNER_TEMP/changed.txt"
+      - name: N7 changelog or reason
+        if: ${{ !cancelled() }}
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 scripts/funnel/changelog_or_reason.py "$RUNNER_TEMP/changed.txt"
+      - name: N8 PR text leaks
+        if: ${{ !cancelled() }}
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 scripts/funnel/pr_text_leaks.py
+      - name: N9 commit trailers
+        if: ${{ !cancelled() }}
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/funnel/commit_trailers.py "$PR_BASE" "$PR_HEAD"
+
+  fails-on-base:
+    name: funnel fails-on-base
+    # An edit that changes only the PR body does not re-run the suite; a title edit does (N6 reads it).
+    if: >-
+      github.event_name == 'pull_request'
+      && (github.event.action != 'edited' || github.event.changes.title != null)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Poetry
+        # Hash-pinned via ci/poetry-pin.txt, as in ci.yml.
+        run: pip install -r ci/poetry-pin.txt --require-hashes
+      - name: Install dependencies
+        run: poetry install --sync --no-interaction
+      - name: N6 a fix PR's new test fails on base
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: poetry run python scripts/funnel/fails_on_base.py "$PR_BASE" "$PR_HEAD"
+
+  merged-tree:
+    name: funnel merged-tree
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: N10 merged tree equals the tested tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PUSH_SHA: ${{ github.sha }}
+        run: python3 scripts/funnel/merged_tree_equals_tested.py "$PUSH_SHA"
