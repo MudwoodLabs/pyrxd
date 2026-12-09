@@ -197,6 +197,7 @@ def _skip_reason(report: pytest.TestReport) -> str:
 
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    _record_checks(report)
     if not report.skipped:
         return
     if hasattr(report, "wasxfail"):
@@ -214,7 +215,191 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     _unexpected_skips.append((report.nodeid, reason))
 
 
+# ---------------------------------------------------------------------------------
+# Assertion-count floor
+#
+# A test that ran no assertion proves nothing, and reports green. Every passed test must have run at
+# least one counted check, or be pinned in tests/expected_assertionless.py (see there for the design).
+#
+# What counts as a check, all counted at runtime in the process that ran the test:
+#   * a passing bare ``assert`` in a rewritten module (``pytest_assertion_pass``; needs
+#     ``enable_assertion_pass_hook = true`` in pyproject.toml). Hypothesis tests run their body inside
+#     the call phase, so their asserts are counted too.
+#   * ``pytest.raises`` / ``pytest.warns`` (and RaisesGroup) context exits that matched,
+#   * ``unittest.TestCase.assert*`` methods and ``unittest.mock`` ``assert_*`` methods that returned.
+# NOT counted (such a test must be pinned): asserts in helper modules that pytest does not rewrite,
+# ``pytest.fail``, and anything that runs only in a fixture or subprocess.
+# The per-test count rides on ``report.user_properties``, so the xdist controller sees it.
+# ---------------------------------------------------------------------------------
+
+_CHECK_PROP = "pyrxd_checks"
+_checks = 0
+
+
+def _count_check() -> None:
+    global _checks
+    _checks += 1
+
+
+def pytest_assertion_pass(item, lineno, orig, expl) -> None:
+    _count_check()
+
+
+def _install_check_counters() -> None:
+    import functools
+    import unittest
+    import unittest.mock as um
+
+    import _pytest.raises as _raises
+    import _pytest.recwarn as _recwarn
+
+    def counted_exit(cls):
+        orig = cls.__exit__
+
+        @functools.wraps(orig)
+        def __exit__(self, *a):
+            result = orig(self, *a)
+            if result is not False:  # raised on mismatch, so reaching here means the check held
+                _count_check()
+            return result
+
+        cls.__exit__ = __exit__
+
+    counted_exit(_raises.RaisesExc)
+    counted_exit(_raises.RaisesGroup)
+    counted_exit(_recwarn.WarningsChecker)
+
+    def counted_method(cls, name):
+        orig = getattr(cls, name)
+
+        if getattr(orig, "_pyrxd_counted", False):
+            return
+
+        @functools.wraps(orig)
+        def wrapper(*a, **kw):
+            result = orig(*a, **kw)
+            _count_check()
+            return result
+
+        wrapper._pyrxd_counted = True  # type: ignore[attr-defined]
+        setattr(cls, name, wrapper)
+
+    for cls in (unittest.TestCase,):
+        for name in [n for n in dir(cls) if n.startswith("assert") and callable(getattr(cls, n))]:
+            counted_method(cls, name)
+    for name in [
+        n for n in dir(um.NonCallableMock) if n.startswith("assert") and callable(getattr(um.NonCallableMock, n))
+    ]:
+        counted_method(um.NonCallableMock, name)
+    for name in [
+        n for n in dir(um.AsyncMockMixin) if n.startswith("assert") and callable(getattr(um.AsyncMockMixin, n))
+    ]:
+        counted_method(um.AsyncMockMixin, name)
+
+
+_install_check_counters()
+
+
+@pytest.hookimpl(tryfirst=True, hookwrapper=True)
+def pytest_runtest_call(item):
+    global _checks
+    _checks = 0
+    yield
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    if call.when == "call":
+        outcome.get_result().user_properties.append((_CHECK_PROP, _checks))
+
+
+#: nodeid -> checks, for every test whose call phase passed; filled on the process that prints the summary.
+_passed_checks: dict[str, int] = {}
+_reported_nodeids: set[str] = set()
+_assertion_audit: dict = {}
+
+
+def _function_key(nodeid: str) -> str:
+    """``file::Class::func[params]`` -> ``file::Class::func`` (a pin covers every parametrization)."""
+    return nodeid.split("[", 1)[0]
+
+
+def _record_checks(report: pytest.TestReport) -> None:
+    _reported_nodeids.add(report.nodeid)
+    if report.when != "call" or not report.passed or hasattr(report, "wasxfail"):
+        return
+    for key, value in report.user_properties:
+        if key == _CHECK_PROP:
+            _passed_checks[report.nodeid] = int(value)
+            return
+    _passed_checks[report.nodeid] = -1  # a passed call with no count: the hook did not reach it
+
+
+def _is_full_run(config: pytest.Config) -> bool:
+    opt = config.option
+    args = [a.rstrip("/") for a in config.args]
+    return (
+        args in ([], ["tests"])
+        and not opt.keyword
+        and not opt.deselect
+        and opt.markexpr == "not integration"
+        and not opt.collectonly
+        and not getattr(opt, "lf", False)
+        and not getattr(opt, "failedfirst", False)
+        and not getattr(opt, "maxfail", 0)
+    )
+
+
+def _audit_assertions(session: pytest.Session, exitstatus: int) -> None:
+    from tests.expected_assertionless import EXPECTED_ASSERTIONLESS
+
+    audit = _assertion_audit
+    audit["tests"] = len(_passed_checks)
+    audit["assertions"] = sum(c for c in _passed_checks.values() if c > 0)
+    audit["unpinned"] = sorted(
+        n for n, c in _passed_checks.items() if c <= 0 and _function_key(n) not in EXPECTED_ASSERTIONLESS
+    )
+    audit["uncounted"] = sorted(n for n, c in _passed_checks.items() if c < 0)
+    zero_funcs = {_function_key(n) for n, c in _passed_checks.items() if c <= 0}
+    reported_funcs = {_function_key(n) for n in _reported_nodeids}
+    audit["full"] = _is_full_run(session.config) and exitstatus in (0, 1)
+    audit["stale_asserts"] = []
+    audit["stale_missing"] = []
+    if audit["full"]:
+        for key in sorted(EXPECTED_ASSERTIONLESS):
+            if key not in reported_funcs:
+                audit["stale_missing"].append(key)
+            elif key not in zero_funcs and any(_function_key(n) == key for n in _passed_checks):
+                audit["stale_asserts"].append(key)
+    pinned_only = all(_function_key(n) in EXPECTED_ASSERTIONLESS for n in _passed_checks)
+    audit["zero_total"] = bool(_passed_checks) and audit["assertions"] == 0 and not pinned_only
+    audit["failed"] = bool(audit["unpinned"] or audit["stale_asserts"] or audit["stale_missing"] or audit["zero_total"])
+
+
 def pytest_terminal_summary(terminalreporter, exitstatus, config) -> None:
+    write = terminalreporter.write_line
+    audit = _assertion_audit
+    if audit and not audit["failed"]:
+        write(f"ASSERTIONS-RAN: PASS ({audit['tests']} tests, {audit['assertions']} assertions)")
+    elif audit:
+        terminalreporter.section("ASSERTION FLOOR", sep="=", red=True, bold=True)
+        if audit["zero_total"]:
+            write("Tests passed but the session counted zero assertions: the counting hook is not firing.")
+            write("Check enable_assertion_pass_hook in pyproject.toml.")
+        if audit["unpinned"]:
+            write(
+                f"{len(audit['unpinned'])} test(s) passed having run no assertion, and are not in tests/expected_assertionless.py."
+            )
+            write(
+                "A test that checks nothing proves nothing. Add an assertion; pin it only if it is a deliberate smoke test."
+            )
+            for nodeid in audit["unpinned"]:
+                write(f"  {nodeid}")
+        for key in audit["stale_asserts"]:
+            write(f"  pinned test now asserts, remove its pin from tests/expected_assertionless.py: {key}")
+        for key in audit["stale_missing"]:
+            write(f"  pinned test no longer exists, remove its pin from tests/expected_assertionless.py: {key}")
     if not _unexpected_skips:
         return
     write = terminalreporter.write_line
@@ -232,5 +417,8 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config) -> None:
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
-    if _unexpected_skips:
+    if hasattr(session.config, "workerinput"):
+        return  # an xdist worker: the controller audits
+    _audit_assertions(session, exitstatus)
+    if _unexpected_skips or _assertion_audit.get("failed"):
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
