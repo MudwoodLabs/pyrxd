@@ -3,6 +3,13 @@ Thanks for sending a PR! Fill in what's relevant and delete the rest.
 Keep it short — reviewers prefer a clear "why" over a long checklist.
 -->
 
+<!-- Read by the advisory checks in scripts/funnel/ (.claude/verification-funnel.md). Keep these three lines. -->
+Review tier: <0|1|2>
+Mythos: <requested | not needed: reason>
+Changelog: <updated | none — reason>
+
+(Mythos is needed for Tier 2 only; the tier comes from `.claude/defensive-profile.md`.)
+
 ## Summary
 
 <!-- One or two sentences: what does this change and why? -->
