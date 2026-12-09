@@ -701,6 +701,9 @@ pythonpath = [
 testpaths = "tests"
 junit_family = "xunit2"
 asyncio_mode = "auto"
+# Fires pytest_assertion_pass for every passing assert in a rewritten module; tests/conftest.py counts them
+# (the assertion-count floor, see tests/expected_assertionless.py).
+enable_assertion_pass_hook = true
 markers = [
     "integration: marks as integration test",
     "notebooks: marks as notebook test",
