@@ -343,7 +343,9 @@ def _is_full_run(config: pytest.Config) -> bool:
         args in ([], ["tests"])
         and not opt.keyword
         and not opt.deselect
-        and opt.markexpr == "not integration"
+        # "" is CI's own command (`-o "addopts="` drops the marker expression; integration tests
+        # then skip through tests/expected_skips.py), "not integration" is `task test`'s.
+        and opt.markexpr in ("", "not integration")
         and not opt.collectonly
         and not getattr(opt, "lf", False)
         and not getattr(opt, "failedfirst", False)
