@@ -7,14 +7,14 @@ test, every passing bare ``assert`` (pytest's assertion-pass hook, ``enable_asse
 none of those fails the run unless it is pinned here.
 
 Pins are keyed by the test FUNCTION (``path::Class::func``, no ``[param]`` suffix), and cover every
-parametrization of it. The audit fails the run in both directions, so the list can only shrink:
+parametrization of it. The audit fails the run on:
 
 * a passed test with no counted check that is not pinned here (a new assertion-free test);
-* a pinned function that no longer exists, or whose every passed test now asserts (stale pin). These two
-  are checked only on a full run (``pytest`` over ``tests/`` with no ``-k``, ``--deselect``, ``-x`` or
+* a pinned function that no longer exists (stale pin), checked only on a full run (``pytest`` over ``tests/`` with no ``-k``, ``--deselect``, ``-x`` or
   ``-m`` other than the default or CI's empty one), so a partial run cannot raise a false alarm.
-  A CONDITIONAL or FUZZ pin is never reported as "now asserts": whether it asserts depends on the
-  examples a run draws, so those pins are removed by hand when the test is fixed.
+  A pin whose test asserted in this run is printed as a NOTE, not failed: whether a pinned test counts
+  an assert depends on the run (Hypothesis examples, whether a shared helper was rewritten, import
+  order), so remove such a pin by hand once the test itself asserts.
 
 It also fails when tests passed but the session counted zero assertions (the hook is not firing).
 

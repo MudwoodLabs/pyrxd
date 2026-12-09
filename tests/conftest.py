@@ -372,17 +372,19 @@ def _audit_assertions(session: pytest.Session, exitstatus: int) -> None:
         for key in sorted(EXPECTED_ASSERTIONLESS):
             if key not in reported_funcs:
                 audit["stale_missing"].append(key)
-            elif (
-                key not in zero_funcs
-                and any(_function_key(n) == key for n in _passed_checks)
-                # A CONDITIONAL or FUZZ pin asserts on some runs and not others (Hypothesis draws
-                # new examples each run), so "it asserted this time" is not proof the pin is stale.
-                and not EXPECTED_ASSERTIONLESS[key].startswith(("CONDITIONAL", "FUZZ"))
-            ):
+            elif key not in zero_funcs and any(_function_key(n) == key for n in _passed_checks):
                 audit["stale_asserts"].append(key)
     pinned_only = all(_function_key(n) in EXPECTED_ASSERTIONLESS for n in _passed_checks)
     audit["zero_total"] = bool(_passed_checks) and audit["assertions"] == 0 and not pinned_only
-    audit["failed"] = bool(audit["unpinned"] or audit["stale_asserts"] or audit["stale_missing"] or audit["zero_total"])
+    # "A pin now asserts" is REPORTED, not enforced. Whether a pinned test counts an assert depends on
+    # the environment, not only on the test: Hypothesis draws new examples each run; an assert in a shared
+    # helper counts only if that helper module was rewritten, which depends on import order (e.g.
+    # pytester's `assert_outcomes`, reached from tests/test_pyrxd_testing.py:283); and a test that
+    # imports other test modules runs their import-time code during its own call
+    # (tests/test_hypothesis_corpus_is_live.py:75-77). The first CI run of this audit flagged three such
+    # pins on every Python job while three local full runs did not. A deleted pinned test is still a
+    # hard failure, so the list still cannot keep entries for tests that are gone.
+    audit["failed"] = bool(audit["unpinned"] or audit["stale_missing"] or audit["zero_total"])
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config) -> None:
@@ -404,10 +406,10 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config) -> None:
             )
             for nodeid in audit["unpinned"]:
                 write(f"  {nodeid}")
-        for key in audit["stale_asserts"]:
-            write(f"  pinned test now asserts, remove its pin from tests/expected_assertionless.py: {key}")
         for key in audit["stale_missing"]:
             write(f"  pinned test no longer exists, remove its pin from tests/expected_assertionless.py: {key}")
+    for key in audit.get("stale_asserts", []):
+        write(f"NOTE (not a failure): pinned test asserted this run, review its pin: {key}")
     if not _unexpected_skips:
         return
     write = terminalreporter.write_line
