@@ -91,6 +91,9 @@ def check(base: str, head: str, repo: Path, title: str) -> int:
     if not title.strip().lower().startswith("fix"):
         print(f"{NAME}: PASS (not a fix PR)")  # an explicit not-applicable, not a silent pass
         return 0
+    # Judge against the merge base, not the base branch's tip: when main has moved since the PR
+    # branched, a two-dot diff against the tip would count main's own new tests as the PR's.
+    base = git(repo, "merge-base", base, head).strip()
     tests = [p for p in _changed(repo, base, head, "AM") if is_test_file(p)]
     if not tests:
         return finish(NAME, False, "a fix PR changed no tests/**/test_*.py file")

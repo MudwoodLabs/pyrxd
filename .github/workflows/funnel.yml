@@ -79,7 +79,10 @@ jobs:
 
   fails-on-base:
     name: funnel fails-on-base
-    if: github.event_name == 'pull_request'
+    # An edit that changes only the PR body does not re-run the suite; a title edit does (N6 reads it).
+    if: >-
+      github.event_name == 'pull_request'
+      && (github.event.action != 'edited' || github.event.changes.title != null)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
