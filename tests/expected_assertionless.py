@@ -12,7 +12,9 @@ parametrization of it. The audit fails the run in both directions, so the list c
 * a passed test with no counted check that is not pinned here (a new assertion-free test);
 * a pinned function that no longer exists, or whose every passed test now asserts (stale pin). These two
   are checked only on a full run (``pytest`` over ``tests/`` with no ``-k``, ``--deselect``, ``-x`` or
-  ``-m`` other than the default), so a partial run cannot raise a false alarm.
+  ``-m`` other than the default or CI's empty one), so a partial run cannot raise a false alarm.
+  A CONDITIONAL or FUZZ pin is never reported as "now asserts": whether it asserts depends on the
+  examples a run draws, so those pins are removed by hand when the test is fixed.
 
 It also fails when tests passed but the session counted zero assertions (the hook is not firing).
 

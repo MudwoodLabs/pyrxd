@@ -372,7 +372,13 @@ def _audit_assertions(session: pytest.Session, exitstatus: int) -> None:
         for key in sorted(EXPECTED_ASSERTIONLESS):
             if key not in reported_funcs:
                 audit["stale_missing"].append(key)
-            elif key not in zero_funcs and any(_function_key(n) == key for n in _passed_checks):
+            elif (
+                key not in zero_funcs
+                and any(_function_key(n) == key for n in _passed_checks)
+                # A CONDITIONAL or FUZZ pin asserts on some runs and not others (Hypothesis draws
+                # new examples each run), so "it asserted this time" is not proof the pin is stale.
+                and not EXPECTED_ASSERTIONLESS[key].startswith(("CONDITIONAL", "FUZZ"))
+            ):
                 audit["stale_asserts"].append(key)
     pinned_only = all(_function_key(n) in EXPECTED_ASSERTIONLESS for n in _passed_checks)
     audit["zero_total"] = bool(_passed_checks) and audit["assertions"] == 0 and not pinned_only
