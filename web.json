@@ -155,38 +155,16 @@
       "/pyrxd/api/glyph.html": 1
     },
     "2026-12-02": {},
-    "2026-12-03": {
-      "/pyrxd/reference/mutation-survivors/network.html": 1,
-      "/pyrxd/showcase.html": 1,
-      "/pyrxd/tutorials/": 2
-    },
+    "2026-12-03": {},
     "2026-12-04": {},
-    "2026-12-05": {
-      "/pyrxd/api/glyph.html": 1,
-      "/pyrxd/dmint-research-photonic-deploy.html": 1
-    },
-    "2026-12-06": {
-      "/playground.html": 1,
-      "/pyrxd/concepts/index.html": 1,
-      "/pyrxd/how-to/create-a-token-collection.html": 1,
-      "/pyrxd/how-to/issue-a-dmint-token.html": 1,
-      "/pyrxd/reference/mutation-survivors/glyphscript.html": 1,
-      "/pyrxd/tutorials/": 2,
-      "/pyrxd/tutorials/index.html": 1,
-      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
-      "/pyrxd/tutorials/quickstart.html": 1
-    },
+    "2026-12-05": {},
+    "2026-12-06": {},
     "2026-12-07": {
-      "/pyrxd/brainstorms/2026-05-08-dmint-v1-deploy-m2-brainstorm.html": 1,
-      "/pyrxd/concepts/index.html": 1,
-      "/pyrxd/how-to/create-a-token-collection.html": 1,
-      "/pyrxd/how-to/issue-a-dmint-token.html": 1,
-      "/pyrxd/tutorials/": 1,
-      "/pyrxd/tutorials/index.html": 1,
-      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
-      "/pyrxd/tutorials/quickstart.html": 1
+      "/pyrxd/brainstorms/2026-05-08-dmint-v1-deploy-m2-brainstorm.html": 10,
+      "/pyrxd/tutorials/": 10
     },
-    "2026-12-08": {}
+    "2026-12-08": {},
+    "2026-12-09": {}
   },
   "visits": {
     "2026-11-09": {
@@ -344,37 +322,15 @@
       "/pyrxd/api/glyph.html": 1
     },
     "2026-12-02": {},
-    "2026-12-03": {
-      "/pyrxd/reference/mutation-survivors/network.html": 1,
-      "/pyrxd/showcase.html": 1,
-      "/pyrxd/tutorials/": 2
-    },
+    "2026-12-03": {},
     "2026-12-04": {},
-    "2026-12-05": {
-      "/pyrxd/api/glyph.html": 1,
-      "/pyrxd/dmint-research-photonic-deploy.html": 1
-    },
-    "2026-12-06": {
-      "/playground.html": 1,
-      "/pyrxd/concepts/index.html": 1,
-      "/pyrxd/how-to/create-a-token-collection.html": 1,
-      "/pyrxd/how-to/issue-a-dmint-token.html": 1,
-      "/pyrxd/reference/mutation-survivors/glyphscript.html": 1,
-      "/pyrxd/tutorials/": 2,
-      "/pyrxd/tutorials/index.html": 1,
-      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
-      "/pyrxd/tutorials/quickstart.html": 1
-    },
+    "2026-12-05": {},
+    "2026-12-06": {},
     "2026-12-07": {
-      "/pyrxd/brainstorms/2026-05-08-dmint-v1-deploy-m2-brainstorm.html": 1,
-      "/pyrxd/concepts/index.html": 1,
-      "/pyrxd/how-to/create-a-token-collection.html": 1,
-      "/pyrxd/how-to/issue-a-dmint-token.html": 1,
-      "/pyrxd/tutorials/": 1,
-      "/pyrxd/tutorials/index.html": 1,
-      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
-      "/pyrxd/tutorials/quickstart.html": 1
+      "/pyrxd/brainstorms/2026-05-08-dmint-v1-deploy-m2-brainstorm.html": 10,
+      "/pyrxd/tutorials/": 10
     },
-    "2026-12-08": {}
+    "2026-12-08": {},
+    "2026-12-09": {}
   }
 }
