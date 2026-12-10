@@ -30,7 +30,7 @@ so the `[grind]` lines that print it were captured and never shown for a passing
 
 ## Measured baselines (this machine)
 
-Machine: Intel Core i9-14900K, 24 cores / 32 threads, SHA extensions present
+Machine: Intel desktop CPU, 24 cores / 32 threads, SHA extensions present
 (`grep -o sha_ni /proc/cpuinfo` → `sha_ni`), CPython 3.12.3 with OpenSSL 3.0.13, a desktop
 session running alongside (load average 2.3 before the first runs; the later three-run
 comparison started at 6.2, most of it this work's own earlier runs decaying). Every rate below is a

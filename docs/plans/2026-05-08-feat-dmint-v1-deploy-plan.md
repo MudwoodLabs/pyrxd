@@ -888,7 +888,7 @@ bugs found here are fixed in M2.1.
 
 ## Resource Requirements
 
-- 1 developer (eric), self-paced
+- 1 developer, self-paced
 - ~1 RXD for the manual mainnet acceptance gate (deploy commit +
   reveal fees + N×1 photon per contract; conservative budget)
 - VPS access for testmempoolaccept (existing)
