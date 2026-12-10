@@ -20,6 +20,7 @@ the actual runners. The helper's refusals are tested below with an honest case b
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -33,7 +34,7 @@ _CI = _ROOT / ".github" / "workflows" / "ci.yml"
 sys.path.insert(0, str(_ROOT / "scripts"))
 from check_test_shards import check
 
-from tests._test_shards import shard_indices
+from tests._test_shards import shard_indices, strip_xdist_group
 
 
 def _ci() -> dict[str, Any]:
@@ -195,6 +196,49 @@ def test_a_shard_that_runs_writes_what_reported_and_the_shards_cover_the_file(di
     expected = [line for line in whole.read_text(encoding="utf-8").splitlines() if line]
     assert len(expected) > n
     assert sorted(ran) == sorted(expected)
+
+
+@pytest.mark.parametrize("dist", [["-n", "2"], ["-p", "no:xdist"]], ids=["xdist", "no-xdist"])
+def test_a_shard_that_stops_early_and_green_leaves_its_unrun_tests_out(dist: list[str], tmp_path: Path) -> None:
+    """The case writing what REPORTED exists for: `pytest.exit(returncode=0)` ends the session green
+    with selected tests never run. Their ids must be missing, so the gate's union check refuses.
+    Writing what was SELECTED (the behaviour before) lists them all and this fails."""
+    (tmp_path / "stop_early.py").write_text(
+        "import pytest\n\n\n"
+        "def pytest_runtest_teardown(item):\n"
+        "    if item.config.getoption('--test-shard') and item.name.startswith('test_'):\n"
+        "        pytest.exit('stopping after one test', returncode=0)\n",
+        encoding="utf-8",
+    )
+    pytest_bin = str(Path(sys.executable).with_name("pytest"))
+    target = "tests/test_compactsize.py"
+    base = [pytest_bin, target, "-o", "addopts=", "-p", "no:cacheprovider", "-q", *dist]
+    selected, ran = tmp_path / "selected.txt", tmp_path / "ran.txt"
+    subprocess.run(
+        [*base, "--collect-only", "--test-shard", "1/1", "--test-shard-ids", str(selected)], cwd=_ROOT, check=True
+    )
+    env = {**os.environ, "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+    r = subprocess.run(
+        [*base, "-p", "stop_early", "--test-shard", "1/1", "--test-shard-ids", str(ran)], cwd=_ROOT, env=env
+    )
+    wanted = [line for line in selected.read_text(encoding="utf-8").splitlines() if line]
+    got = [line for line in ran.read_text(encoding="utf-8").splitlines() if line] if ran.exists() else []
+    assert len(wanted) > 5
+    assert len(got) < len(wanted), f"rc={r.returncode}: every selected test is listed, though the session stopped early"
+    assert set(got) < set(wanted)
+
+
+@pytest.mark.parametrize(
+    ("nodeid", "expected"),
+    [
+        ("tests/a.py::test_x@regtest", "tests/a.py::test_x"),
+        ("tests/a.py::C::test_x[p-1]@regtest", "tests/a.py::C::test_x[p-1]"),
+        ("tests/a.py::test_x[user@host]", "tests/a.py::test_x[user@host]"),
+        ("tests/a.py::test_x", "tests/a.py::test_x"),
+    ],
+)
+def test_an_xdist_group_suffix_is_stripped_and_nothing_else(nodeid: str, expected: str) -> None:
+    assert strip_xdist_group(nodeid) == expected
 
 
 @pytest.mark.parametrize("bad", ["0/3", "4/3", "3", "1/0", "a/b", "1/3/5"])

@@ -129,7 +129,8 @@ def pytest_collection_modifyitems(config, items):
 # collects the WHOLE suite and then deselects, which is what lets two things stay exact:
 #   * the gate compares the union of the ids each shard REPORTED a result for (`--test-shard-ids`)
 #     against its own unsharded collection, so a test in no shard, in two, or selected but never
-#     run (a `pytest.exit`, a crash) fails the run;
+#     reported (an early `pytest.exit(returncode=0)`, which exits green) fails the run. A crash
+#     fails the shard by its exit code instead, and its artifact is never uploaded;
 #   * the assertion audit below checks every pin in tests/expected_assertionless.py against the
 #     full collection, not just this shard's slice, so a deleted pinned test still fails.
 # Guarded by tests/test_ci_test_shards.py.
@@ -142,7 +143,12 @@ _collected_funcs: set[str] = set()
 def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup("pyrxd sharding")
     group.addoption("--test-shard", default=None, metavar="K/N", help="run only the K-th of N slices (1-based)")
-    group.addoption("--test-shard-ids", default=None, metavar="PATH", help="write the node ids this shard ran")
+    group.addoption(
+        "--test-shard-ids",
+        default=None,
+        metavar="PATH",
+        help="write the ids that reported a result (under --collect-only: the ids selected)",
+    )
 
 
 class _ShardSelection:
@@ -171,7 +177,9 @@ class _ShardSelection:
             pathlib.Path(self.ids_path).write_text("".join(f"{item.nodeid}\n" for item in selected), encoding="utf-8")
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-        self.reported.add(report.nodeid)
+        from tests._test_shards import strip_xdist_group
+
+        self.reported.add(strip_xdist_group(report.nodeid))
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
         # The controller (or the only process) has every test's reports; a worker has only its own.

@@ -23,3 +23,15 @@ def parse_shard(value: str) -> tuple[int, int]:
 def shard_indices(count: int, shard: int, shards: int) -> list[int]:
     """The positions, out of `count` collected items, that shard `shard` of `shards` runs."""
     return list(range(shard - 1, count, shards))
+
+
+_XDIST_GROUP_SUFFIX = re.compile(r"@[^/:\[\]@]+$")
+
+
+def strip_xdist_group(nodeid: str) -> str:
+    """`path::test@group` -> `path::test`. xdist's `loadgroup` appends `@<xdist_group>` to a grouped
+    item's nodeid, which the gate's collection (no xdist) never has. With pytest 9.2 and
+    pytest-xdist 3.8 the rename is a no-op (xdist sets `item._nodeid`, pytest reads `item._id`), so
+    this changes nothing today; it keeps the gate from refusing every integration test the day the
+    rename works again. A `@` inside parametrize brackets is left alone."""
+    return _XDIST_GROUP_SUFFIX.sub("", nodeid)
