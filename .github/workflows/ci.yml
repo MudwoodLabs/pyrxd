@@ -33,10 +33,11 @@ jobs:
   #
   # A shard runs `--test-shard K/N` (tests/conftest.py: item i of the collection goes to shard
   # (i mod N) + 1) and uploads two files only if every step passed: its coverage data and the ids
-  # it ran. The gate downloads its version's artifacts and fails unless (a) there are exactly N,
-  # so a failed, cancelled or skipped shard fails the gate even though `needs` is shared by all
-  # versions, (b) their ids are disjoint and their union is the gate's own collection, and
-  # (c) the combined coverage is at least 85%. tests/test_ci_test_shards.py pins this shape.
+  # of the tests that reported a result. The gate downloads its version's artifacts and fails
+  # unless (a) there are exactly N, so a failed, cancelled or skipped shard of THIS version is
+  # named, (b) their ids are disjoint and their union is the gate's own collection, (c) the
+  # combined coverage is at least 85%, and (d) every shard job of every version succeeded.
+  # tests/test_ci_test_shards.py pins this shape.
   test-shard:
     runs-on: ubuntu-latest
     strategy:
@@ -81,12 +82,14 @@ jobs:
       # through taskipy, undeclared here) and logical CPUs otherwise; the hosted runner's log
       # shows `created: 2/2 workers`. `--dist loadgroup` keeps the `integration` group on one
       # worker (tests/conftest.py); they skip here anyway. pytest-cov combines the workers'
-      # data into .coverage; no threshold here, a shard covers a third of the suite. The gate
-      # enforces 85% on the combined data. See #825.
+      # data into .coverage. `--cov-fail-under=0` because a shard covers a third of the suite:
+      # with no value pytest-cov applies `fail_under = 85` from pyproject.toml to each shard,
+      # whose slices measured 84.50-84.74% and passed only by rounding. The gate enforces 85%
+      # on the combined data. See #825.
       - name: Tests (shard ${{ matrix.shard }}) with coverage
         run: >-
           mkdir -p shard-out &&
-          poetry run pytest tests/ -o "addopts=" -n auto --dist loadgroup --cov=pyrxd --cov-report=
+          poetry run pytest tests/ -o "addopts=" -n auto --dist loadgroup --cov=pyrxd --cov-report= --cov-fail-under=0
           --tb=short --test-shard "${{ matrix.shard }}/$TEST_SHARDS"
           --test-shard-ids shard-out/ids.txt
       - name: Bandit security scan

@@ -6,9 +6,10 @@ version's shard jobs uploaded. A shard uploads `shard-<version>-<k>/{coverage,id
 every one of its steps passed, so:
 
 * a shard that failed, was cancelled or was skipped has no directory here, and this refuses;
-* the ids each shard RAN (written by its own collection, `--test-shard-ids`) must be disjoint, and
-  their union must equal this job's own collection of the same suite, written by the same code path
-  (`--test-shard 1/1`). A test in no shard, or in two, refuses.
+* the ids each shard reported a result for (`--test-shard-ids`, written at the end of its session)
+  must be disjoint, and their union must equal this job's own collection of the same suite
+  (`--collect-only --test-shard 1/1`, written by the same option). A test in no shard, in two, or
+  selected but never reported, refuses.
 
 Usage::
 
@@ -30,7 +31,7 @@ def read_ids(path: Path) -> list[str]:
 
 
 def collect_suite(out: Path) -> list[str]:
-    """Collect the suite the way a shard does, through the same `--test-shard-ids` writer."""
+    """Collect the suite the way a shard does, with the shard option (as one shard of one)."""
     # The console script, as CI runs it: `python -m pytest` would also put the cwd on sys.path.
     cmd = [
         str(Path(sys.executable).with_name("pytest")),

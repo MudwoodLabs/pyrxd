@@ -127,8 +127,9 @@ def pytest_collection_modifyitems(config, items):
 # named `test (<version>)`, that combines their coverage. Item i goes to shard (i mod N) + 1, in
 # collection order, so the parametrizations of one slow test land in different shards. Every shard
 # collects the WHOLE suite and then deselects, which is what lets two things stay exact:
-#   * the gate compares the union of the ids each shard ran (`--test-shard-ids`) against its own
-#     unsharded collection, so a test in no shard, or in two, fails the run;
+#   * the gate compares the union of the ids each shard REPORTED a result for (`--test-shard-ids`)
+#     against its own unsharded collection, so a test in no shard, in two, or selected but never
+#     run (a `pytest.exit`, a crash) fails the run;
 #   * the assertion audit below checks every pin in tests/expected_assertionless.py against the
 #     full collection, not just this shard's slice, so a deleted pinned test still fails.
 # Guarded by tests/test_ci_test_shards.py.
@@ -147,6 +148,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 class _ShardSelection:
     def __init__(self, shard: int, shards: int, ids_path: str | None) -> None:
         self.shard, self.shards, self.ids_path = shard, shards, ids_path
+        self.reported: set[str] = set()
 
     # trylast: slice the final list, after every other plugin has deselected or reordered.
     @pytest.hookimpl(trylast=True)
@@ -163,9 +165,18 @@ class _ShardSelection:
         selected = [item for i, item in enumerate(items) if i in keep]
         config.hook.pytest_deselected(items=[item for i, item in enumerate(items) if i not in keep])
         items[:] = selected
-        # Every xdist worker collects the same list (xdist refuses to run otherwise); one writes it.
-        if self.ids_path and (worker is None or worker["workerid"] == "gw0"):
+        # Under --collect-only nothing runs, so the ids are what was selected (the gate's reference
+        # collection is written this way). Otherwise pytest_sessionfinish writes what REPORTED.
+        if self.ids_path and config.option.collectonly and worker is None:
             pathlib.Path(self.ids_path).write_text("".join(f"{item.nodeid}\n" for item in selected), encoding="utf-8")
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        self.reported.add(report.nodeid)
+
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        # The controller (or the only process) has every test's reports; a worker has only its own.
+        if self.ids_path and not session.config.option.collectonly and not hasattr(session.config, "workerinput"):
+            pathlib.Path(self.ids_path).write_text("".join(f"{n}\n" for n in sorted(self.reported)), encoding="utf-8")
 
 
 def pytest_configure(config: pytest.Config) -> None:

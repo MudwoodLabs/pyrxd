@@ -121,13 +121,16 @@ def test_a_shard_uploads_its_results_only_when_every_step_passed() -> None:
 
 def test_the_coverage_gates_are_kept() -> None:
     """85% moved from each job to the gate, over the combined data; 100% for pyrxd.security stays
-    once per version. A shard covers a slice, so a threshold on one would refuse honest work."""
+    once per version. A shard covers a slice, so a threshold on one would refuse honest work, and
+    leaving the option out is not enough: pytest-cov then applies `fail_under = 85` from
+    pyproject.toml to the shard (its slices measured 84.50-84.74%, passing only by rounding)."""
     combined = _step("test", "Combined coverage")["run"]
     assert "coverage combine shards/*/coverage" in combined
     assert "coverage report --fail-under=85" in combined
     security = _step("test-shard", "Security module coverage")
     assert "--cov=pyrxd.security --cov-fail-under=100" in security["run"]
-    assert "--cov-fail-under" not in _step("test-shard", "Tests (shard")["run"]
+    shard_run = _step("test-shard", "Tests (shard")["run"]
+    assert shard_run.count("--cov-fail-under") == 1 and "--cov-fail-under=0" in shard_run
 
 
 @pytest.mark.parametrize(
@@ -170,6 +173,28 @@ def test_the_shard_option_partitions_a_real_collection(tmp_path: Path) -> None:
     union = [i for part in parts for i in part]
     assert len(union) == len(set(union)), "a test is in more than one shard"
     assert set(union) == set(whole)
+
+
+@pytest.mark.parametrize("dist", [["-n", "2"], ["-p", "no:xdist"]], ids=["xdist", "no-xdist"])
+def test_a_shard_that_runs_writes_what_reported_and_the_shards_cover_the_file(dist: list[str], tmp_path: Path) -> None:
+    """Outside --collect-only the ids are the tests that REPORTED, written at session end by the
+    controller (or the only process), so a test that was selected but never ran is missing."""
+    pytest_bin = str(Path(sys.executable).with_name("pytest"))
+    target = "tests/test_compactsize.py"
+    base = [pytest_bin, target, "-o", "addopts=", "-p", "no:cacheprovider", "-q", *dist]
+    n = _shards()
+    whole = tmp_path / "all.txt"
+    subprocess.run(
+        [*base, "--collect-only", "--test-shard", "1/1", "--test-shard-ids", str(whole)], cwd=_ROOT, check=True
+    )
+    ran: list[str] = []
+    for k in range(1, n + 1):
+        ids = tmp_path / f"{k}.txt"
+        subprocess.run([*base, "--test-shard", f"{k}/{n}", "--test-shard-ids", str(ids)], cwd=_ROOT, check=True)
+        ran += [line for line in ids.read_text(encoding="utf-8").splitlines() if line]
+    expected = [line for line in whole.read_text(encoding="utf-8").splitlines() if line]
+    assert len(expected) > n
+    assert sorted(ran) == sorted(expected)
 
 
 @pytest.mark.parametrize("bad", ["0/3", "4/3", "3", "1/0", "a/b", "1/3/5"])
