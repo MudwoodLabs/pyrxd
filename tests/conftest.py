@@ -129,8 +129,9 @@ def pytest_collection_modifyitems(config, items):
 # collects the WHOLE suite and then deselects, which is what lets two things stay exact:
 #   * the gate compares the union of the ids each shard REPORTED a result for (`--test-shard-ids`)
 #     against its own unsharded collection, so a test in no shard, in two, or selected but never
-#     reported (an early `pytest.exit(returncode=0)`, which exits green) fails the run. A crash
-#     fails the shard by its exit code instead, and its artifact is never uploaded;
+#     reported fails the run. That is defence in depth: in CI's xdist runs every early stop seen
+#     so far also exits non-zero, and a non-zero shard never uploads. Without xdist a
+#     `pytest.exit(returncode=0)` exits green with tests unrun, and only this check sees it;
 #   * the assertion audit below checks every pin in tests/expected_assertionless.py against the
 #     full collection, not just this shard's slice, so a deleted pinned test still fails.
 # Guarded by tests/test_ci_test_shards.py.

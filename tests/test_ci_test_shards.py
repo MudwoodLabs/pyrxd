@@ -200,9 +200,11 @@ def test_a_shard_that_runs_writes_what_reported_and_the_shards_cover_the_file(di
 
 @pytest.mark.parametrize("dist", [["-n", "2"], ["-p", "no:xdist"]], ids=["xdist", "no-xdist"])
 def test_a_shard_that_stops_early_and_green_leaves_its_unrun_tests_out(dist: list[str], tmp_path: Path) -> None:
-    """The case writing what REPORTED exists for: `pytest.exit(returncode=0)` ends the session green
-    with selected tests never run. Their ids must be missing, so the gate's union check refuses.
-    Writing what was SELECTED (the behaviour before) lists them all and this fails."""
+    """The case writing what REPORTED exists for: a selected test that never reports. Without
+    xdist, `pytest.exit(returncode=0)` ends the session GREEN with tests unrun; under xdist the
+    same stop crashes the controller (rc 3), which the shard's exit code already catches. Either
+    way the unrun ids must be missing. Writing what was SELECTED (the behaviour before) lists
+    them all, and this fails for both."""
     (tmp_path / "stop_early.py").write_text(
         "import pytest\n\n\n"
         "def pytest_runtest_teardown(item):\n"
@@ -217,7 +219,8 @@ def test_a_shard_that_stops_early_and_green_leaves_its_unrun_tests_out(dist: lis
     subprocess.run(
         [*base, "--collect-only", "--test-shard", "1/1", "--test-shard-ids", str(selected)], cwd=_ROOT, check=True
     )
-    env = {**os.environ, "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+    # No trailing separator when PYTHONPATH is unset: an empty entry would put the cwd on sys.path.
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(tmp_path), os.environ.get("PYTHONPATH")]))}
     r = subprocess.run(
         [*base, "-p", "stop_early", "--test-shard", "1/1", "--test-shard-ids", str(ran)], cwd=_ROOT, env=env
     )
