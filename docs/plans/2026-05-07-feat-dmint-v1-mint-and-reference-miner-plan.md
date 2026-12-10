@@ -458,7 +458,7 @@ caller exists.
 
 **ESTIMATED**: pure-Python sha256d via `hashlib` runs at roughly
 1–2 million hashes/sec on a modern CPU core (measured ≈1.75M h/s on
-i9-14900K by performance-oracle review; not yet measured on the
+a desktop CPU by performance-oracle review; not yet measured on the
 project test machine). At RBG's target `0x00da740da740da74` (~2^34
 expected attempts), one mainnet claim is on the order of single-digit
 hours single-threaded, not days. The "slow but correct" framing still

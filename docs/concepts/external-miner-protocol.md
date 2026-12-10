@@ -263,7 +263,7 @@ will ship inside the wheel as `pyrxd.contrib.miner`, invokable as
 script). It will be the same `hashlib.sha256` primitive as the
 verifier — same source of truth, no silent-divergence risk — driven
 by a `multiprocessing` worker pool. Measured throughput on a 32-core
-i9-14900K during the project's first mainnet mint was ~28 Mh/s
+desktop CPU during the project's first mainnet mint was ~28 Mh/s
 aggregate, sweeping the full V1 nonce space in ≤ 2.5 minutes. The
 full design lives at
 [`docs/plans/2026-05-11-ship-parallel-miner-plan.md`](../plans/2026-05-11-ship-parallel-miner-plan.md).
