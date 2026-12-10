@@ -21,8 +21,24 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # The number of shard jobs per Python version: `test-shard`'s `shard` axis must list 1..this.
+  TEST_SHARDS: 3
+
 jobs:
-  test:
+  # The suite runs as TEST_SHARDS shard jobs per Python version, and `test (<version>)` (the job
+  # branch protection requires) is the gate that combines them. Before this, one job per version
+  # spent nearly all of its time in one pytest step: 988-1996 s of it, against 59-98 s for all
+  # the other steps together, in the nine jobs of three green runs on 2026-12-09.
+  #
+  # A shard runs `--test-shard K/N` (tests/conftest.py: item i of the collection goes to shard
+  # (i mod N) + 1) and uploads two files only if every step passed: its coverage data and the ids
+  # of the tests that reported a result. The gate downloads its version's artifacts and fails
+  # unless (a) there are exactly N, so a failed, cancelled or skipped shard of THIS version is
+  # named, (b) their ids are disjoint and their union is the gate's own collection, (c) the
+  # combined coverage is at least 85%, and (d) every shard job of every version succeeded.
+  # tests/test_ci_test_shards.py pins this shape.
+  test-shard:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -33,6 +49,8 @@ jobs:
         # runners now wait on a deterministic condition (_drain_until) instead of a fixed
         # number of sleep(0) yields.
         python-version: ["3.10", "3.11", "3.12"]
+        # 1..TEST_SHARDS (the workflow-level env above); tests/test_ci_test_shards.py checks it.
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -55,30 +73,97 @@ jobs:
         run: pip install -r ci/poetry-pin.txt --require-hashes
       - name: Install dependencies
         run: poetry install --sync --no-interaction
-      # The full-suite coverage run below is the canonical pass/fail gate. A
-      # separate non-coverage `pytest tests/` run was redundant (same tests) and
-      # re-ran the slowest tests a second time, so it was dropped.
+      # The once-per-version checks run in shard 1, beside the other shards rather than after
+      # them in the gate, so they add nothing to the run's wall time.
       - name: Security module coverage (must be 100%)
+        if: matrix.shard == 1
         run: poetry run pytest tests/security/ -o "addopts=" --cov=pyrxd.security --cov-fail-under=100
       # `-n auto` (pytest-xdist) counts physical cores when psutil is importable (it arrives
       # through taskipy, undeclared here) and logical CPUs otherwise; the hosted runner's log
       # shows `created: 2/2 workers`. `--dist loadgroup` keeps the `integration` group on one
-      # worker (tests/conftest.py); they skip here anyway. pytest-cov combines the
-      # workers' data, so the 85% gate reads the same total. Before it, this step was ~93%
-      # of the job (14m58s of 16m04s on 3.12, main @ 9b8459c). See #825.
-      - name: Tests + overall coverage (must be 85%)
-        run: poetry run pytest tests/ -o "addopts=" -n auto --dist loadgroup --cov=pyrxd --cov-fail-under=85 --tb=short
+      # worker (tests/conftest.py); they skip here anyway. pytest-cov combines the workers'
+      # data into .coverage. `--cov-fail-under=0` because a shard covers a third of the suite:
+      # with no value pytest-cov applies `fail_under = 85` from pyproject.toml to each shard,
+      # whose slices measured 84.50-84.74% and passed only by rounding. The gate enforces 85%
+      # on the combined data. See #825.
+      - name: Tests (shard ${{ matrix.shard }}) with coverage
+        run: >-
+          mkdir -p shard-out &&
+          poetry run pytest tests/ -o "addopts=" -n auto --dist loadgroup --cov=pyrxd --cov-report= --cov-fail-under=0
+          --tb=short --test-shard "${{ matrix.shard }}/$TEST_SHARDS"
+          --test-shard-ids shard-out/ids.txt
       - name: Bandit security scan
+        if: matrix.shard == 1
         run: poetry run bandit -r src/ -c pyproject.toml
       - name: Type check
+        if: matrix.shard == 1
         run: poetry run task typecheck
       # check-manifest is already installed (it's a `test`-group dependency
       # `poetry install --sync` above pulled in) and diffs git-tracked files
       # against a built sdist -- run once, not once per Python version, since
       # the sdist's file *list* doesn't depend on the interpreter.
       - name: check-manifest (sdist matches tracked files)
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' && matrix.shard == 1
         run: poetry run check-manifest
+      - name: Stage coverage data
+        run: mv .coverage shard-out/coverage
+      # Uploaded only when every step above passed (the default `success()`): the gate counts
+      # these artifacts, so a missing one IS the failure signal.
+      - name: Upload shard results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shard-${{ matrix.python-version }}-${{ matrix.shard }}
+          path: shard-out/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  test:
+    needs: test-shard
+    # always(): run (and fail) even when a shard failed or was cancelled. Without it a failed
+    # shard SKIPS the gate, and a skipped required check is not a red one.
+    if: always()
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Cache Poetry packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/pypoetry
+          key: poetry-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('poetry.lock') }}
+          restore-keys: |
+            poetry-${{ runner.os }}-py${{ matrix.python-version }}-
+      - name: Install Poetry
+        run: pip install -r ci/poetry-pin.txt --require-hashes
+      - name: Install dependencies
+        run: poetry install --sync --no-interaction
+      - name: Download this version's shard results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: shard-${{ matrix.python-version }}-*
+          path: shards/
+      - name: Every shard passed, and together they ran the whole suite exactly once
+        run: >-
+          poetry run python scripts/check_test_shards.py shards/ --shards "$TEST_SHARDS"
+          --python-version "${{ matrix.python-version }}"
+      - name: Combined coverage (must be 85%)
+        run: |
+          poetry run coverage combine shards/*/coverage
+          poetry run coverage report --fail-under=85
+      # The artifact count above is per version; `needs` is the result of ALL shards. This also
+      # fails when a re-run left an earlier attempt's artifact behind for a shard that now fails.
+      - name: Every shard job of every version succeeded
+        if: needs.test-shard.result != 'success'
+        run: |
+          echo "::error::test-shard finished as '${{ needs.test-shard.result }}': a shard failed or was cancelled (see each version's gate)"
+          exit 1
 
   # The `quickstart` job that used to live here — build the regtest image, run the
   # Tier-1 North Star, then `-m integration` on exactly two files — moved to
