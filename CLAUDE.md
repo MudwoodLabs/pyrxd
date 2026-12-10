@@ -2,6 +2,28 @@
 
 This repo is public and published to PyPI. Each rule below exists because the opposite shipped a defect or a check that proved nothing. Where this file and `CONTRIBUTING.md` disagree, the files named here (`pyproject.toml`, `.github/workflows/`) are the source of truth.
 
+## Standing rules: proof before "fixed", cheapest model that fits, fhc routing (Eric)
+These rules apply to every session and every subagent in this repo. They come before any habit of reporting work as done.
+
+### 1. A "fixed" claim needs verification-funnel proof
+Never write that a bug, finding or review item is fixed, resolved, closed or verified unless you ran all of these, in this session or in a worker run whose output you checked yourself:
+1. Fails on base, passes with fix. Run the reproducing test on the base commit and on the fix. Quote the exact command and the end of its output for both runs.
+2. Planted defect. For every new test, break the code it guards (revert the fix or plant the bug), show that the test fails, then restore the code. Quote the command and the output. Commit before planting; restore with the inverse edit or by `git status --porcelain` / diff content, never a summary line.
+3. Clean tree. `git status --porcelain` is empty afterwards, so nothing planted is left behind. Quote it.
+4. One verdict line per item: `ITEM: PASS`, or `ITEM: FAIL` / `ITEM: not measured` with the reason.
+Anything you did not run is "not measured". "CI is green", "should work" and "looks right" never count as "fixed".
+For a PR verdict, use the `change-verdict` skill (fresh read-only session, rubric R1-R7, one PASS/FAIL). If that skill is not available in this session, say so. Do not write your own verdict in its place.
+Funnel map for this repo: `.claude/verification-funnel.md`
+
+### 2. Use the cheapest model that fits
+- Mechanical work (scripts, tests, small fixes, searches): Haiku or Sonnet workers, each in its own git worktree, with a tight brief that gives the goal, the files, what is ruled out and when it is done.
+- Opus: design, review of worker commits before they are pushed, and Layer 2 verdicts.
+- Mythos: only after Eric says go in this conversation, and only after you state the expected cost. Effort medium or high; xhigh needs his specific OK.
+- When you report, say which model did each piece.
+
+### 3. Delegable work goes through fhc-delegate (on the i9)
+On the i9, send every delegable piece of work through the global fhc-delegate skill and let its arm.sh pick fhc or stock (mode from FHC_DELEGATE_MODE or ~/.config/fhc-delegate/mode, default random). Never pick the arm yourself unless Eric says so for that task. End each report with the skill's "Ran on:" line, which names the arm, mode and model.
+
 ## How we work
 
 - Default branch `main`. One branch per change, cut from `origin/main`. Push with an explicit refspec (`git push origin HEAD:refs/heads/<branch>`).
