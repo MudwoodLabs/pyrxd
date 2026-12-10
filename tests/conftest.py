@@ -120,6 +120,67 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.xdist_group("regtest"))
 
 
+# ---------------------------------------------------------------------------------
+# Sharding: `--test-shard K/N` runs the K-th of N slices of whatever was collected.
+#
+# CI (.github/workflows/ci.yml) runs the suite as N shard jobs per Python version and a gate job,
+# named `test (<version>)`, that combines their coverage. Item i goes to shard (i mod N) + 1, in
+# collection order, so the parametrizations of one slow test land in different shards. Every shard
+# collects the WHOLE suite and then deselects, which is what lets two things stay exact:
+#   * the gate compares the union of the ids each shard ran (`--test-shard-ids`) against its own
+#     unsharded collection, so a test in no shard, or in two, fails the run;
+#   * the assertion audit below checks every pin in tests/expected_assertionless.py against the
+#     full collection, not just this shard's slice, so a deleted pinned test still fails.
+# Guarded by tests/test_ci_test_shards.py.
+# ---------------------------------------------------------------------------------
+
+#: function keys of every collected test, before the shard deselected any; filled on the controller.
+_collected_funcs: set[str] = set()
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    group = parser.getgroup("pyrxd sharding")
+    group.addoption("--test-shard", default=None, metavar="K/N", help="run only the K-th of N slices (1-based)")
+    group.addoption("--test-shard-ids", default=None, metavar="PATH", help="write the node ids this shard ran")
+
+
+class _ShardSelection:
+    def __init__(self, shard: int, shards: int, ids_path: str | None) -> None:
+        self.shard, self.shards, self.ids_path = shard, shards, ids_path
+
+    # trylast: slice the final list, after every other plugin has deselected or reordered.
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, config: pytest.Config, items: list[pytest.Item]) -> None:
+        funcs = sorted({_function_key(item.nodeid) for item in items})
+        worker = getattr(config, "workerinput", None)
+        if worker is None:
+            _collected_funcs.update(funcs)
+        else:
+            config.workeroutput["pyrxd_collected_funcs"] = funcs  # type: ignore[attr-defined]
+        from tests._test_shards import shard_indices
+
+        keep = set(shard_indices(len(items), self.shard, self.shards))
+        selected = [item for i, item in enumerate(items) if i in keep]
+        config.hook.pytest_deselected(items=[item for i, item in enumerate(items) if i not in keep])
+        items[:] = selected
+        # Every xdist worker collects the same list (xdist refuses to run otherwise); one writes it.
+        if self.ids_path and (worker is None or worker["workerid"] == "gw0"):
+            pathlib.Path(self.ids_path).write_text("".join(f"{item.nodeid}\n" for item in selected), encoding="utf-8")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    value = config.getoption("--test-shard")
+    if value is not None:
+        from tests._test_shards import parse_shard
+
+        config.pluginmanager.register(_ShardSelection(*parse_shard(value), config.getoption("--test-shard-ids")))
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error) -> None:
+    _collected_funcs.update(getattr(node, "workeroutput", {}).get("pyrxd_collected_funcs", ()))
+
+
 @pytest.fixture
 def unit_test_mocks(monkeypatch: None):
     """Include Mocks here to execute all commands offline and fast."""
@@ -365,6 +426,10 @@ def _audit_assertions(session: pytest.Session, exitstatus: int) -> None:
     audit["uncounted"] = sorted(n for n, c in _passed_checks.items() if c < 0)
     zero_funcs = {_function_key(n) for n, c in _passed_checks.items() if c <= 0}
     reported_funcs = {_function_key(n) for n in _reported_nodeids}
+    if session.config.getoption("--test-shard") is not None:
+        # A shard reports only its slice, so a pin is stale only if the WHOLE collection lacks it.
+        # An empty set (the collection never reached the controller) flags every pin: fails closed.
+        reported_funcs = set(_collected_funcs)
     audit["full"] = _is_full_run(session.config) and exitstatus in (0, 1)
     audit["stale_asserts"] = []
     audit["stale_missing"] = []
