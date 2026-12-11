@@ -109,9 +109,10 @@ def pytest_collection_modifyitems(config, items):
     This marks nothing new (see the note above). It is meant to keep the regtest tests on one
     worker under ``--dist loadgroup``, but with pytest 9.2 and pytest-xdist 3.8 the group is lost:
     xdist renames ``item._nodeid`` and pytest 9.2 reads ``item._id``, so every grouped test is
-    spread as under ``load``. Even a static ``xdist_group`` mark is spread. What protects the
-    node-backed suites is ``pytest_configure`` below, which refuses ``-n`` while one of their opt-ins
-    is set (tests/_node_optins.py). Without xdist nothing is marked (the marker would be unknown).
+    spread as under ``load``. Even a static ``xdist_group`` mark is spread. The node-backed suites
+    do not rely on it: each worker names its own containers (tests/_xdist_names.py), and
+    ``pytest_configure`` below refuses ``-n`` for the one kind that cannot, a suite bound to a node it
+    did not start (tests/_node_optins.py). Without xdist nothing is marked (the marker would be unknown).
     ``tryfirst``: xdist registers its own hook later, so without it xdist reads the groups before
     this adds them."""
     if not config.pluginmanager.hasplugin("xdist"):
@@ -190,18 +191,27 @@ class _ShardSelection:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    # The node-backed suites share fixed container names across modules, and nothing keeps them
-    # on one xdist worker (see pytest_collection_modifyitems). Refuse before any worker starts.
-    # Both of xdist's ways to start workers: `-n N` and `--tx` specs (which run without `-n`).
+    # The node-backed suites name their node per worker (tests/_xdist_names.py), but a module's tests
+    # share that node and some read what an earlier test left behind, so a module must stay on one
+    # worker: `--dist loadfile` or `loadscope`. `load`, and `loadgroup` (which groups nothing with
+    # pytest 9.2, see pytest_collection_modifyitems), spread it. A suite bound to a node it did not
+    # start (XDIST_SERIAL_ONLY) shares that chain with every worker and cannot run under -n at all.
+    # Refuse before any worker starts, for both of xdist's ways to start workers: `-n N` and `--tx`
+    # specs (which run without `-n`).
     parallel = getattr(config.option, "numprocesses", None) or getattr(config.option, "tx", None)
     if parallel and not hasattr(config, "workerinput"):
-        from tests._node_optins import optins_set_in
+        from tests._node_optins import optins_set_in, serial_only_optins_set_in
 
-        if optin := optins_set_in(os.environ):
+        if optin := serial_only_optins_set_in(os.environ):
             raise pytest.UsageError(
-                f"{', '.join(optin)} set with -n/--tx: the node-backed suites share fixed container names "
-                "and would remove each other's node on parallel workers. Run them without -n "
-                "(`task test-regtest`) or unset the variable."
+                f"{', '.join(optin)} set with -n/--tx: that suite binds to one node it did not start, "
+                "which parallel workers would share. Run it without -n or unset the variable."
+            )
+        dist = getattr(config.option, "dist", "no")
+        if (optin := optins_set_in(os.environ)) and dist not in ("loadfile", "loadscope"):
+            raise pytest.UsageError(
+                f"{', '.join(optin)} set with -n/--tx and --dist {dist}: a node-backed module's tests share "
+                "state and must stay on one worker. Add --dist loadfile."
             )
     value = config.getoption("--test-shard")
     if value is not None:
