@@ -188,7 +188,12 @@
       "/pyrxd/solutions/logic-errors/funding-utxo-byte-scan-dos.html": 1
     },
     "2026-12-09": {},
-    "2026-12-10": {}
+    "2026-12-10": {
+      "/pyrxd/": 1,
+      "/pyrxd/reference/mutation-survivors/network.html": 1,
+      "/pyrxd/tutorials/index.html": 1
+    },
+    "2026-12-11": {}
   },
   "visits": {
     "2026-11-09": {
@@ -379,6 +384,11 @@
       "/pyrxd/solutions/logic-errors/funding-utxo-byte-scan-dos.html": 1
     },
     "2026-12-09": {},
-    "2026-12-10": {}
+    "2026-12-10": {
+      "/pyrxd/": 1,
+      "/pyrxd/reference/mutation-survivors/network.html": 1,
+      "/pyrxd/tutorials/index.html": 1
+    },
+    "2026-12-11": {}
   }
 }
