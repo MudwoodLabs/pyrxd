@@ -80,8 +80,9 @@ jobs:
         run: poetry run pytest tests/security/ -o "addopts=" --cov=pyrxd.security --cov-fail-under=100
       # `-n auto` (pytest-xdist) counts physical cores when psutil is importable (it arrives
       # through taskipy, undeclared here) and logical CPUs otherwise; the hosted runner's log
-      # shows `created: 2/2 workers`. `--dist loadgroup` keeps the `integration` group on one
-      # worker (tests/conftest.py); they skip here anyway. pytest-cov combines the workers'
+      # shows `created: 2/2 workers` (4 logical CPUs, 2 cores). `--dist loadgroup` groups nothing
+      # with pytest 9.2 (tests/conftest.py); the node-backed tests skip here, as no opt-in is set,
+      # and tests/conftest.py refuses `-n` when one is. pytest-cov combines the workers'
       # data into .coverage. `--cov-fail-under=0` because a shard covers a third of the suite:
       # with no value pytest-cov applies `fail_under = 85` from pyproject.toml to each shard,
       # whose slices measured 84.50-84.74% and passed only by rounding. The gate enforces 85%
