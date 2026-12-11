@@ -383,8 +383,9 @@ typecheck = """mypy \
   scripts/radiant_mainnet_chainio.py \
   scripts/_dust_swap_shared.py"""
 coverage-security = 'pytest tests/security/ -o "addopts=" --cov=pyrxd.security --cov-fail-under=100'
-# `--dist loadgroup`: tests/conftest.py puts every `integration` test in one group, so the
-# regtest tests run on one worker, one at a time. They share fixed container names across modules.
+# `--dist loadgroup` is meant to keep the `integration` group on one worker, but with pytest 9.2 it
+# groups nothing (tests/conftest.py). The node-backed suites, which share fixed container names, are
+# kept off xdist instead: tests/conftest.py refuses `-n` while one of their opt-ins is set.
 coverage-overall = 'pytest tests/ -o "addopts=" -n auto --dist loadgroup --cov=pyrxd --cov-fail-under=85'
 # `task check-private-links` ensures tracked docs (and staged additions) don't
 # link to gitignored paths. Catches leaks where a public doc references a
