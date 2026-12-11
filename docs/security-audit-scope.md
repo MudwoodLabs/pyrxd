@@ -259,7 +259,7 @@ this commit, not against a plan:
    `tests/test_xchain_eth_tierb_isolated_e2e.py`. They funded the covenant *after*
    `taker_funds_btc` — the order the hazard names as unsafe — so the fail-closed gate refused them.
    They have since been reordered so the maker's covenant is mined before the taker funds (for
-   example `test_xchain_swap_regtest_e2e.py:697-711`); see HZ-1 in
+   example `test_xchain_swap_regtest_e2e.py:698-712`); see HZ-1 in
    [`htlc-handshake-wire-format.md`](htlc-handshake-wire-format.md). They remain opt-in
    (env-gated) and deselected from `task ci` (`pyproject.toml:697`, `-m 'not integration'`).
 2. **A CONTAINER output with a child ref was mintable, unroutable, and worse — CLOSED after

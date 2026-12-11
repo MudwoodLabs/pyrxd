@@ -192,7 +192,7 @@ Run the per-push set locally with:
 
 ```bash
 pyrxd regtest setup                  # once: build the radiant-core regtest image
-poetry run task test-regtest         # ~2 min; needs docker
+poetry run task test-regtest         # needs docker; runs the modules on parallel workers
 ```
 
 Two things to know before writing a node-backed test:

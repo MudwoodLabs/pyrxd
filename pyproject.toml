@@ -384,8 +384,8 @@ typecheck = """mypy \
   scripts/_dust_swap_shared.py"""
 coverage-security = 'pytest tests/security/ -o "addopts=" --cov=pyrxd.security --cov-fail-under=100'
 # `--dist loadgroup` is meant to keep the `integration` group on one worker, but with pytest 9.2 it
-# groups nothing (tests/conftest.py). The node-backed suites, which share fixed container names, are
-# kept off xdist instead: tests/conftest.py refuses `-n` while one of their opt-ins is set.
+# groups nothing (tests/conftest.py). The node-backed suites name their containers per worker
+# (tests/_xdist_names.py); tests/conftest.py refuses `-n` only for a suite bound to the operator's node.
 coverage-overall = 'pytest tests/ -o "addopts=" -n auto --dist loadgroup --cov=pyrxd --cov-fail-under=85'
 # `task check-private-links` ensures tracked docs (and staged additions) don't
 # link to gitignored paths. Catches leaks where a public doc references a
@@ -413,8 +413,10 @@ test-chunked = "python scripts/run_tests_in_chunks.py"
 # `task test-regtest` runs the node-backed suites the per-push integration lane runs
 # (.github/workflows/integration.yml, job `regtest-core`). Needs docker and the
 # radiant-core regtest image — build it once with `pyrxd regtest setup`. Each module
-# stands up its own container, so this is sequential by construction; ~2 min.
-test-regtest = 'RADIANT_REGTEST=1 pytest -o "addopts=" -m integration -q tests/test_htlc_regtest_e2e.py tests/test_soulbound_covenant_regtest.py tests/test_wallet_send_regtest_e2e.py tests/test_container_regtest_e2e.py tests/test_mut_wave_regtest_e2e.py tests/test_wave_registration_fee_regtest_e2e.py tests/test_ft_airdrop_regtest_e2e.py tests/test_ft_transfer_regtest_e2e.py tests/test_gravity_maker_offer_regtest_e2e.py tests/test_cold_recovery_regtest_e2e.py tests/test_remaining_builder_floors_regtest_e2e.py tests/test_fee_floor_boundary_regtest_e2e.py tests/test_authority_regtest_e2e.py tests/test_hashmark_regtest_e2e.py tests/test_fresh_wallet_spends_regtest_e2e.py tests/test_glyph_timelock_regtest_e2e.py tests/test_dat_and_burn_regtest_e2e.py tests/test_delegate_regtest_e2e.py tests/test_starter_kit_regtest_e2e.py'
+# stands up its own container, named per xdist worker (tests/_xdist_names.py), and
+# `--dist loadfile` keeps a module on one worker (tests/conftest.py refuses anything else).
+# Measured 2026-12-10 on a 32-thread host: 240 s without -n, 69 s with -n 8.
+test-regtest = 'RADIANT_REGTEST=1 pytest -o "addopts=" -m integration -q -n auto --dist loadfile tests/test_htlc_regtest_e2e.py tests/test_soulbound_covenant_regtest.py tests/test_wallet_send_regtest_e2e.py tests/test_container_regtest_e2e.py tests/test_mut_wave_regtest_e2e.py tests/test_wave_registration_fee_regtest_e2e.py tests/test_ft_airdrop_regtest_e2e.py tests/test_ft_transfer_regtest_e2e.py tests/test_gravity_maker_offer_regtest_e2e.py tests/test_cold_recovery_regtest_e2e.py tests/test_remaining_builder_floors_regtest_e2e.py tests/test_fee_floor_boundary_regtest_e2e.py tests/test_authority_regtest_e2e.py tests/test_hashmark_regtest_e2e.py tests/test_fresh_wallet_spends_regtest_e2e.py tests/test_glyph_timelock_regtest_e2e.py tests/test_dat_and_burn_regtest_e2e.py tests/test_delegate_regtest_e2e.py tests/test_starter_kit_regtest_e2e.py'
 # `task check-manifest` diffs git-tracked files against the built sdist and
 # fails on any gap, so a file declared in `[tool.poetry] include` can't
 # silently stop shipping again, and a new top-level file/dir can't silently go

@@ -53,10 +53,11 @@ from pyrxd.script.type import P2PKH
 from pyrxd.transaction.transaction import Transaction
 from pyrxd.transaction.transaction_input import TransactionInput
 from pyrxd.transaction.transaction_output import TransactionOutput
+from tests._xdist_names import per_worker
 
 pytestmark = pytest.mark.integration
 
-_CONTAINER = "dmint-echo-recovery-pytest"
+_CONTAINER = per_worker("dmint-echo-recovery-pytest")
 _LIE = "ee" * 32
 _FUND = 1_000_000_000  # 10 RXD: the commit carries the reveal's fee at the mainnet floor
 

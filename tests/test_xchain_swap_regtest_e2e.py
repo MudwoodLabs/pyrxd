@@ -102,6 +102,7 @@ from pyrxd.transaction.transaction import Transaction
 from pyrxd.transaction.transaction_input import TransactionInput
 from pyrxd.transaction.transaction_output import TransactionOutput
 from tests._funding_chain import NodeSpvReads
+from tests._xdist_names import per_worker
 
 pytestmark = pytest.mark.integration
 
@@ -124,8 +125,8 @@ else:
     _BTC_CLI = "bitcoin-cli"
     _BTC_HRP = "bcrt"
     _BTC_INTERVAL_S = 600.0
-_RXD_CT = "xchain-rxd-pytest"
-_BTC_CT = "xchain-btc-pytest"
+_RXD_CT = per_worker("xchain-rxd-pytest")
+_BTC_CT = per_worker("xchain-btc-pytest")
 _RXD_RELAY_FEE = 1_000_000  # 0.01 RXD per sub-kB tx
 
 #: The Radiant relay floor this suite's fees are sized for, in RXD/kB — the LEGACY 0.01,

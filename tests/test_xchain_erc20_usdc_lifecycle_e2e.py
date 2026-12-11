@@ -66,8 +66,9 @@ skips the value-bearing construction checks, so
 ``test_runners_build_the_coordinator_first.test_the_erc20_lifecycle_e2e_terms_pass_the_mainnet_construction_checks``
 runs them, offline, on exactly these inputs.
 
-NOTE: the regtest fixture `docker rm -f`s a FIXED container name, so this cannot run beside another
-regtest suite — serialise them.
+NOTE: the regtest fixture `docker rm -f`s its container by name. The name is per xdist worker
+(tests/_xdist_names.py), so this runs beside the other regtest suites under `-n`, but not beside a
+second pytest run of the same suite.
 """
 
 from __future__ import annotations
