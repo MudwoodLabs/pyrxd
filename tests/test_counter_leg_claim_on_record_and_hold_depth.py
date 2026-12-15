@@ -241,22 +241,33 @@ async def test_a_btc_claim_one_source_forges_is_not_the_claim_on_record(tmp_path
     from tests.test_btc_counter_refund_coordinator import _Swap
 
     s = _Swap(tmp_path)
-    real = s.chain.claim_tx(fee_sats=2_000)
-    real_txid = t.btc_txid_from_raw(real)
     stranger = generate_keypair("bcrt")
-    for fee in range(600, 900):
-        forged = t.build_claim_tx(
-            locator=s.chain.locator,
-            preimage=s.chain.preimage,
-            claim_privkey=stranger._privkey.unsafe_raw_bytes(),
-            to_scriptpubkey=CLAIM_SPK,
-            fee_sats=fee,
-            aux_rand=t.fresh_aux_rand(),
-        )
+    # The txid leaves out the witness, so only the fee moves it. The search used to fix the real
+    # claim's fee and look for a forged one below it, which failed whenever the real txid happened to
+    # be very low (estimated 1 run in 301 for a uniform txid, not measured; it failed once in a local
+    # full run on 2026-12-09). Take the lowest of 300 forged txids, then pick a real fee whose txid
+    # sorts above it: a miss now needs all 100 real fees to land below that minimum.
+    forged = min(
+        (
+            t.build_claim_tx(
+                locator=s.chain.locator,
+                preimage=s.chain.preimage,
+                claim_privkey=stranger._privkey.unsafe_raw_bytes(),
+                to_scriptpubkey=CLAIM_SPK,
+                fee_sats=fee,
+                aux_rand=t.fresh_aux_rand(),
+            )
+            for fee in range(600, 900)
+        ),
+        key=t.btc_txid_from_raw,
+    )
+    for real_fee in range(2_000, 2_100):
+        real = s.chain.claim_tx(fee_sats=real_fee)
+        real_txid = t.btc_txid_from_raw(real)
         if t.btc_txid_from_raw(forged) < real_txid:
             break
     else:
-        pytest.fail("no forged claim with a lower txid in 300 tries")
+        pytest.fail("no real claim fee gives a txid above the lowest forged one")
     s.chain.submit(real)
     s.sources[0].forge_spender = forged
     rec = await s.coord().taker_refund_btc()
