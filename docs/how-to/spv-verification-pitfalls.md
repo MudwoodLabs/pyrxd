@@ -202,7 +202,7 @@ pyrxd's SPV layer ([`pyrxd.spv`](../api/spv.rst)) implements these defenses;
 | Pitfall | Where pyrxd handles it |
 | --- | --- |
 | 1 — PoW per header | `verify_header_pow` (validates `nBits`, computes the target, MSB-first chunked compare) |
-| 1 — difficulty floor / cumulative work | **deferred to the bound on-chain contract**, which pins `nBits`; a *standalone* consumer must add an explicit floor |
+| 1 — difficulty floor / cumulative work | **deferred to the bound on-chain contract**, which pins `nBits`; a *standalone* consumer pins difficulty by passing `verify_chain(expected_nbits=..., expected_nbits_next=...)` (`src/pyrxd/spv/chain.py:22-27`) — with `None` nothing pins it |
 | 2 — burial | confirmation depth derived from independently-fetched headers; single-source depth is gated to low-value only |
 | 3 — binding | `verify_chain` (per-header `prevHash` linkage + optional `chain_anchor`) plus the txid↔raw-tx bind in `verify_tx_in_block` |
 | 4 — 64-byte leaf | `verify_tx_in_block` rejects `len(raw_tx) ≤ 64` |

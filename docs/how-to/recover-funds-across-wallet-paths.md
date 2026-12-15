@@ -40,11 +40,11 @@ $ pyrxd wallet recover --scan
 Mnemonic (input hidden):
 Found funds. Recover with the wallet that derives the matching path:
 
-  12.34567 RXD  m/44'/0'/0'/0/0
+  1,234,567,000 photons (12.34567000 RXD)  m/44'/0'/0'/0/0
       coin type 0 — legacy (Photonic <= v2 / Electron-Radiant / Chainbow)
       1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA
 
-Total confirmed   12.34567 RXD
+Total confirmed   1,234,567,000 photons (12.34567000 RXD)
 ```
 
 The mnemonic is read from a hidden prompt — never pass it as a command-line

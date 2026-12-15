@@ -44,7 +44,7 @@ poetry run task mutate cryptosec         # secret handling — RNG, reveal, vali
 poetry run task mutate cryptoutils       # utils.py — DER, address/WIF decode, script numbers (3 shards in CI)
 poetry run task mutate cryptohash        # hash.py — incl. pure-Python RIPEMD160 and SHA-512/256 (6 shards in CI)
 poetry run task mutate glyphverify       # creator signatures, credential binding, royalties
-poetry run task mutate glyphscan         # glyph scanner and glyph types
+poetry run task mutate glyphscan         # glyph scanner, spentness and glyph types
 poetry run task mutate glyphinspector    # glyph inspector, WAVE parsing, confusables
 poetry run task mutate waverules         # WAVE name rules
 poetry run task mutate inspectcore       # glyph/_inspect_core.py — the classification core (4 shards in CI)
@@ -60,8 +60,8 @@ poetry run task mutate inspectcli        # cli/glyph_inspect.py — what `pyrxd 
 poetry run task mutate swap               # gravity/htlc_spend.py + swap/rswp/orders.py
 poetry run task mutate coordinator        # gravity/swap_coordinator.py — the swap state machine (2 shards in CI)
 poetry run task mutate network            # network/ — remote-response parsing + failover
-poetry run task mutate keys               # security/secrets + base58 + hd/bip32 + hd/descriptor + watch/cli_secrets
-poetry run task mutate ethleg             # eth_wallet/ — the EVM counter leg (11 modules)
+poetry run task mutate keys               # security/errors + security/secrets + base58 + hd/bip32 + hd/descriptor + watch/cli_secrets
+poetry run task mutate ethleg             # eth_wallet/ — the EVM counter leg (13 modules)
 poetry run task mutate ethtimelock        # gravity/eth_rxd_timelock.py — cross-clock timelock arithmetic
 
 poetry run task mutate consensus          # the original four groups, now seven after the timeout split
@@ -143,7 +143,7 @@ That is how the baseline below was measured.
 The other four scopes protect arithmetic a *node* would eventually reject. `network` protects the
 one place where nothing else will: consensus does not defend an SPV client against a server that
 answers truthfully but about the wrong thing. Whether a lying ElectrumX / Esplora / Bitcoin Core
-endpoint can move value rests entirely on `_guards.py` (fail-closed coercions), the
+endpoint can move value rests entirely on `security/json_guards.py` (fail-closed coercions, re-exported by `network/_guards.py`), the
 request↔response bindings in `electrumx.py` and `bitcoin.py`, `confirm.py`'s depth gate,
 `tls_pin.py` + `registry.py` (which server, on which chain, under which pin) and `failover.py`
 (which of those may be relaxed on a retry).
@@ -457,7 +457,7 @@ worth stating up front, because in each case the guard is load-bearing and its r
   `if fee_rate < relay_floor_photons_per_byte()`, survives being rewritten to `<=`, `!=` and `is not`.
   Those differ from `<` only when `fee_rate == floor` — the single most common production value, and
   the case that decides whether a caller's sub-floor rate is honoured verbatim or raised.
-- **`fee_never_below_relay_floor`'s rate arithmetic is never decisive.** Line 336's
+- **`fee_never_below_relay_floor`'s rate arithmetic is never decisive.** Line 430's
   `size_bytes * fee_rate` survives `-`, `//`, `%`, `>>` and `&`: every test of this function lands on
   the `min_relay_fee` side of the `max()`. This is the "no opt-out" API documented for callers whose
   fee rate crosses a trust boundary.

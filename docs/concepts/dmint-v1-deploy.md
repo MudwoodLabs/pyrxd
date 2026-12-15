@@ -90,12 +90,12 @@ them is the ref-count check at the tail (`OP_1 OP_NUMEQUALVERIFY` vs
 
 | vout       | bytes | role                                                            |
 |-----------:|------:|-----------------------------------------------------------------|
-| 0 … N-1    |   241 | V1 dMint contract UTXOs (state + epilogue), one per `contractRef[i]` |
+| 0 … N-1    |   ~241 | V1 dMint contract UTXOs (state + epilogue), one per `contractRef[i]` |
 | N          |    63 | FT NFT singleton (the public-facing token marker)               |
 | N+1        |    63 | Auth NFT singleton (only present in the full forward-prior path)|
 | N+2        |    25 | P2PKH change                                                    |
 
-Every contract UTXO is the same 241-byte layout:
+Every contract UTXO is the same layout, 241 bytes for typical mainnet parameters. The two numeric state pushes are minimal-width, so the length varies (the example on this page, with `max_height=100` and `reward_photons=1000`, gives 238 bytes — measured). The 145-byte epilogue is fixed:
 
 ```
 ┌── state (96 bytes) ────────────────────────────────────────────┐
@@ -114,7 +114,7 @@ The epilogue is the same 145 bytes across every V1 mainnet deploy
 except for one byte: the algo selector (`0xaa` for sha256d on every
 live deploy seen to date). pyrxd's parser fingerprints on the
 epilogue prefix + algo byte + epilogue suffix
-([`_match_v1_epilogue`](../../src/pyrxd/glyph/dmint/__init__.py)).
+([`_match_v1_epilogue`](../../src/pyrxd/glyph/dmint/chain.py)).
 
 ---
 
@@ -199,7 +199,7 @@ result = GlyphBuilder().prepare_dmint_deploy(params)        # V1 path — no opt
 
 reveal = result.build_reveal_outputs(commit_txid)           # rebuilds the N contract scripts
 # `reveal.contract_scripts` is a tuple[bytes, ...] of length N,
-# each 241 bytes. Place these as the first N outputs of the reveal.
+# each ~241 bytes (see above). Place these as the first N outputs of the reveal.
 ```
 
 The dispatcher in `prepare_dmint_deploy` selects V1 vs V2 based on the
@@ -224,7 +224,7 @@ moved since 2026-04-11. There are five places M2 deviates intentionally:
 1. **V1 contract output layout.** Photonic's `dMintScript()` in master
    only emits the V2 10-state-item shape; V1 (the only mainnet format)
    is no longer reachable from there. pyrxd ships its own V1 builder
-   matching the 9-item layout decoded from chain.
+   matching the 6-item state layout decoded from chain.
 2. **Premine.** *(No longer a divergence — pyrxd now matches Photonic.)*
    `premine_amount` adds one FT output on `tokenRef` to the reveal,
    directly after the contract outputs, exactly as Photonic's
