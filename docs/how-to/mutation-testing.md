@@ -715,6 +715,26 @@ it off) for the clean baseline and every mutant. Under the cap the 4,189 MB muta
 directory, and a module that ends INCOMPLETE prints its last lines and any kernel OOM lines. If
 shutdowns continue with the cap in place, memory was not the cause; read those lines first.
 
+### No assertion counting in mutation runs
+
+The first run of the re-size above (run 49497436970, 2026-12-15) and that week's scheduled run on
+`main` both timed out groups that used to finish in 100-200 minutes (`markblock`, `verdicts`,
+`mutchain`, `waveverdicts`, `covenants`, `transaction` near the limit). The `transaction` group's
+clean baseline took 135-159 s on the runner against 16 s on 2026-12-08, and every one of its 690
+mutants was scored killed (0 survivors, against 255 on 2026-12-08).
+
+The cause is the assertion floor (`tests/conftest.py`, merged 2026-12-09), which needs pytest's
+`enable_assertion_pass_hook`. Measured locally on Python 3.12, the runner's version, the
+`transaction` test list took 145 s with the hook on and 11 s with it off (12.7 s at the 2026-12-08
+commit); on 3.13 the hook costs about 10%. Why every mutant was scored killed is not yet measured.
+
+So the script turns the hook off in both of its test commands, exports `PYRXD_MUTATION_RUN=1`, and
+keeps its own bytecode cache (`PYTHONPYCACHEPREFIX`), because pytest reuses a rewritten test module
+whatever hook setting it was written under. The floor switches off only when the variable is set
+AND the hook is off, and it prints `ASSERTIONS-RAN: SKIPPED` rather than nothing
+(`tests/test_mutation_runs_skip_the_assertion_floor.py`). With these settings the 3.12 run of the
+`transaction` list took 15.8 s.
+
 ### One module's score from its shards
 
 Each shard job prints its own line per module and uploads its own sessions, as

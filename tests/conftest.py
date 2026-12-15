@@ -458,10 +458,27 @@ def _is_full_run(config: pytest.Config) -> bool:
     )
 
 
+#: Set by scripts/mutation_test.sh, which also turns enable_assertion_pass_hook off. With the hook on,
+#: Python 3.12 ran the `transaction` mutation group's test list in 145 s instead of 11 s (local, pytest
+#: 9.2, 2026-12-15; 3.13: 12.7 s against 11.7 s), so every mutant cost 10x and the lane timed out. A
+#: mutant run's verdict is its exit code, which the audit must not change, and nothing reads its counts.
+_MUTATION_RUN_ENV = "PYRXD_MUTATION_RUN"
+
+
+def _audit_is_off_for_a_mutation_run(config: pytest.Config) -> bool:
+    """Only both together: the env var alone leaves the audit on, and the hook off alone fails the run
+    (zero assertions counted), so neither can switch the floor off by accident."""
+    return os.environ.get(_MUTATION_RUN_ENV) == "1" and not config.getini("enable_assertion_pass_hook")
+
+
 def _audit_assertions(session: pytest.Session, exitstatus: int) -> None:
     from tests.expected_assertionless import EXPECTED_ASSERTIONLESS
 
     audit = _assertion_audit
+    if _audit_is_off_for_a_mutation_run(session.config):
+        audit["off"] = True
+        audit["failed"] = False
+        return
     audit["tests"] = len(_passed_checks)
     audit["assertions"] = sum(c for c in _passed_checks.values() if c > 0)
     audit["unpinned"] = sorted(
@@ -499,7 +516,9 @@ def _audit_assertions(session: pytest.Session, exitstatus: int) -> None:
 def pytest_terminal_summary(terminalreporter, exitstatus, config) -> None:
     write = terminalreporter.write_line
     audit = _assertion_audit
-    if audit and not audit["failed"]:
+    if audit.get("off"):
+        write(f"ASSERTIONS-RAN: SKIPPED (mutation run: {_MUTATION_RUN_ENV}=1 and enable_assertion_pass_hook off)")
+    elif audit and not audit["failed"]:
         write(f"ASSERTIONS-RAN: PASS ({audit['tests']} tests, {audit['assertions']} assertions)")
     elif audit:
         terminalreporter.section("ASSERTION FLOOR", sep="=", red=True, bold=True)

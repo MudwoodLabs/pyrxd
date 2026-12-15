@@ -603,6 +603,17 @@ if [ "$MEM_LIMIT_MB" -gt 0 ]; then
   echo "(memory cap: ${MEM_LIMIT_MB} MB of address space per process)"
 fi
 
+# No assertion counting in mutation runs. tests/conftest.py's assertion floor (N13) needs pytest's
+# enable_assertion_pass_hook, and with it on Python 3.12 (the CI runner's) ran the `transaction` test
+# list in 145 s instead of 11 s (local, 2026-12-15); the 2026-12-15 runs' baseline took 135-159 s
+# against 16 s on 2026-12-08, and groups that finished in 100-200 minutes hit 330. Both test commands
+# below pass `-o enable_assertion_pass_hook=false`, and this variable tells the conftest that the
+# floor is off on purpose (it needs both; see _audit_is_off_for_a_mutation_run).
+export PYRXD_MUTATION_RUN=1
+# pytest caches each rewritten test module, and the cache does not record whether the pass hook was
+# on: a cache written by a normal run (hook on) would turn it back on here. Keep this run's own.
+export PYTHONPYCACHEPREFIX="$WORK/pycache"
+
 total=0; killed=0; surv=0; incomplete=0; no_report=0
 for g in $GROUPS_REQUESTED; do
   # Sessions and the report of a shard carry its index, so shards can never resume or overwrite
@@ -620,7 +631,7 @@ for g in $GROUPS_REQUESTED; do
   #    time is what a surviving mutant costs, and it is the basis for group_timeout above.
   base_t0=$(date +%s)
   # shellcheck disable=SC2086 # TESTS/MARKER are deliberately word-split argument lists
-  if ! eval "\"$PYTEST\" $TESTS -q -p no:randomly -p no:cacheprovider -o addopts= --no-cov $MARKER" \
+  if ! eval "\"$PYTEST\" $TESTS -q -p no:randomly -p no:cacheprovider -o addopts= -o enable_assertion_pass_hook=false --no-cov $MARKER" \
        >"$WORK/baseline-$g.log" 2>&1; then
     echo "ERROR: group '$g' clean-suite baseline is NOT green — every mutant would be scored" >&2
     echo "       'killed' and the result would be meaningless. See $WORK/baseline-$g.log" >&2
@@ -649,7 +660,7 @@ for g in $GROUPS_REQUESTED; do
 module-path = "src/pyrxd/$path.py"
 timeout = $TIMEOUT
 excluded-modules = []
-test-command = "$PYTEST $TESTS -x -q -p no:randomly -p no:cacheprovider -o addopts= --no-cov $MARKER"
+test-command = "$PYTEST $TESTS -x -q -p no:randomly -p no:cacheprovider -o addopts= -o enable_assertion_pass_hook=false --no-cov $MARKER"
 
 [cosmic-ray.distributor]
 name = "local"
