@@ -663,7 +663,11 @@ omit = [
     # not move the number. Nobody read the list wrong; the rationale was true when written and
     # quietly stopped being true as the tests arrived, and nothing was watching for that.
     #
-    # Only the three genuinely below the gate remain. They leave the same way: by being tested.
+    # REMOVED 2026-12-15: locator.py and private_submit.py. The weekly coverage-exemptions job
+    # reported both at 100% with the omit disabled (run of 2026-12-08). That job had failed every week
+    # since at least 2026-11-10, unnoticed, because the rest of the mutation workflow was red too.
+    #
+    # Only the one genuinely below the gate remains. They leave the same way: by being tested.
     # `scripts/check_coverage_omissions.py` fails when an entry here rises above the gate, and the
     # weekly `coverage-exemptions` job in .github/workflows/mutation.yml RUNS it. That second half
     # was missing for a day: the script existed as a taskipy task nothing invoked, while this
@@ -671,8 +675,6 @@ omit = [
     # decayed claims whose own claim decayed on arrival. Caught by a verification pass, not by
     # reading it.
     "src/pyrxd/eth_wallet/keys.py",          # 83% — provenance/verdict logic covered, network calls not
-    "src/pyrxd/eth_wallet/locator.py",       # 81% — equality/normalisation covered, on-chain reads not
-    "src/pyrxd/eth_wallet/private_submit.py",  # 53% — Flashbots header signing covered, submission not
 ]
 
 [tool.coverage.report]
