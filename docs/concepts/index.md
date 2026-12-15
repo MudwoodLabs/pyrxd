@@ -65,8 +65,9 @@ glossary
   the conservation rule, and what wallet code has to filter for.
 - **[V1 dMint deploys: N parallel singleton contracts in one reveal](dmint-v1-deploy.md)** —
   what the deploy commit + reveal shapes look like on mainnet (anchored
-  to Radiant Glyph Protocol), why pyrxd refuses to emit V2 by default,
-  and the five Photonic divergences pyrxd ships with. Read this before
+  to Radiant Glyph Protocol), how V1 relates to V2
+  (`prepare_dmint_deploy` has permitted V2 by default since 0.9.0; the CLI
+  deploys V1 unless `--v2`), and the Photonic divergences (four remain). Read this before
   using `prepare_dmint_deploy` with `DmintV1DeployParams`.
 - **[V1 dMint mint mechanics: claiming a contract UTXO](v1-mint-mechanics.md)** —
   the *claim* side of a V1 dMint contract: the canonical 4-output mint

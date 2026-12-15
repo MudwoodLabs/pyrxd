@@ -171,7 +171,7 @@ for u in raw_utxos:
         ft_script=script,                 # bytes, 75 long
     ))
 
-# Now feed ft_utxos into FtUtxoSet for transfer construction.
+# Now feed ft_utxos into FtUtxoSet(target_token_ref, ft_utxos) for transfer construction.
 ```
 
 ---

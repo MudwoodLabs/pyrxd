@@ -60,15 +60,17 @@ optional.
   `multiprocessing` to sweep the V1 4-byte nonce space across all cores,
   so no external binary is required, and it streams live hash rate and
   remaining-time quantiles to stderr while it grinds. Supplying your own miner is
-  **optional**: point the `EXTERNAL_MINER` env var (or `--miner-cmd`) at
+  **optional**: point `--miner-cmd` (or, in
+  `examples/dmint_claim_demo.py`, the `EXTERNAL_MINER` env var) at
   a faster/GPU miner — e.g. the standalone
   [`glyph-miner`](https://github.com/RadiantBlockchain-Community/glyph-miner)
   C binary — only if you want more throughput than the bundled parallel
   miner gives you.
 - **An ElectrumX endpoint.** The default,
   `wss://electrumx.radiant4people.com:50022/`, works without
-  configuration. Override with the `ELECTRUMX_URL` env var if you run
-  your own node.
+  configuration. Override with the `PYRXD_ELECTRUMX` env var or
+  `--electrumx` if you run your own node (the example script reads
+  `ELECTRUMX_URL` instead).
 
 ---
 
@@ -210,7 +212,7 @@ a malicious miner could leak it out-of-band, which the local nonce
 re-verification cannot detect.
 ```
 
-If `EXTERNAL_MINER` is unset, `glyph claim-dmint` uses the bundled
+If `--miner-cmd` is unset, `glyph claim-dmint` uses the bundled
 parallel miner (`pyrxd.contrib.miner`) by default, which uses
 `multiprocessing` to sweep the V1 4-byte nonce space across all cores
 (~2-3 minutes on the 32-core machine this was measured on — check yours
@@ -219,11 +221,11 @@ can report live hash rate and ETA directly. An external `--miner-cmd`
 can too, but only if the miner emits it: the wire protocol carries
 OPTIONAL progress frames on stderr (see
 `docs/concepts/parallel-mining.md`) — the bundled miner does this when
-invoked via `EXTERNAL_MINER="python -m pyrxd.contrib.miner"`, and a
+invoked via `--miner-cmd "python -m pyrxd.contrib.miner"`, and a
 third-party binary can adopt the same convention; one that predates it
 just stays silent until it finishes, which still works. The old
 single-threaded `mine_solution` is still available as a library call but
-is not the default path. An external/GPU miner via `EXTERNAL_MINER` is
+is not the default path. An external/GPU miner via `--miner-cmd` is
 the only reason to configure anything in this step.
 
 ---
@@ -264,8 +266,9 @@ hand:
    the script hashes the covenant checks come from a single call, so
    they can't drift. The return is a `PowPreimageResult` carrying
    `preimage`, `input_hash`, and `output_hash`.
-5. **Mine** via `mine_solution_external` (if `EXTERNAL_MINER` is set)
-   or `mine_solution` (the sequential fallback). Both re-verify the
+5. **Mine** via `mine_solution_dispatch`, which routes to
+   `mine_solution_external` (if `EXTERNAL_MINER` is set in the demo) and to
+   `mine_solution` (the in-process fallback) otherwise. Both re-verify the
    returned nonce locally with `verify_sha256d_solution` before
    handing it back — a buggy or malicious miner that returns a wrong
    nonce raises `ValidationError` rather than embedding garbage in

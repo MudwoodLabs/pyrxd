@@ -52,7 +52,7 @@ You will use:
 ```shell
 $ pip install pyrxd
 $ pyrxd --version
-pyrxd, version 0.8.0
+pyrxd, version X.Y.Z
 ```
 
 You also need:
@@ -80,6 +80,7 @@ pyrxd setup status:
   node:      127.0.0.1:7332 NOT reachable
   electrumx: wss://electrumx.radiant4people.com:50022/ reachable
   wallet:    /home/<user>/.pyrxd/wallet.dat (missing)
+  coin type: 512  (new wallets derive at m/44'/512'/0')
 
 Next steps:
   1. create a wallet:  pyrxd wallet new
@@ -106,9 +107,15 @@ wallet file to `~/.pyrxd/wallet.dat`. The output looks like:
 │  absorb   abstract absurd   abuse    access   accident     │
 └────────────────────────────────────────────────────────────┘
 
-Press Enter once you have written it down …
+Press Enter once you have written it down
+
+  Some clipboard managers retain copy/paste history. If you copied
+  the mnemonic to your clipboard, clear your clipboard manager now.
+  (KDE Klipper, GNOME clipboard, etc.)
+  Press Enter to continue, or Ctrl-C to abort.
 
 Wallet saved to /home/<user>/.pyrxd/wallet.dat
+Derivation path: m/44'/512'/0'
 First receive address: 1A2bC3...
 ```
 
@@ -367,11 +374,11 @@ $ DRY_RUN=0 \
 
 Both env vars are required. `DRY_RUN=0` alone refuses to
 broadcast — the script exits 2 with the
-`I_UNDERSTAND_THIS_IS_REAL=yes` reminder. The same pattern is
-used by every broadcast-capable example in
+`I_UNDERSTAND_THIS_IS_REAL=yes` reminder. The dMint examples in
 [`examples/`](https://github.com/MudwoodLabs/pyrxd/tree/main/examples)
-(`dmint_v1_deploy_demo.py`, `glyph_mint_demo.py`,
-`ft_transfer_demo.py`); copy it into your own scripts so a
+(`dmint_v1_deploy_demo.py`, `dmint_claim_demo.py`) use the same pair;
+`glyph_mint_demo.py` and `ft_transfer_demo.py` gate only on `DRY_RUN`.
+Copy the pair into your own scripts so a
 typo or a stale shell variable cannot accidentally publish a
 transaction.
 

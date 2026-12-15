@@ -68,7 +68,7 @@ V1 mints have **two inputs** and a **four-output canonical shape**:
 |-----------:|---------------:|---------------------------------------------------------------------------------------|
 | vin[0]     |             72 | The contract UTXO being spent; unlocked by the V1 mint scriptSig (see next section).  |
 | vin[1]     |          ~106  | Plain-RXD P2PKH funding input — pays the FT reward photons + tx fee.                  |
-| vout[0]    |            241 | The re-created contract UTXO at `height+1`. Same 241-byte layout as the input, with the `height` field bumped. Singleton value preserved (typically 1 photon). **On the final mint** (`height + 1 == max_height`) it is instead the 38-byte burn `d8 <contractRef> 6a` at value 0; see below. |
+| vout[0]    |            241 | The re-created contract UTXO at `height+1`. Same layout as the input (241 bytes for typical mainnet parameters — the two numeric state pushes are minimal-width, so the length varies), with the `height` field bumped. Singleton value preserved (typically 1 photon). **On the final mint** (`height + 1 == max_height`) it is instead the 38-byte burn `d8 <contractRef> 6a` at value 0; see below. |
 | vout[1]    |             75 | FT-wrapped reward output, value = `state.reward` photons. Same 75-byte FT shape covered in [Radiant FTs are on-chain](radiant-fts-are-on-chain.md); embeds the miner's `pkh` and the contract's `tokenRef`. |
 | vout[2]    |        variable | OP_RETURN message output. The covenant binds `outputHash` to `SHA256d(this script's bytes)`. The miner picks any message; the contract requires the output to exist with the chosen bytes. |
 | vout[3]    |             25 | P2PKH change to the miner — `funding − reward − fee`; on the final mint `funding + contract value − reward − fee`. |
@@ -86,10 +86,10 @@ be exactly `d8 <contractRef> 6a`, the contract singleton pushed into an
 0; the contract's photon joins the change. vout[1..3] keep the shape
 above. Nothing can spend the burn, so nothing can mint the contract
 again. See
-[`_build_dmint_v1_mint_tx`](../../src/pyrxd/glyph/dmint/__init__.py) for the
+[`_build_dmint_v1_mint_tx`](../../src/pyrxd/glyph/dmint/miner.py) for the
 builder's output assembly.
 
-The 241-byte recreated contract layout (state + epilogue) is the same
+The recreated contract layout (state + epilogue; 241 bytes for typical mainnet parameters) is the same
 shape covered in
 [V1 dMint deploys](dmint-v1-deploy.md) under "Reveal tx output
 shape"; only the 4-byte height field at the start of the state
@@ -99,7 +99,7 @@ changes between mints.
 
 pyrxd's V1 mint builder will produce a 3-output transaction (no
 OP_RETURN) if `op_return_msg` is `None`. But the V1 preimage helper
-[`build_dmint_v1_mint_preimage`](../../src/pyrxd/glyph/dmint/__init__.py)
+[`build_dmint_v1_mint_preimage`](../../src/pyrxd/glyph/dmint/miner.py)
 **requires** `unsigned_tx.outputs[2]` to exist and to be an OP_RETURN
 script (starts with `0x6a`). The covenant binds `outputHash` to that
 specific position; building a 3-output mint produces a preimage with
@@ -119,7 +119,7 @@ public helpers.
 The contract input's scriptSig is a fixed byte layout. The 4-byte
 nonce variant (what pyrxd's V1 builder writes) totals 72 bytes; the
 8-byte variant totals 76. Layout from
-[`build_mint_scriptsig`](../../src/pyrxd/glyph/dmint/__init__.py):
+[`build_mint_scriptsig`](../../src/pyrxd/glyph/dmint/miner.py):
 
 ```
 ┌── V1 mint scriptSig (72 bytes) ────────────────────────────────────┐
@@ -144,7 +144,7 @@ The 8-byte form is identical except the first byte is `0x08` and the
 nonce is 8 bytes (76 bytes total); pyrxd's V2 builder uses it, and so
 do most V1 mints on mainnet, since the V1 epilogue accepts either width.
 The single-byte switch between layouts is why
-[`build_mint_scriptsig`](../../src/pyrxd/glyph/dmint/__init__.py) takes a
+[`build_mint_scriptsig`](../../src/pyrxd/glyph/dmint/miner.py) takes a
 keyword-only `nonce_width: Literal[4, 8]` argument — a stray
 positional `4` is a type error rather than a silent V1/V2 confusion.
 
@@ -163,7 +163,7 @@ scriptsig = build_mint_scriptsig(
 ```
 
 The scriptSig's `inputHash` / `outputHash` are
-[`PowPreimageResult.input_hash`](../../src/pyrxd/glyph/dmint/__init__.py) and
+[`PowPreimageResult.input_hash`](../../src/pyrxd/glyph/dmint/miner.py) and
 `.output_hash` from the same call that produced the preimage the
 miner solved. Splitting the sources (recomputing the hashes
 separately in two helpers) is exactly the silent-rejection failure
@@ -203,8 +203,8 @@ where:
   the scriptSig also pushes (see previous section).
 
 This is the exact layout
-[`build_pow_preimage`](../../src/pyrxd/glyph/dmint/__init__.py) returns inside
-[`PowPreimageResult`](../../src/pyrxd/glyph/dmint/__init__.py). The miner
+[`build_pow_preimage`](../../src/pyrxd/glyph/dmint/miner.py) returns inside
+[`PowPreimageResult`](../../src/pyrxd/glyph/dmint/miner.py). The miner
 appends the nonce, double-SHA256's the 68 bytes (64 preimage + 4
 nonce for V1), and accepts the nonce when the little-endian integer
 of the result is less than `target`.
@@ -262,7 +262,7 @@ with:
 - The output value (`satoshis` field) exactly equal to
   `state.reward` photons — `1 photon = 1 FT unit` for Radiant FTs.
 
-[`build_dmint_v1_ft_output_script`](../../src/pyrxd/glyph/dmint/__init__.py)
+[`build_dmint_v1_ft_output_script`](../../src/pyrxd/glyph/dmint/builders.py)
 builds this exact shape. A plain 25-byte P2PKH at `vout[1]` fails
 the covenant: the FT-CSH fingerprint isn't there to match, and the
 conservation sum collapses to zero on the output side while the
@@ -285,7 +285,7 @@ producing a covenant-rejected broadcast:
 
 1. **scriptSig pushes derived independently from the preimage.**
    `build_pow_preimage` returns a frozen
-   [`PowPreimageResult`](../../src/pyrxd/glyph/dmint/__init__.py) carrying
+   [`PowPreimageResult`](../../src/pyrxd/glyph/dmint/miner.py) carrying
    the preimage plus `.input_hash` / `.output_hash`. The scriptSig
    builder takes those same hashes — there is no public path that
    splits the preimage halves and the scriptSig pushes into two
@@ -304,7 +304,7 @@ producing a covenant-rejected broadcast:
    addresses with matching payload bytes.
 
 3. **Missing OP_RETURN at vout[2].**
-   [`build_dmint_v1_mint_preimage`](../../src/pyrxd/glyph/dmint/__init__.py)
+   [`build_dmint_v1_mint_preimage`](../../src/pyrxd/glyph/dmint/miner.py)
    refuses to compute a preimage when `unsigned_tx.outputs[2]` is
    absent or doesn't start with `0x6a`. The covenant binds
    `outputHash` to that exact position; producing a preimage from a
@@ -336,6 +336,7 @@ The canonical V1 mint sequence
 ([`examples/dmint_claim_demo.py`](../../examples/dmint_claim_demo.py)):
 
 ```python
+from pyrxd.script import Script
 from pyrxd.glyph.dmint import (
     build_dmint_mint_tx,
     build_dmint_v1_mint_preimage,

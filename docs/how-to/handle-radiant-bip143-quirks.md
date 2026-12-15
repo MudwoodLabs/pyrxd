@@ -234,8 +234,8 @@ script contains two refs (e.g. multi-ref covenants, Gravity offers).
 ### 5. Forgetting to update field 5's varint prefix
 
 Field 5 (`scriptCode`) is varint-length-prefixed. When the input's
-locking script grows past 252 bytes — e.g. a 241-byte V1 dMint
-contract spend, or a Gravity-class covenant — the varint prefix
+locking script grows past 252 bytes (a 241-byte V1 dMint contract
+is still under that, so it keeps a 1-byte prefix) the varint prefix
 transitions from 1 to 3 bytes. A signer that always writes a 1-byte
 length will produce a malformed preimage. pyrxd uses
 `Script.byte_length_varint()` to emit the correct prefix; ports

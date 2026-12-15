@@ -22,9 +22,9 @@ the node binds to localhost and is never exposed.
 
 ```console
 $ pyrxd regtest setup
-building radiant-core:v3.1.1-amd64 from the official Radiant-Core v3.1.1 release…
+building radiant-core:v3.1.2-amd64 from the official Radiant-Core v3.1.2 release…
 (first build pulls ubuntu:22.04 + the release binary; subsequent builds are cached)
-built radiant-core:v3.1.1-amd64
+built radiant-core:v3.1.2-amd64
 next: pyrxd regtest up
 ```
 
@@ -38,7 +38,7 @@ one-time step (the build is cached afterwards). To track a newer release later,
 ```console
 $ pyrxd regtest up
 regtest node up
-  container: pyrxd-devnet  (image radiant-core:v3.1.1-amd64)
+  container: pyrxd-devnet  (image radiant-core:v3.1.2-amd64)
   height:    101
   rpc:       user=pyrxd password=pyrxd wallet=devnet
 

@@ -152,7 +152,7 @@ Run the regtest suites with a local node — see the
 binary (ETH) or a `bitcoin-core` regtest image (BTC):
 
 ```console
-$ RADIANT_REGTEST=1 XCHAIN_REGTEST=1 pytest tests/test_xchain_swap_regtest_e2e.py -m integration
+$ XCHAIN_REGTEST=1 pytest tests/test_xchain_swap_regtest_e2e.py -m integration
 $ XCHAIN_ETH_REGTEST=1 pytest tests/test_xchain_eth_swap_regtest_e2e.py -m integration
 ```
 
@@ -399,7 +399,7 @@ has been a no-op since 0.9.0.
 ### A new chain family — the deliberate path
 
 `CounterChainLeg` (`pyrxd.gravity.counter_chain_leg`) is the documented contract a new
-backend implements: `derive_expected_funding` / `fund` / `claim` / `refund` /
+backend implements: `verify_funded` / `fund` / `claim` / `refund` /
 `recover_secret` / `is_final`. The ABC was extracted from two *real* shapes (BTC Taproot +
 ETH Solidity), so it reflects what a third chain actually needs — finality is a per-leg
 concern, not a single RPC read. A chain outside both proven families means new consensus
