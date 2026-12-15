@@ -670,6 +670,51 @@ suite; the mean alone would have given it four shards of ~123 minutes where the 
 The first weekly run of the new split replaces every **E** and **S** above with a measurement; if
 any job lands near the timeout, split or shard it further rather than raising the timeout.
 
+### The 2026-12-15 re-size
+
+The lane failed every week from 2026-10-06 to 2026-12-08. The five scheduled runs from 2026-11-10
+to 2026-12-08 (42820230127, 44019244963, 45328439981, 46578596588, 47988846705) show three causes
+besides the coverage-exemption job:
+
+1. **Timeouts.** `coordinator` (both shards) and `network` and `ethleg` were cancelled at 330 minutes
+   in all five runs; `radiantleg` (both shards) in the last three; `btcleg`, `keys`, `markblock` and
+   `waverules` in some. Several modules grew since they were sized: `cosmic-ray init` on 0ff5a13
+   counts 5,426 mutants in `gravity/swap_coordinator` (2,960 when sized) and 1,666 in
+   `gravity/radiant_leg` (970).
+2. **Runner shutdowns** ("The runner has received a shutdown signal", exit 143): `fundingspv` in all
+   five runs, `glyphinspector` in four, and `covenants`, `keys` and `markblock` once. See the next section.
+3. **A red `hdseed` baseline**: `tests/test_hd_wallet.py` reloaded `pyrxd.constants`, which made a
+   second `Network` class, and `tests/cli/test_security_paths.py:281` (`is Network.TESTNET`) failed
+   in the fixed order the lane runs (`-p no:randomly`). The reload fixture now puts the original
+   module objects back.
+
+`group_shards` was re-sized by one rule: the slowest job time seen in those runs, or for a group that
+never finished a projection from the modules it did finish, split so each shard needs at most about
+165 minutes. The week-to-week spread in those runs reached 1.65× (`btc_wallet/taproot`, 8,929 s and
+14,729 s). Each count and its basis is in the comment above `group_shards`; the ones marked
+ESTIMATED rest on a 31-mutant local sample (`swap_coordinator`) or on one module's runner rate
+applied to the rest of its group (`network`, `ethleg`, `keys`). The next weekly run measures them.
+
+A module with fewer mutants than its group has shards (`eth_wallet/keys` has 3; `ethleg` has 4
+shards) leaves the last shards with none of it. `scripts/mutation_shard.py` accepts that, and the
+module's line reads `0 mutants` in those shards.
+
+### Runner shutdowns and the memory cap
+
+A mutant that swaps an operator for `**` or `<<` can make an integer of gigabytes. Replaying the 37
+`spv/asert` mutants that ended in a timeout or `MemoryError` (local run, 2026-12-15, 30 s timeout as
+in `markblock`), the largest peaks were 4,189 MB (`... << 0xFFFFFFFF`), 2,141 MB and 1,875 MB, each
+still growing when the timeout killed it. That is the likeliest cause of the shutdowns and of
+`spv/asert` ending INCOMPLETE in four of the five runs (`cosmic-ray exec` exiting part-way). It is
+NOT proven on a runner: those jobs upload nothing, and `cosmic-ray exec`'s output used to go to
+`/dev/null`.
+
+So the script now caps each process's address space (`MUTATION_MEM_LIMIT_MB`, default 4096; 0 turns
+it off) for the clean baseline and every mutant. Under the cap the 4,189 MB mutant raised
+`MemoryError` at 3,166 MB after 8.8 s and was scored killed. The exec log is kept in the session
+directory, and a module that ends INCOMPLETE prints its last lines and any kernel OOM lines. If
+shutdowns continue with the cap in place, memory was not the cause; read those lines first.
+
 ### One module's score from its shards
 
 Each shard job prints its own line per module and uploads its own sessions, as

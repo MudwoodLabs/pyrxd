@@ -120,6 +120,8 @@
 #   MUTATION_MIN_KILL_PCT  opt-in gate: fail if total kill rate is below this percentage.
 #   MUTATION_SHARD         1-based shard index for a group listed in group_shards; that job then
 #                          runs every N-th mutant only. Unset: the whole group. CI sets it.
+#   MUTATION_MEM_LIMIT_MB  address-space cap for the baseline and every mutant's test run
+#                          (default 4096; 0 = no cap). See "Memory cap" below.
 set -uo pipefail
 
 # Two steps, not one: `cd "$(git rev-parse --show-toplevel)"` outside a repo has the
@@ -436,28 +438,62 @@ group_marker() {
 # ran 330 minutes without finishing its one module, and `glyph/_inspect_core` holds 2,334 mutants.
 # A sharded group may hold several modules; each one's mutants are split N ways.
 group_shards() {
+  # RE-SIZED 2026-12-15 from the five scheduled runs 2026-11-10 to 2026-12-08 (42820230127,
+  # 44019244963, 45328439981, 46578596588, 47988846705). Rule: the slowest job time seen, or the
+  # projection for a group that never finished, split so each shard needs at most ~165 minutes,
+  # half the 330-minute timeout. The same group ran up to 1.65x slower from one week to the next
+  # (btc_wallet/taproot 8,929 s vs 14,729 s), so half is the margin. Mutant counts are from
+  # `cosmic-ray init` on 0ff5a13 (2026-12-15); several modules grew a lot since the sizes below
+  # the line were set (swap_coordinator 2,960 -> 5,426, radiant_leg 970 -> 1,666).
   case "$1" in
-    inspectcore) echo "4" ;;
+    # Measured: cancelled at 330 minutes in all 5 runs, both shards. A 31-mutant local sample ran
+    # 10.8 s/mutant against 13.4 s for network/bitcoin, whose runner rate is 8.9 s (15,728 s for
+    # 1,775 mutants, run 47988846705). ESTIMATED from that: ~7.2 s x 5,426 = ~650 minutes.
+    coordinator) echo "6" ;;
+    # Cancelled at 330 minutes in all 5 runs. Only network/bitcoin ever finished (1,775 mutants,
+    # 262 minutes). ESTIMATED at the same rate for the group's 4,817 mutants: ~710 minutes.
+    network)     echo "7" ;;
+    # Both shards cancelled in the last 3 runs, finished in 253-273 minutes before the module grew.
+    # ESTIMATED: 1,689 mutants at the rate of those runs = ~930 minutes.
+    radiantleg)  echo "6" ;;
+    # Sum of the module times one run printed: btcleg 21,121 s (47988846705 plus disposition from
+    # 44019244963) and up to 1.65x that; ethleg 18,297 s for 12 modules plus disposition (1,141
+    # mutants, never reached, ESTIMATED ~4,850 s); keys 14,221 s for 4 of 6 modules plus ~9,100 s
+    # ESTIMATED for hd/descriptor and gravity/watch/cli_secrets.
+    btcleg)      echo "4" ;;
+    ethleg)      echo "4" ;;
+    keys)        echo "4" ;;
+    # Measured: ~341 minutes of module time in 47988846705 (spv/asert scaled from 742 of 952).
+    markblock)   echo "3" ;;
+    # Measured: glyph/wave_rules alone took 17,188 s (286 minutes); cancelled at 330 in 45328439981.
+    waverules)   echo "3" ;;
+    # Measured: shard 1 ran 94-142 minutes in 4 runs and was cancelled at 330 in 44019244963.
+    gravitycore) echo "3" ;;
+    # Measured worst job times, 260-320 minutes: too close to 330.
+    gravitystate) echo "2" ;;
+    glyphlock)   echo "2" ;;
+    hdwallet)    echo "2" ;;
+    glyphscript) echo "2" ;;
+    gravitylegs) echo "2" ;;
+    glyphscan)   echo "2" ;;
+    glyphinspector) echo "2" ;;
+    # Measured: the 4 shards took up to 263-268 minutes each.
+    inspectcore) echo "7" ;;
+    # ---- sizes set before 2026-12-15, unchanged ----
     inspectcli)  echo "4" ;;
     # Run 36558376548 (scheduled, every group): these modules measured 204-219 minutes alone,
     # too close to 330 given that the same module ran up to 1.53x slower in another run.
     txpreimage)  echo "2" ;;
     dmint)       echo "2" ;;
     htlccovenant) echo "2" ;;
-    gravitycore) echo "2" ;;
     # ESTIMATED, not measured: that run was cancelled before reaching them. Sized from a 30-mutant
     # local sample of each module, scaled to the runner by a control module of the same group.
     dmintminer)  echo "3" ;;
     rswpcovenant) echo "2" ;;
-    # ESTIMATED from 30-mutant local samples (2026-09-30, the group's own test command), NOT scaled to
-    # the runner: radiant_leg 970 mutants x 9.84 s = ~159 minutes, funding_spv 2,860 x 3.42 s = ~163
-    # minutes, each before any runner slowdown. Two shards each keep a 2x slower runner under 330.
-    radiantleg)  echo "2" ;;
+    # ESTIMATED from a 30-mutant local sample (2026-09-30), NOT scaled to the runner:
+    # funding_spv 2,860 x 3.42 s = ~163 minutes. (It has 3,440 now; its jobs stop on a runner
+    # shutdown, not the timeout: see "Runner shutdowns" in docs/how-to/mutation-testing.md.)
     fundingspv)  echo "2" ;;
-    # ESTIMATED from a 30-mutant local sample of the whole module (2026-10-01), NOT scaled to the
-    # runner: 2,960 mutants x ~2.0 s for the list, plus ~7 s of the gate's test file for the ~40% the
-    # rest of the list leaves alive (12 of 30) = ~99 + ~138 = ~237 minutes, before any runner slowdown.
-    coordinator) echo "2" ;;
     cryptoutils) echo "3" ;;
     cryptohash)  echo "6" ;;
     *)           echo "1" ;;
@@ -549,6 +585,24 @@ for sig in INT TERM HUP; do
   trap "cleanup; trap - $sig EXIT; kill -s $sig \$\$" "$sig"
 done
 
+# Memory cap. A mutant that swaps an operator for `**` or `<<` can build an integer of gigabytes:
+# replayed locally (2026-12-15), `return (compact | (size << 24)) << 0xFFFFFFFF` in spv/asert grew
+# to 4,189 MB inside its 30 s timeout, and `(target ** _UINT64) << ...` to 1,875 MB. Several such
+# mutants overlapping their test files' memory is the likeliest reason, not proven on a runner,
+# for the jobs that stop with "The runner has received a shutdown signal" (fundingspv in all 5
+# runs 2026-11-10..12-08) and for `cosmic-ray exec` quitting part-way (spv/asert INCOMPLETE in 4
+# of them). Under this cap the 4,189 MB mutant raises MemoryError at 3,166 MB, after 8.8 s, and is
+# scored killed like any other failing test run. The cap applies to the clean baseline too, so a
+# group whose honest tests need more fails loudly at step 3 instead of scoring under it.
+MEM_LIMIT_MB="${MUTATION_MEM_LIMIT_MB:-4096}"
+case "$MEM_LIMIT_MB" in
+  ''|*[!0-9]*) echo "MUTATION_MEM_LIMIT_MB must be a whole number of MB (0 = no cap): $MEM_LIMIT_MB" >&2; exit 2 ;;
+esac
+if [ "$MEM_LIMIT_MB" -gt 0 ]; then
+  ulimit -S -v $((MEM_LIMIT_MB * 1024)) || { echo "could not set the ${MEM_LIMIT_MB} MB memory cap" >&2; exit 1; }
+  echo "(memory cap: ${MEM_LIMIT_MB} MB of address space per process)"
+fi
+
 total=0; killed=0; surv=0; incomplete=0; no_report=0
 for g in $GROUPS_REQUESTED; do
   # Sessions and the report of a shard carry its index, so shards can never resume or overwrite
@@ -613,7 +667,9 @@ EOF
           echo "ERROR: could not shard $sess" >&2; exit 1; }
       fi
     fi
-    cosmic-ray exec "$cfg" "$sess" >/dev/null 2>&1
+    # Its log is kept, not discarded: `cosmic-ray exec` quitting early left nothing to read.
+    cosmic-ray exec "$cfg" "$sess" >"$WORK/exec-$name$sfx.log" 2>&1
+    exec_rc=$?
     git checkout -- "src/pyrxd/$path.py" 2>/dev/null
     f_t1=$(date +%s)
     rep="$(cr-report "$sess" 2>/dev/null)"
@@ -631,6 +687,11 @@ EOF
       printf '  %-28s %4d/%d RAN  %4d killed  %4d survived  (%d%% of those run)  %ds  ** INCOMPLETE **\n' \
         "$path" "$c" "$t" "$((c - s))" "$s" "$pct" "$((f_t1 - f_t0))"
       incomplete=$((incomplete + 1))
+      echo "    cosmic-ray exec exited $exec_rc; the end of its log:" >&2
+      tail -5 "$WORK/exec-$name$sfx.log" | cut -c1-200 >&2
+      # An OOM kill shows only in the kernel log. GitHub's runners allow `sudo -n`; elsewhere it
+      # just prints nothing.
+      { sudo -n dmesg 2>/dev/null || dmesg 2>/dev/null; } | grep -iE 'out of memory|oom-kill|killed process' | tail -3 >&2
     else
       printf '  %-28s %4d mutants  %4d killed  %4d survived  (%d%% killed)  %ds\n' \
         "$path" "$t" "$((c - s))" "$s" "$pct" "$((f_t1 - f_t0))"

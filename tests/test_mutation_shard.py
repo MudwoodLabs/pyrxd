@@ -118,6 +118,50 @@ def test_shards_cut_from_SEPARATE_inits_still_partition_the_module(fresh_session
     assert sum(map(len, parts)) == len(full), "a mutant is in two shards, so it would be scored twice"
 
 
+def _cut_to(sess: Path, n: int) -> None:
+    """Keep only the first `n` mutants of a fresh session, to stand in for a tiny module."""
+    con = sqlite3.connect(sess)
+    try:
+        ids = [r[0] for r in con.execute("SELECT job_id FROM work_items ORDER BY job_id")]
+        with con:
+            for table in ("mutation_specs", "work_items"):
+                con.executemany(f"DELETE FROM {table} WHERE job_id = ?", ((j,) for j in ids[n:]))
+    finally:
+        con.close()
+
+
+def test_a_module_smaller_than_the_shard_count_leaves_the_last_shards_empty(
+    fresh_session: Path, tmp_path: Path
+) -> None:
+    """eth_wallet/keys has 3 mutants and `ethleg` runs as 4 shards, so shard 4 owns none of that
+    module. That is a correct partition and must not fail the job ("could not shard")."""
+    parts, kepts = [], []
+    for k in range(1, 5):
+        s = tmp_path / f"s{k}.sqlite"
+        shutil.copy(fresh_session, s)
+        _cut_to(s, 3)
+        kept, total = shard(str(s), k, 4)
+        assert total == 3
+        kepts.append(kept)
+        parts.append(_specs(s))
+    assert kepts == [1, 1, 1, 0]
+    assert sum(map(len, parts)) == 3 and len(set().union(*parts)) == 3
+    # The empty shard is still a session cosmic-ray reads, and its report says 0 jobs.
+    out = subprocess.run(
+        [_tool("cr-report"), str(tmp_path / "s4.sqlite")], capture_output=True, text=True, check=True
+    ).stdout
+    assert "total jobs: 0" in out, out[-300:]
+
+
+def test_a_module_as_big_as_the_shard_count_gives_every_shard_a_mutant(fresh_session: Path, tmp_path: Path) -> None:
+    """Honest path for the case above: with as many mutants as shards, none is empty."""
+    for k in range(1, 4):
+        s = tmp_path / f"s{k}.sqlite"
+        shutil.copy(fresh_session, s)
+        _cut_to(s, 3)
+        assert shard(str(s), k, 3) == (1, 3)
+
+
 def test_cr_report_counts_only_the_shard(fresh_session: Path, tmp_path: Path) -> None:
     """The production reader. `mutation_test.sh` greps `total jobs:` out of `cr-report`."""
     s = tmp_path / "s.sqlite"
@@ -169,6 +213,49 @@ def test_the_script_refuses_a_shard_for_a_group_that_is_not_sharded() -> None:
     )
     assert r.returncode == 2, (r.returncode, r.stdout[-300:], r.stderr[-300:])
     assert "has 1 shard(s)" in r.stderr
+
+
+def _run_with_fake_pytest(tmp_path: Path, mem_limit: str) -> subprocess.CompletedProcess[str]:
+    """Run the script with a `pytest` that prints its own `ulimit -v` and FAILS, so the baseline
+    is red and the script stops before it mutates anything, whatever the cap does."""
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "pytest").write_text('#!/bin/sh\necho "FAKE-PYTEST ulimit-v=$(ulimit -v)"\nexit 1\n')
+    (fake / "pytest").chmod(0o755)
+    path = f"{fake}{os.pathsep}{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}"
+    env = {**os.environ, "PATH": path, "MUTATION_MEM_LIMIT_MB": mem_limit}
+    env.pop("MUTATION_SHARD", None)
+    return subprocess.run(
+        ["bash", str(_ROOT / "scripts" / "mutation_test.sh"), "spv"],
+        cwd=_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def test_the_baseline_and_mutants_run_under_the_memory_cap(tmp_path: Path) -> None:
+    """A mutant like `x << 0xFFFFFFFF` grew to 4 GB in its 30 s timeout. The cap is set in the
+    script's own shell, so the baseline and `cosmic-ray exec` (and its test runs) inherit it."""
+    r = _run_with_fake_pytest(tmp_path, "4096")
+    assert r.returncode == 1 and "baseline is NOT green" in r.stderr, (r.returncode, r.stderr[-300:])
+    assert f"FAKE-PYTEST ulimit-v={4096 * 1024}" in r.stderr, r.stderr[-300:]
+    assert "(memory cap: 4096 MB" in r.stdout, r.stdout[-300:]
+
+
+def test_a_zero_memory_cap_means_none(tmp_path: Path) -> None:
+    """Honest path for the cap: 0 turns it off for a box that needs more."""
+    r = _run_with_fake_pytest(tmp_path, "0")
+    assert r.returncode == 1, (r.returncode, r.stderr[-300:])
+    assert "FAKE-PYTEST ulimit-v=unlimited" in r.stderr, r.stderr[-300:]
+
+
+def test_a_malformed_memory_cap_is_refused(tmp_path: Path) -> None:
+    r = _run_with_fake_pytest(tmp_path, "4G")
+    assert r.returncode == 2, (r.returncode, r.stderr[-300:])
+    assert "MUTATION_MEM_LIMIT_MB must be a whole number" in r.stderr
+    assert "FAKE-PYTEST" not in r.stderr + r.stdout
 
 
 # --- combining shard scores (scripts/mutation_shard_scores.py) ---------------------------------
