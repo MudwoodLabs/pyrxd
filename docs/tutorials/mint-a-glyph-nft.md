@@ -18,8 +18,8 @@ explains how to flip to a real wallet.
 
 **Prerequisites**
 
-- pyrxd 0.8.0 (`pip install "pyrxd>=0.8.0"`)
-- Python 3.11+
+- a current pyrxd (`pip install -U pyrxd`)
+- Python 3.10+
 - `websockets` (`pip install websockets`) — only needed if you actually
   fetch UTXOs or broadcast
 
@@ -88,8 +88,9 @@ metadata = GlyphMetadata(
 )
 ```
 
-On-chain media is capped at 100 KB; the constructor will raise
-`ValidationError` if you exceed that. For larger media, use
+There is no per-media cap on `GlyphMedia`; the whole CBOR payload is
+capped at 262,144 bytes (256 KiB), and `encode_payload` raises
+`ValidationError` beyond that. For larger media, use
 `image_url=` (HTTPS) or `image_ipfs=` (IPFS CID) instead and let
 wallets fetch the bytes off-chain.
 
@@ -137,7 +138,8 @@ print(f"CBOR payload:        {commit_result.cbor_bytes.hex()}")
 print(f"Commit script:       {commit_result.commit_script.hex()}")
 ```
 
-`prepare_commit` returns a `CommitResult` with four fields:
+`prepare_commit` returns a `CommitResult` with these fields (plus an optional `delegate_ref`, `None`
+for a plain NFT):
 
 - `commit_script` — the locking-script bytes for `vout[0]` of the
   commit tx (a "gly hashlock" output).
@@ -148,10 +150,10 @@ print(f"Commit script:       {commit_result.commit_script.hex()}")
 - `estimated_fee` — rough estimate (in photons) of what the commit tx
   will cost to broadcast.
 
-You still have to build the actual `Transaction`. The full reference
-implementation is in
+You still have to build the actual `Transaction`. See
+`GlyphMinter.commit_nft` / `reveal_nft` (`src/pyrxd/glyph/mint.py`), which
 [`examples/glyph_mint_demo.py`](https://github.com/MudwoodLabs/pyrxd/blob/main/examples/glyph_mint_demo.py)
-— look for `build_commit_tx`. It:
+calls, for the transaction assembly. The commit transaction:
 
 1. Spends one or more P2PKH UTXOs from your address.
 2. Creates `vout[0]` with `commit_result.commit_script` and a value
@@ -200,8 +202,9 @@ a commit and the reveal that spends it can legitimately land in the
 same block (see `pyrxd.glyph.mint.DEFAULT_MINT_CONFIRMATIONS` for the
 evidence). Waiting is about mempool-eviction and propagation risk.
 
-The demo script saves the commit txid, vout, and the exact CBOR
-payload bytes to `/tmp/glyph_mint_resume.json` between the two phases.
+The demo persists the pending mint (commit txid, vout, and the exact CBOR
+payload bytes) with `JsonFilePendingStore` before broadcasting, and resumes
+with `COMMIT_TXID=<txid>`.
 Do something similar in your own script — if the reveal step crashes
 you do not want to lose the CBOR bytes, because regenerating them from
 `GlyphMetadata` will only match if every field is byte-equal.
@@ -237,7 +240,9 @@ print(f"ScriptSig suffix ({len(reveal_scripts.scriptsig_suffix)} bytes): "
       f"{reveal_scripts.scriptsig_suffix.hex()}")
 ```
 
-`RevealScripts` has two fields:
+`RevealScripts` has more fields than the two you need here (the dataclass
+also carries an optional `delegate_burn_script` and a required
+`registration_fee_output`, `None` unless a WAVE registration fee applies):
 
 - `locking_script` — the 63-byte singleton NFT script for `vout[0]`
   of the reveal tx. This is the script that *is* your NFT.
@@ -249,7 +254,7 @@ print(f"ScriptSig suffix ({len(reveal_scripts.scriptsig_suffix)} bytes): "
 The reveal tx itself spends the commit output (`vin[0]`) and produces
 one NFT output. Again, the wiring lives in
 [`examples/glyph_mint_demo.py`](https://github.com/MudwoodLabs/pyrxd/blob/main/examples/glyph_mint_demo.py)
-— `build_reveal_tx` is the relevant helper.
+— `GlyphMinter.reveal_nft` is the relevant call.
 
 > **`is_nft=True` is load-bearing.** `prepare_reveal` cross-checks
 > this flag against the protocol field inside `cbor_bytes`. If the
@@ -282,7 +287,8 @@ The default is dry-run. You only broadcast if the operator goes out of
 their way to set `DRY_RUN=0`. Treat any inversion of that default —
 broadcasting by default and requiring opt-out — as a bug.
 
-A second, stricter pattern the demo also uses for high-risk paths is
+A second, stricter pattern some other examples (e.g.
+`examples/dmint_claim_demo.py`) use for high-risk paths is
 an `I_UNDERSTAND_THIS_IS_REAL` env var. For a tutorial NFT mint
 `DRY_RUN=0` alone is enough, but the pattern is worth knowing about
 when you graduate to scripts that move real value.
@@ -294,14 +300,15 @@ when you graduate to scripts that move real value.
 With `DRY_RUN=0` and a funded key, the script prints something like:
 
 ```
-=== Glyph NFT minted successfully! ===
-  Commit txid: <64-hex-chars>
-  Reveal txid: <64-hex-chars>
-  NFT ref:     <commit_txid>:0
-  Owner:       <radiant-address>
+=== NFT minted ===
+  commit txid: <64-hex-chars>
+  reveal txid: <64-hex-chars>
+  glyph ref:   <txid>:<vout>   <- permanent token identity
+  reveal fee:  <N> photons
+  owner:       <radiant-address>
 ```
 
-The `NFT ref` is the permanent identity of your NFT. Any Radiant
+The `glyph ref` is the permanent identity of your NFT. Any Radiant
 wallet or indexer that scans the reveal tx will see a 63-byte
 singleton output bound to that ref, owned by `<radiant-address>`.
 

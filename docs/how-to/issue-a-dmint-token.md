@@ -166,7 +166,7 @@ The command builds a **commit** transaction (an FT-commit hashlock plus
 `token_ref` and one outpoint per contract:
 
 ```text
-dMint contract deployed!
+dMint V1 contract deployed!
   commit txid:  ab12…
   reveal txid:  cd34…
   token_ref:    ab12…:0

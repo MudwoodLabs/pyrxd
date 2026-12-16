@@ -282,8 +282,8 @@ the migration is mechanical:
    `build_mint_scriptsig(nonce, result.input_hash, result.output_hash, nonce_width=...)`.
 
 There are no other public-API breaks in 0.5.0. The deploy-side
-`prepare_dmint_deploy_v1` (and its `DmintV1DeployParams` /
-`DmintV1DeployResult` types) are new additions — see
+`GlyphBuilder.prepare_dmint_deploy` (given a `DmintV1DeployParams`) and the
+`DmintV1DeployParams` / `DmintV1DeployResult` types are new additions — see
 [V1 dMint deploys](../concepts/dmint-v1-deploy.md) for the deploy-side
 concept page.
 

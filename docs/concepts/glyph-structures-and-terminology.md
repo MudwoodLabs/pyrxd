@@ -254,7 +254,7 @@ id.
 
 ### dMint claim — the shape miners produce
 
-A V1 dMint mint transaction: 4 outputs.
+A V1 dMint mint transaction: 4 outputs when an OP_RETURN message is supplied (output 2 is omitted otherwise); on the final mint, output 0 is a 0-photon burn script, not a re-emitted contract.
 
 ```
 vout  0      1 photon       dmint        — the re-emitted contract (lets the next miner claim too)
