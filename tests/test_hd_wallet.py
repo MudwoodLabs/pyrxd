@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import os
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -220,6 +222,29 @@ def _reload_wallet_with_path(path: str) -> type[HdWallet]:
     return pyrxd.hd.wallet.HdWallet
 
 
+@contextlib.contextmanager
+def _reloaded_modules_restored() -> Iterator[None]:
+    """Undo `_reload_wallet_with_path`: put back the env var AND the modules' original objects.
+
+    Reloading the modules a second time restores the 512' default but not identity: every class
+    and constant would be a fresh object, while modules imported earlier (the CLI, the agent) keep
+    the old ones. So snapshot the two module namespaces and write them back.
+    """
+
+    prior = os.environ.get("RXD_PY_SDK_BIP44_DERIVATION_PATH")
+    saved = {m: dict(vars(m)) for m in (pyrxd.constants, pyrxd.hd.wallet)}
+    try:
+        yield
+    finally:
+        if prior is None:
+            os.environ.pop("RXD_PY_SDK_BIP44_DERIVATION_PATH", None)
+        else:
+            os.environ["RXD_PY_SDK_BIP44_DERIVATION_PATH"] = prior
+        for module, namespace in saved.items():
+            vars(module).clear()
+            vars(module).update(namespace)
+
+
 class TestBip44PathOverride:
     LEGACY_236_EXTERNAL_0 = "1K6LZdwpKT5XkEZo2T2kW197aMXYbYMc4f"  # BSV coin type
     LEGACY_0_EXTERNAL_0 = "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA"  # Photonic-verified
@@ -229,16 +254,22 @@ class TestBip44PathOverride:
         # Snapshot, run the test, restore. Other tests in this file
         # depend on the 512' default — leaking a 236' override across
         # tests would silently break them.
-        import os
+        with _reloaded_modules_restored():
+            yield
 
-        prior = os.environ.get("RXD_PY_SDK_BIP44_DERIVATION_PATH")
-        yield
-        if prior is None:
-            os.environ.pop("RXD_PY_SDK_BIP44_DERIVATION_PATH", None)
-        else:
-            os.environ["RXD_PY_SDK_BIP44_DERIVATION_PATH"] = prior
-        importlib.reload(pyrxd.constants)
-        importlib.reload(pyrxd.hd.wallet)
+    def test_restore_puts_back_the_original_classes(self):
+        # A reload re-executes `class Network(Enum)`, so it makes a NEW class. Restoring by
+        # reloading again (as this fixture used to) left `pyrxd.constants.Network` a different
+        # object from the one every module imported earlier holds, and an identity check in a
+        # later test file failed only in a fixed order: `assert <Network.TESTNET> is
+        # <Network.TESTNET>` in tests/cli/test_security_paths.py, the mutation lane's hdseed
+        # baseline (-p no:randomly), every week.
+        network, wallet_cls = pyrxd.constants.Network, pyrxd.hd.wallet.HdWallet
+        with _reloaded_modules_restored():
+            _reload_wallet_with_path("m/44'/236'/0'")
+            assert pyrxd.constants.Network is not network  # the reload really made new objects
+        assert pyrxd.constants.Network is network
+        assert pyrxd.hd.wallet.HdWallet is wallet_cls
 
     def test_override_to_legacy_bsv_coin_type_changes_address(self):
         cls = _reload_wallet_with_path("m/44'/236'/0'")
