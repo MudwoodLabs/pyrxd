@@ -1079,19 +1079,32 @@ another implementation's bytes and then report the mismatch as a forgery.
 
 ### 10.3 What the signature covers
 
-Verification reconstructs the signing input from a **decoded** metadata object
-(`src/pyrxd/glyph/creator.py:124-126`). It therefore attests to the field set
-pyrxd models, not to the bytes on chain. Measured behaviour:
+For metadata decoded from chain, verification rebuilds the signing input from the
+**original on-chain bytes**, not from the decoded object
+(`src/pyrxd/glyph/creator.py:114-161`, called at `:261`). Only `creator.sig` is
+blanked, in place. Metadata built in memory, with no source bytes, falls back to
+the canonical encoding of the object. Measured behaviour:
 
-- Adding an unknown top-level CBOR field to a signed payload does **not**
-  invalidate the signature under pyrxd's verifier — the field is dropped on decode
-  and never reaches the reconstructed signing input.
-- A payload whose `main.b` uses CBOR tag 64 does not round-trip: re-encoding a
-  decoded copy yields different bytes and a different payload hash (verified
-  against `tests/fixtures/glyph_reveal_cbor.bin`).
+- Adding an unknown top-level CBOR field to a signed payload **does** invalidate
+  the signature: the field is in the bytes the verifier hashes, so the result is
+  `(False, "signature mismatch")`.
+- A signed payload whose `main.b` uses CBOR tag 64 verifies, because the verifier
+  never re-encodes the decoded copy. The decoder does not model that tag, so the
+  decoded object differs from the signed bytes, and the verifier says so (next
+  paragraph).
 
-An implementation MUST NOT describe a valid creator signature as "the creator
-signed this token's on-chain metadata". It signed the modelled subset.
+A valid signature over the on-chain bytes does not by itself mean the creator
+signed what pyrxd *displays*: the decoder normalises some fields (a wrong-typed
+`loc`, tag-64 `main.b`). When the canonical form of the decoded object differs
+from the signed bytes, `verify_creator_signature` returns `True` with a non-empty
+reason saying the shown metadata is not byte-identical to what was signed
+(`src/pyrxd/glyph/creator.py:285-291`). An implementation MUST NOT present such a
+result as "the creator signed the metadata shown".
+
+> **Changed after 0.23.0.** Earlier revisions of this section described a verifier
+> that re-encoded the decoded object, so an unknown field did not invalidate a
+> signature and the signature attested only to the field set pyrxd models. That
+> verifier also reported honest tokens with a normalised field as forged.
 
 ## 11. Royalties are advisory
 
@@ -1118,13 +1131,17 @@ binding on a *holder* who simply transfers, because the holder chooses the
 transaction. pyrxd does not ship a listing covenant.
 
 Arithmetic, for implementations that choose to honour a royalty
-(`src/pyrxd/glyph/royalty.py:114-197`):
+(`src/pyrxd/glyph/royalty.py:153-175`):
 
 ```
-due = max(minimum, floor(sale_price * bps / 10_000))
+due = min(max(minimum, floor(sale_price * bps / 10_000)), sale_price)
 ```
 
-with `bps` in `[0, 10000]`. With `splits`, each recipient receives
+with `bps` in `[0, 10000]`. The outer `min` caps the total at the sale price.
+`minimum` is any integer `>= 0` the creator chose at mint, and the payment comes
+from the funding inputs of whoever moves the token, so without the cap a declared
+`minimum` could spend an unbounded amount of an honest wallet's RXD. Photonic has
+no cap (§15). With `splits`, each recipient receives
 `floor(due * split_bps / bps)` and the residue goes to the top-level `address`, so
 `sum(payouts) == due` exactly. Payouts are plain 25-byte P2PKH outputs carrying no
 ref — which is precisely what makes a royalty safe to attach to an FT transfer: a
@@ -1133,7 +1150,14 @@ out of the transaction's RXD side, never out of the token side
 (`src/pyrxd/glyph/royalty.py:245-254`).
 
 `sale_price` is the consideration the seller receives. There is no royalty on a
-gift; a flat per-move fee is expressed as `minimum` with `sale_price = 0`.
+gift: with `sale_price = 0` the cap makes `due = 0` whatever `minimum` says, so
+pyrxd cannot express a flat per-transfer fee. A `minimum` raises the payment on a
+sale toward the sale price, never past it.
+
+Whether a builder pays at all follows `royalty.enforced` by default
+(`src/pyrxd/glyph/ft.py:504-531`): with `pay_royalty=None` it pays only when
+`enforced` is true, `pay_royalty=True` pays regardless, and `pay_royalty=False`
+never pays.
 
 ## 12. Conformance requirements
 
@@ -1395,8 +1419,9 @@ behaviour stay on chain and a reader still has to handle them.
 |---|---|---|---|
 | Envelope encoding | Producer-order CBOR (the mainnet fixture is non-canonical — §14) | RFC 8949 canonical | Determinism across source refactors and re-encoders (`src/pyrxd/glyph/payload.py:33-73`). Consumers on both sides must accept either (§4.2). |
 | Royalty `minimum` with `splits` | Each split computed independently; `minimum` never consulted, so a royalty declaring `bps=100, minimum=50000` pays the minimum with one recipient and ignores it with two | Total computed once, then divided | Photonic's version can pay the creator less than the recorded terms (`src/pyrxd/glyph/royalty.py:76-81`). |
+| Royalty total | `max(minimum, floor(sale_price * bps / 10_000))`, uncapped | Same, capped at `sale_price`; `sale_price = 0` pays nothing | `minimum` is unbounded and paid from the mover's inputs, so a royalty larger than the sale is refused as a spend (`src/pyrxd/glyph/royalty.py:153-175`). |
 | Royalty residue | Flooring loss and any uncovered bps are dropped | Routed to the top-level address; `sum(payouts) == due` exactly | Same reason. |
-| Royalty `enforced` flag | Returns *no* outputs when `enforced` is false — making an advisory royalty mean "never paid" | No branch on the flag; passing a royalty is the decision to pay it | The flag is display/policy metadata, not a payment switch (`src/pyrxd/glyph/royalty.py:70-74`). |
+| Royalty `enforced` flag | Returns *no* outputs when `enforced` is false, with no override — making an advisory royalty mean "never paid" | Pays iff `enforced` by default; `pay_royalty=True` pays an advisory royalty anyway, `pay_royalty=False` never pays | The default follows the creator's stated terms, and a caller can still choose to honour an advisory royalty (`src/pyrxd/glyph/royalty.py:88-109`). |
 | `dmint.premine` consistency | No bounds or consistency checks at all | Deploy refused if the advertised premine ≠ the emitted premine | A mismatch is a permanently mis-reported supply and it is silent (`src/pyrxd/glyph/builder.py` `_assert_declared_dmint_matches`). |
 | Mutable NFT script size | Documented as 175 bytes | 174 bytes | 174 is what the regex and the built script actually are (`src/pyrxd/glyph/script.py:1010-1011`). |
 | V2 dMint Part A | Older shape prefixed `51 75` (`OP_1 OP_DROP`) | Opens directly at `c0 c8`, matching the post-2026-05-26 canonical redesign | Byte-matched to the current canonical source and validated by golden vector (`src/pyrxd/glyph/dmint/builders.py` `_PART_A`). |
