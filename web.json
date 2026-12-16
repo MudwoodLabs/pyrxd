@@ -201,7 +201,14 @@
     "2026-12-14": {
       "/pyrxd/api/glyph.html": 1
     },
-    "2026-12-15": {}
+    "2026-12-15": {
+      "/inspect": 1,
+      "/pyrxd/swap-order-wire-format.html": 1,
+      "/pyrxd/tutorials/": 2
+    },
+    "2026-12-16": {
+      "/pyrxd/": 1
+    }
   },
   "visits": {
     "2026-11-09": {
@@ -405,6 +412,13 @@
     "2026-12-14": {
       "/pyrxd/api/glyph.html": 1
     },
-    "2026-12-15": {}
+    "2026-12-15": {
+      "/inspect": 1,
+      "/pyrxd/swap-order-wire-format.html": 1,
+      "/pyrxd/tutorials/": 2
+    },
+    "2026-12-16": {
+      "/pyrxd/": 1
+    }
   }
 }
