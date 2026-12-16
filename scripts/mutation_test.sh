@@ -490,10 +490,10 @@ group_shards() {
     # local sample of each module, scaled to the runner by a control module of the same group.
     dmintminer)  echo "3" ;;
     rswpcovenant) echo "2" ;;
-    # ESTIMATED from a 30-mutant local sample (2026-09-30), NOT scaled to the runner:
-    # funding_spv 2,860 x 3.42 s = ~163 minutes. (It has 3,440 now; its jobs stop on a runner
-    # shutdown, not the timeout: see "Runner shutdowns" in docs/how-to/mutation-testing.md.)
-    fundingspv)  echo "2" ;;
+    # Measured: run 49497436970 (2026-12-15) finished its 1,720-mutant shards in 281 and 300
+    # minutes (17,983 s for one); run 49624000392 cancelled both at 330. Over 3,440 mutants that is
+    # at least ~660 minutes, so 5 shards of ~132.
+    fundingspv)  echo "5" ;;
     cryptoutils) echo "3" ;;
     cryptohash)  echo "6" ;;
     *)           echo "1" ;;
