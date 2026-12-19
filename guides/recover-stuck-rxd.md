@@ -136,11 +136,11 @@ successful result looks like this:
 ```
 Found funds. Recover with the wallet that derives the matching path:
 
-  0.10000000 RXD  m/44'/0'/0'/0/0
-      coin type 0 — legacy
+  10,000,000 photons (0.10000000 RXD)  m/44'/0'/0'/0/0
+      coin type 0 — legacy (Photonic <= v2 / Electron-Radiant / Chainbow)
       1CB9FyqzQiyjUw9gXyYmjHNUxjG8gQScYh
 
-Total confirmed   0.10000000 RXD
+Total confirmed   10,000,000 photons (0.10000000 RXD)
 ```
 
 The important part is the **coin type** (here, `0`) — note it down. You'll use
@@ -184,11 +184,11 @@ about to do and asks you to confirm:
 
 ```
   Sweep:
-    from path:   m/44'/0'/0'
+    from path:   m/44'/0'/0' (legacy (Photonic <= v2 / Electron-Radiant / Chainbow))
     inputs:      1 UTXO(s)
-    total found: 0.10000000 RXD
-    network fee: 0.01920000 RXD
-    you receive: 0.08080000 RXD
+    total found: 10,000,000 photons (0.10000000 RXD)
+    network fee: 1,920,000 photons (0.01920000 RXD)
+    you receive: 8,080,000 photons (0.08080000 RXD)
     to address:  1FzegoRZEXAPKztjVSkiX9VfK7s2ecwMGM
 
 Broadcast this sweep? [y/N]:
@@ -287,7 +287,7 @@ If Step 2 finds nothing even though the explorer shows your balance:
 1. Re-check every seed word and the order — one wrong word changes everything.
 2. Widen the search:
    ```
-   pyrxd wallet recover --scan --coin-types 0,512 --accounts 0,1,2,3
+   pyrxd wallet recover --scan --coin-types 0,512,236 --accounts 0,1,2,3
    ```
 3. Confirm the funded address on an explorer and check whether it matches any
    address the scan derived. If it matches none, your old wallet may have used
