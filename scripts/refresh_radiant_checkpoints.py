@@ -54,6 +54,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
+from pyrxd.security.errors import NetworkError
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TARGET = REPO_ROOT / "src" / "pyrxd" / "spv" / "radiant_checkpoints.py"
 NETWORK = "mainnet"
@@ -383,21 +385,41 @@ def _servers() -> tuple[str, ...]:
     return tuple(DEFAULT_ENDPOINTS[NETWORK])
 
 
+#: A server that cannot be reached is skipped, not trusted and not fatal. A server that IS reached and
+#: answers wrongly raises :class:`Disagreement`, which is never caught here. ``ssl.SSLError`` is an ``OSError``.
+_UNREACHABLE = (NetworkError, OSError)
+
+
+def _skip(url: str, exc: BaseException) -> None:
+    print(f"skipping unreachable server {url}: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+
 async def _collect(
     servers: Sequence[str], node_argv: Sequence[str] | None, min_depth: int, only: Sequence[int] | None
 ) -> tuple[int, list[int], dict[str, dict[int, str]]]:
     tips: dict[str, int] = {}
     for url in servers:
-        tips[url] = await _tip(url)
+        try:
+            tips[url] = await _tip(url)
+        except _UNREACHABLE as exc:
+            _skip(url, exc)
     node_tip = None
     if node_argv:
         node_tip, _ = node_hashes(node_argv, [])
         tips["node"] = node_tip
+    if not tips:
+        raise Disagreement("no source answered: every ElectrumX server was unreachable and no node was given")
     tip = min(tips.values())
     heights = list(only) if only is not None else checkpoint_heights(tip, min_depth)
     answers: dict[str, dict[int, str]] = {}
-    for url in servers:
-        _, answers[url] = await electrumx_hashes(url, heights)
+    for url in list(tips):
+        if url == "node":
+            continue
+        try:
+            _, answers[url] = await electrumx_hashes(url, heights)
+        except _UNREACHABLE as exc:
+            _skip(url, exc)
+            del tips[url]
     if node_argv:
         _, answers["node"] = node_hashes(node_argv, heights)
     print(f"tips: {tips}; using {tip}; {len(heights)} heights", file=sys.stderr)
@@ -459,7 +481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         from pyrxd.spv import radiant_checkpoints as shipped
 
-        interval = _interval_answers(servers, node_argv, table)
+        interval = _interval_answers([u for u in servers if u in answers], node_argv, table)
         work = reconcile_interval(interval, table)
         recorded = (
             shipped.LAST_INTERVAL_MAX_WORK[NETWORK],
@@ -484,11 +506,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     tip, heights, answers = asyncio.run(_collect(servers, node_argv, args.min_depth, None))
     table = reconcile(answers, heights, genesis)
-    interval = _interval_answers(servers, node_argv, table)
+    # Name only the servers that answered: the module's prose says every listed server agreed.
+    answered = [u for u in servers if u in answers]
+    interval = _interval_answers(answered, node_argv, table)
     max_work, max_work_height, cp_work = reconcile_interval(interval, table)
     text = render_module(
         table,
-        servers=servers,
+        servers=answered,
         node_cli=args.node_cli,
         pinned_at_tip=tip,
         min_depth=args.min_depth,
