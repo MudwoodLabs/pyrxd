@@ -54,7 +54,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from pyrxd.security.errors import NetworkError
+from pyrxd.security.errors import NetworkError, ServerInconsistencyError, TlsPinMismatchError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TARGET = REPO_ROOT / "src" / "pyrxd" / "spv" / "radiant_checkpoints.py"
@@ -385,13 +385,18 @@ def _servers() -> tuple[str, ...]:
     return tuple(DEFAULT_ENDPOINTS[NETWORK])
 
 
-#: A server that cannot be reached is skipped, not trusted and not fatal. A server that IS reached and
-#: answers wrongly raises :class:`Disagreement`, which is never caught here. ``ssl.SSLError`` is an ``OSError``.
+#: A server that cannot be reached when first asked for its tip is skipped, not trusted and not
+#: fatal. Once it has answered, any later failure ends the run: a server that answers wrongly or
+#: malformed, or stops answering, is never quietly dropped. A TLS pin mismatch or an inconsistent
+#: server is a sign of tampering, not of an outage, so it is fatal too. ``ssl.SSLError`` is an
+#: ``OSError``, and the client wraps connect failures in :class:`NetworkError`.
 _UNREACHABLE = (NetworkError, OSError)
+_NEVER_SKIP = (TlsPinMismatchError, ServerInconsistencyError)
 
 
 def _skip(url: str, exc: BaseException) -> None:
-    print(f"skipping unreachable server {url}: {type(exc).__name__}: {exc}", file=sys.stderr)
+    cause = f" (cause: {type(exc.__cause__).__name__}: {exc.__cause__})" if exc.__cause__ else ""
+    print(f"skipping unreachable server {url}: {type(exc).__name__}: {exc}{cause}", file=sys.stderr)
 
 
 async def _collect(
@@ -401,6 +406,8 @@ async def _collect(
     for url in servers:
         try:
             tips[url] = await _tip(url)
+        except _NEVER_SKIP:
+            raise
         except _UNREACHABLE as exc:
             _skip(url, exc)
     node_tip = None
@@ -415,11 +422,7 @@ async def _collect(
     for url in list(tips):
         if url == "node":
             continue
-        try:
-            _, answers[url] = await electrumx_hashes(url, heights)
-        except _UNREACHABLE as exc:
-            _skip(url, exc)
-            del tips[url]
+        _, answers[url] = await electrumx_hashes(url, heights)
     if node_argv:
         _, answers["node"] = node_hashes(node_argv, heights)
     print(f"tips: {tips}; using {tip}; {len(heights)} heights", file=sys.stderr)
