@@ -376,6 +376,40 @@ def test_a_reachable_server_with_a_different_hash_still_fails(monkeypatch: pytes
         refresh.reconcile(answers, heights, G)
 
 
+@pytest.mark.parametrize("exc_name", ["TlsPinMismatchError", "ServerInconsistencyError"])
+def test_a_tip_failure_that_signals_tampering_ends_the_run(monkeypatch: pytest.MonkeyPatch, exc_name: str) -> None:
+    """Both are NetworkError subclasses, so ``_UNREACHABLE`` would skip them without ``_NEVER_SKIP``."""
+    from pyrxd.security import errors
+
+    exc_type = getattr(errors, exc_name)
+    assert issubclass(exc_type, errors.NetworkError)
+    ok = {0: G, 2016: A}
+    _fake_servers(monkeypatch, {_S_R4P: exc_type("pin"), _S_CORE: ok, _S_BLADE: ok})
+    with pytest.raises(exc_type, match="pin"):
+        _collect([_S_R4P, _S_CORE, _S_BLADE])
+
+
+def test_a_hash_failure_after_the_tip_answered_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pyrxd.security.errors import NetworkError
+
+    ok = {0: G, 2016: A}
+    _fake_servers(monkeypatch, {_S_R4P: ok, _S_CORE: ok, _S_BLADE: ok})
+
+    async def hashes(url: str, heights):
+        if url == _S_BLADE:
+            raise NetworkError("dropped after the tip")
+        return 100_000, {h: ok[h] for h in heights}
+
+    monkeypatch.setattr(refresh, "electrumx_hashes", hashes)
+    with pytest.raises(NetworkError, match="dropped after the tip"):
+        _collect([_S_R4P, _S_CORE, _S_BLADE])
+
+
+# Honest-path pair for the two tests above: a plain NetworkError from the tip query is still skipped.
+# Covered by test_an_unreachable_server_is_skipped_and_named (NetworkError at tip) and
+# test_skipping_leaves_the_two_operator_rule_in_force (OSError at tip).
+
+
 def test_write_names_only_the_servers_that_answered(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """``main(["--write"])`` end to end, no network: one of three servers is unreachable.
 
