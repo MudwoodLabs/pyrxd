@@ -220,7 +220,14 @@
       "/pyrxd/tutorials/": 1
     },
     "2026-12-19": {
-      "/pyrxd/concepts/index.html": 1
+      "/pyrxd/concepts/gravity.html": 1,
+      "/pyrxd/concepts/index.html": 1,
+      "/pyrxd/how-to/spv-verification-pitfalls.html": 1,
+      "/pyrxd/how-to/use-the-public-testnet.html": 1,
+      "/pyrxd/index.html": 1
+    },
+    "2026-12-20": {
+      "/pyrxd/tutorials/": 1
     }
   },
   "visits": {
@@ -444,7 +451,14 @@
       "/pyrxd/tutorials/": 1
     },
     "2026-12-19": {
-      "/pyrxd/concepts/index.html": 1
+      "/pyrxd/concepts/gravity.html": 1,
+      "/pyrxd/concepts/index.html": 1,
+      "/pyrxd/how-to/spv-verification-pitfalls.html": 1,
+      "/pyrxd/how-to/use-the-public-testnet.html": 1,
+      "/pyrxd/index.html": 1
+    },
+    "2026-12-20": {
+      "/pyrxd/tutorials/": 1
     }
   }
 }
