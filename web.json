@@ -227,8 +227,14 @@
       "/pyrxd/index.html": 1
     },
     "2026-12-20": {
-      "/pyrxd/tutorials/": 1
-    }
+      "/pyrxd/concepts/covenant-building-blocks.html": 1,
+      "/pyrxd/concepts/external-miner-protocol.html": 1,
+      "/pyrxd/concepts/parallel-mining.html": 1,
+      "/pyrxd/concepts/radiant-fts-are-on-chain.html": 1,
+      "/pyrxd/how-to/run-a-two-host-swap-dry-run.html": 1,
+      "/pyrxd/tutorials/": 2
+    },
+    "2026-12-21": {}
   },
   "visits": {
     "2026-11-09": {
@@ -458,7 +464,13 @@
       "/pyrxd/index.html": 1
     },
     "2026-12-20": {
-      "/pyrxd/tutorials/": 1
-    }
+      "/pyrxd/concepts/covenant-building-blocks.html": 1,
+      "/pyrxd/concepts/external-miner-protocol.html": 1,
+      "/pyrxd/concepts/parallel-mining.html": 1,
+      "/pyrxd/concepts/radiant-fts-are-on-chain.html": 1,
+      "/pyrxd/how-to/run-a-two-host-swap-dry-run.html": 1,
+      "/pyrxd/tutorials/": 2
+    },
+    "2026-12-21": {}
   }
 }
