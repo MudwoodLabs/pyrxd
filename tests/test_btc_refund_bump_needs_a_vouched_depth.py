@@ -1,0 +1,203 @@
+"""One BTC source's word that our refund is mined must not stop the fee bump (0.30.0 release review, B-1).
+
+Since #1021 a spender's depth needs ``max(quorum, n // 2 + 1)`` sources, and reads ``None`` when fewer
+answer. The coordinator took the deepest SINGLE answer in place of that missing depth, so on a panel of
+four or more one source saying "1 deep" held the refund at its first fee for good, logged at INFO only.
+
+The panels here: the sources that hold the refund in their mempool answer its depth; the rest never saw it
+and answer "not found" for its txid, as an Esplora 404 does. The liar is tried at index 0 (the broadcaster)
+and at the last index. On three sources two answers are a majority, so that panel is the control.
+"""
+
+from __future__ import annotations
+
+import logging
+
+import pytest
+
+from pyrxd.btc_wallet import taproot as t
+from pyrxd.gravity import swap_coordinator as sc
+from pyrxd.gravity.swap_state import SwapState
+from pyrxd.security.errors import NetworkError
+from tests._fake_btc_chain import FakeBtcSource
+from tests.test_btc_counter_refund_coordinator import BURIAL, _fee, _Swap
+
+
+def _never_saw_the_refund(src: FakeBtcSource) -> None:
+    """*src* reads the HTLC unspent and answers "not found" for every transaction but the funding."""
+    funding, honest_depth, honest_block = src.chain.funding_txid, src.confirmations, src.tx_block
+    src.hide_spender = True
+
+    async def confirmations(txid):
+        if txid != funding:
+            raise NetworkError("404 Transaction not found")
+        return await honest_depth(txid)
+
+    async def tx_block(txid):
+        if txid != funding:
+            raise NetworkError("404 Transaction not found")
+        return await honest_block(txid)
+
+    src.confirmations, src.tx_block = confirmations, tx_block
+
+
+def _sees_the_refund_again(src: FakeBtcSource) -> None:
+    del src.confirmations, src.tx_block  # back to the class's honest answers
+    src.hide_spender = False
+
+
+def _panel(tmp_path, n: int, holders: set[int], liars: dict[int, int]) -> _Swap:
+    """*n* sources at quorum 2: *holders* see the refund, *liars* maps an index to the depth it claims."""
+    s = _Swap(tmp_path, n=n)
+    for i, src in enumerate(s.sources):
+        if i not in holders:
+            _never_saw_the_refund(src)
+        if i in liars:
+            src.lie_depth = liars[i]
+    return s
+
+
+def _clock(monkeypatch) -> list[float]:
+    clock = [0.0]
+    monkeypatch.setattr(sc, "_monotonic", lambda: clock[0])
+    return clock
+
+
+async def _send_then_wait(s: _Swap, clock: list[float]):
+    """Send the refund, first see it pending, and run one pass after the wait."""
+    coord = s.coord()
+    await coord.taker_refund_btc()
+    await coord.taker_refund_btc()
+    assert len(s.sent) == 1, "bumped before REFUND_REPLACE_AFTER_S"
+    clock[0] += sc.REFUND_REPLACE_AFTER_S + 1
+    return await coord.taker_refund_btc()
+
+
+def _assert_bumped(s: _Swap, rec) -> None:
+    assert rec.state is SwapState.BTC_LOCKED and rec.counter_disposition is None
+    assert len(s.sent) == 2, "one source's depth stopped the fee bump"
+    assert _fee(s.sent[1]) == 2 * _fee(s.sent[0])
+    assert bytes.fromhex(s.on_disk().counter_refund_raw) == s.sent[1]
+    assert s.chain.mempool == t.btc_txid_from_raw(s.sent[1])
+
+
+@pytest.mark.parametrize("liar", ["first", "last"])
+@pytest.mark.parametrize("n", [3, 4, 5])
+async def test_one_liar_beside_one_honest_answer_does_not_stop_the_bump(tmp_path, monkeypatch, n, liar):
+    at = 0 if liar == "first" else n - 1
+    s = _panel(tmp_path, n, {0, 1} if at == 0 else {0, at}, {at: 1})
+    _assert_bumped(s, await _send_then_wait(s, _clock(monkeypatch)))
+
+
+@pytest.mark.parametrize("n", [3, 4, 5])
+async def test_a_liar_answering_alone_does_not_stop_the_bump(tmp_path, monkeypatch, n):
+    s = _panel(tmp_path, n, {0}, {0: 1})
+    _assert_bumped(s, await _send_then_wait(s, _clock(monkeypatch)))
+
+
+@pytest.mark.parametrize("n", [3, 4, 5])
+async def test_HONEST_a_refund_pending_at_two_sources_is_bumped(tmp_path, monkeypatch, n):
+    """The control: the same panels with nobody lying."""
+    s = _panel(tmp_path, n, {0, 1}, {})
+    _assert_bumped(s, await _send_then_wait(s, _clock(monkeypatch)))
+
+
+@pytest.mark.parametrize("n", [4, 5])
+async def test_two_colluders_answering_alone_neither_stop_the_bump_nor_end_the_record(tmp_path, monkeypatch, n):
+    """The other side of the same read (#1021): two of *n* saying "100 deep" are not a majority. They
+    must not bury the refund, and they must not hold it at its first fee either."""
+    s = _panel(tmp_path, n, {0, 1}, {0: 100, 1: 100})
+    _assert_bumped(s, await _send_then_wait(s, _clock(monkeypatch)))
+
+
+@pytest.mark.parametrize("n", [4, 5])
+async def test_a_depth_nobody_can_vouch_for_is_waited_on_with_a_warning(tmp_path, monkeypatch, caplog, n):
+    s = _panel(tmp_path, n, {0, 1}, {0: 1})
+    _clock(monkeypatch)
+    coord = s.coord()
+    await coord.taker_refund_btc()
+    with caplog.at_level(logging.WARNING, logger="pyrxd"):
+        await coord.taker_refund_btc()
+    txid = t.btc_txid_from_raw(s.sent[0])
+    said = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and txid in r.getMessage()]
+    assert len(said) == 1, "the wait on an unvouched depth was silent"
+    assert f"2 of {n} source(s)" in said[0]
+
+
+@pytest.mark.parametrize("n", [3, 4, 5])
+async def test_HONEST_a_vouched_wait_does_not_warn(tmp_path, monkeypatch, caplog, n):
+    s = _Swap(tmp_path, n=n)
+    _clock(monkeypatch)
+    coord = s.coord()
+    await coord.taker_refund_btc()
+    with caplog.at_level(logging.WARNING, logger="pyrxd"):
+        await coord.taker_refund_btc()
+        s.chain.mine(1)
+        await coord.taker_refund_btc()
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.parametrize("n", [3, 4, 5])
+async def test_HONEST_a_refund_a_majority_holds_mined_is_waited_on_and_ends_the_record(tmp_path, monkeypatch, n):
+    """A vouched depth above zero does stop the bump, one lagging source or not, until it is buried."""
+    s = _Swap(tmp_path, n=n)
+    s.sources[-1].lag = 1
+    clock = _clock(monkeypatch)
+    coord = s.coord()
+    await coord.taker_refund_btc()
+    s.chain.mine(1)
+    for _ in range(3):
+        clock[0] += sc.REFUND_REPLACE_AFTER_S + 1
+        assert (await coord.taker_refund_btc()).state is SwapState.BTC_LOCKED
+    assert len(s.sent) == 1, "a mined refund was bumped"
+    s.sources[-1].lag = 0
+    s.chain.mine(BURIAL - 1)
+    rec = await coord.taker_refund_btc()
+    assert rec.state is SwapState.ABORTED and rec.counter_disposition.tx_hash == t.btc_txid_from_raw(s.sent[0])
+
+
+@pytest.mark.parametrize("n", [3, 4, 5])
+async def test_HONEST_a_mined_refund_survives_a_bump_tried_while_too_few_sources_answer(tmp_path, monkeypatch, n):
+    """The cost of not believing one source: the refund IS mined, only one source has it yet, and the
+    bump is tried. The node refuses it for its spent input, nothing is replaced, and the mined
+    refund ends the record once a majority answers again."""
+    s = _Swap(tmp_path, n=n)
+    clock = _clock(monkeypatch)
+    coord = s.coord()
+    await coord.taker_refund_btc()
+    mined = t.btc_txid_from_raw(s.sent[0])
+    s.chain.mine(1)
+    for src in s.sources[1:]:
+        _never_saw_the_refund(src)
+    await coord.taker_refund_btc()
+    fees = set()
+    for _ in range(3):
+        clock[0] += sc.REFUND_REPLACE_AFTER_S + 1
+        with pytest.raises(NetworkError, match="missingorspent"):
+            await coord.taker_refund_btc()
+        fees.add(_fee(s.sent[-1]))
+    assert fees == {2 * _fee(s.sent[0])}, "the refused bumps ratcheted the fee"
+    assert s.on_disk().state is SwapState.BTC_LOCKED
+    for src in s.sources[1:]:
+        _sees_the_refund_again(src)
+    s.chain.mine(BURIAL - 1)
+    rec = await coord.taker_refund_btc()
+    assert rec.state is SwapState.ABORTED and rec.counter_disposition.tx_hash == mined
+
+
+@pytest.mark.parametrize("n", [3, 4, 5])
+async def test_with_the_other_sources_down_nothing_is_sent_and_it_raises(tmp_path, monkeypatch, n):
+    """A bump signs over the funding's depth, which needs a majority too: an outage is not silent, and
+    re-signs nothing."""
+    s = _Swap(tmp_path, n=n)
+    clock = _clock(monkeypatch)
+    coord = s.coord()
+    await coord.taker_refund_btc()
+    s.chain.mine(1)
+    for src in s.sources[1:]:
+        src.down = True
+    await coord.taker_refund_btc()
+    clock[0] += sc.REFUND_REPLACE_AFTER_S + 1
+    with pytest.raises(NetworkError, match="corroborated by only 1 source"):
+        await coord.taker_refund_btc()
+    assert len(s.sent) == 1 and bytes.fromhex(s.on_disk().counter_refund_raw) == s.sent[0]
