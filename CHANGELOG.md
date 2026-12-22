@@ -38,9 +38,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   depth above zero (`BtcSpender.confirmations`) stops the bump. While there is none, each pass logs a
   warning with how many sources answered. If the refund is in fact mined, the bump is tried and refused
   by the node for its spent input, and that error is raised. If the bump would pass the fee cap,
-  `taker_refund_btc` raises `CounterLegRefundNeedsOperator`; when a source says a refund with no
-  vouched depth is mined, the message names that source, the refund txid and the depth, as an
-  unvouched claim to check before bumping. The disposition's reason also says how many sources
+  `taker_refund_btc` raises `CounterLegRefundNeedsOperator`; when sources say a refund with no
+  vouched depth is mined, the message gives the refund txid to check before bumping: for one source,
+  which source and how deep; for several, how many of how many, their depths, and how many are needed
+  to vouch. A source's depth that is negative, not an int, or above `BlockHeight.MAX` (10,000,000) is
+  treated as no answer from that source. The disposition's reason also says how many sources
   answered instead of "None of 3"; `BtcSpender` gains `depth_answers`, `depth_asked`, `depth_needed`,
   `depths_said` and `depth_said()`.
 - **Signing agent: `TtyConfirmer(auto_confirm_under=...)` refuses anything but a non-negative int** with

@@ -65,6 +65,7 @@ from typing import Any
 from ..network.quorum_depth import depth_vouched_by_quorum
 from ..network.source_identity import require_distinct_sources
 from ..security.errors import ValidationError
+from ..security.types import BlockHeight
 from . import taproot as t
 
 __all__ = [
@@ -345,7 +346,8 @@ async def _settle(readers: Sequence[Any], method: str, *args: Any) -> list[Any]:
 
 
 def _depth_or_none(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    """One source's depth; ``None`` (no answer) unless it is an int a block height could be."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= BlockHeight.MAX:
         return None
     return int(value)
 

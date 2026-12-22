@@ -1584,6 +1584,26 @@ def _paid_out(raw: bytes) -> int:
     return sum(v for v, _spk in btc_spend_fields_from_raw(raw).outputs)
 
 
+def _unvouched_refund_claims(refunds: Sequence[Any]) -> str:
+    """What sources say is mined among *refunds* (``BtcSpender``) that have no vouched depth, one
+    sentence per txid; ``""`` when none says so. For the operator only: nothing acts on it."""
+    said = ""
+    for r in refunds:
+        if r.confirmations is not None:
+            continue
+        mined = [(source, depth) for source, depth in r.depths_said if depth]
+        if len(mined) == 1:
+            source, depth = mined[0]
+            said += f" One source's unvouched claim: source {source} says the BTC refund {r.txid} is {depth} deep."
+        elif mined:
+            depths = ", ".join(str(d) for d in sorted(d for _source, d in mined))
+            said += (
+                f" {len(mined)} of {r.depth_asked} sources say the BTC refund {r.txid} is mined (depths {depths}); "
+                f"{r.depth_needed} needed to vouch."
+            )
+    return said
+
+
 class DefinitiveFundRefusal(ValidationError):
     """The taker gate refused funding for a reason a retry cannot change (``PreBtcLockGate.definitive``)."""
 
@@ -5162,16 +5182,18 @@ class SwapCoordinator:
         * ``REFUND_PENDING`` (ours, or the watchtower's pre-signed one: both spend the refund leaf):
           it waits, unbumped, only while it is mined at a vouched depth: ``confirmations`` above zero,
           which takes ``max(quorum, n // 2 + 1)`` of the ``n`` sources. Otherwise (that many hold it at
-          0, or fewer answered, however deep any of them says it is) it is pending, and once it has
-          been for :data:`REFUND_REPLACE_AFTER_S` (counted by this coordinator) it is replaced by
+          0, or fewer answered, however deep any of them says it is) it is pending. Once
+          :data:`REFUND_REPLACE_AFTER_S` has passed since this coordinator first saw it pending (the
+          clock is per process), if it then has no vouched depth above 0, it is replaced by
           BIP125 at a higher fee; each pass on which too few sources answered its depth also logs a
           warning. When our own last bump pays more than what the sources show, it is re-sent
           unchanged if the node took it, and priced over only once the node has refused it for its
           fee for :data:`REFUND_REPLACE_AFTER_S` (``BitcoinTaprootLeg.refund_bump_fee``), the new
           bytes recorded before the broadcast. A bump past the leg's cap sends nothing and raises
-          :class:`CounterLegRefundNeedsOperator` (``cause`` ``"fee_cap"``). When a source says a
-          refund with no vouched depth is mined, its message says which source says which txid is how
-          deep, as an unvouched claim to check before bumping.
+          :class:`CounterLegRefundNeedsOperator` (``cause`` ``"fee_cap"``). When sources say a
+          refund with no vouched depth is mined, its message says, as something to check before
+          bumping, which txid: for one source, which source and how deep; for several, how many of
+          how many, their depths, and how many are needed to vouch.
         * ``UNSPENT``, or ``UNKNOWN`` with no spender named (a read below quorum): the recorded refund
           is broadcast again, the same bytes; with none recorded one is signed, recorded, then sent.
           Re-broadcasting our own refund changes nothing that a read has not shown. When the node
@@ -5232,15 +5254,6 @@ class SwapCoordinator:
                         r.deepest,
                         REFUND_REPLACE_AFTER_S,
                     )
-            # A source that says one is mined, with too few answering to vouch: it changes nothing that
-            # is done, only what the operator is told past the cap (re-reviews N-1 and R-1).
-            claims = "".join(
-                f" One source's unvouched claim: source {source} says the BTC refund {r.txid} is {depth} deep."
-                for r in refunds
-                if r.confirmations is None
-                for source, depth in r.depths_said
-                if depth
-            )
             # Pending. Two of ours may be (one source holds the bump, another the original):
             # the bump is priced over the one paying the most.
             pending = min(refunds, key=lambda r: _paid_out(r.raw))
@@ -5274,7 +5287,7 @@ class SwapCoordinator:
                             )
                             return self.record
                         return await self._bump_btc_refund(
-                            ours, ours_txid, f"was refused for its fee for {refused_for:.0f}s", claims=claims
+                            ours, ours_txid, f"was refused for its fee for {refused_for:.0f}s", refunds=refunds
                         )
                     if ours_txid in self._refund_accepted_at:
                         logger.info(
@@ -5284,7 +5297,7 @@ class SwapCoordinator:
                         await self._rebroadcast_btc_refund(ours, ours_txid)
                         return self.record
             return await self._bump_btc_refund(
-                pending.raw, pending.txid, f"has been pending for {waited:.0f}s", claims=claims
+                pending.raw, pending.txid, f"has been pending for {waited:.0f}s", refunds=refunds
             )
         # UNSPENT, or UNKNOWN with no spender named.
         recorded = self.record.counter_refund_raw
@@ -5314,16 +5327,17 @@ class SwapCoordinator:
         self._refund_rejected_since.pop(txid, None)
         self._refund_accepted_at.setdefault(txid, _monotonic())
 
-    async def _bump_btc_refund(self, raw: bytes, txid: str, why: str, *, claims: str = "") -> SwapRecord:
+    async def _bump_btc_refund(self, raw: bytes, txid: str, why: str, *, refunds: Sequence[Any] = ()) -> SwapRecord:
         """Replace our BTC refund *raw* at a higher fee (``BitcoinTaprootLeg.refund_bump_fee``), the
         new bytes recorded before the broadcast. Past the leg's cap: :class:`CounterLegRefundNeedsOperator`
-        (``cause`` ``"fee_cap"``), nothing sent. *claims* (what single sources say is mined, with no
-        vouched depth) is added to that message and changes nothing else: a source must not choose
+        (``cause`` ``"fee_cap"``), nothing sent. What sources say is mined among *refunds*, with no
+        vouched depth, is added to that message and changes nothing else: a source must not choose
         which error is raised."""
         locator = self.record.counterchain_locator
         try:
             fee = self.counter_leg.refund_bump_fee(locator, raw)
         except ValidationError as exc:
+            claims = _unvouched_refund_claims(refunds)
             advice = (
                 f"{claims} Check that on other sources before bumping it from a wallet that holds the refund key."
                 if claims
