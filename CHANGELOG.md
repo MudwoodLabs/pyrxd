@@ -41,8 +41,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `taker_refund_btc` raises `CounterLegRefundNeedsOperator`; when sources say a refund with no
   vouched depth is mined, the message gives the refund txid to check before bumping: for one source,
   which source and how deep; for several, how many of how many, their depths, and how many are needed
-  to vouch. A source's depth that is negative, not an int, or above `BlockHeight.MAX` (10,000,000) is
-  treated as no answer from that source. The disposition's reason also says how many sources
+  to vouch. In the disposition read (`read_btc_counter_disposition`), a source's depth for a spender
+  that is negative, not an int, or above `BlockHeight.MAX` (10,000,000) is treated as no answer from
+  that source. The disposition's reason also says how many sources
   answered instead of "None of 3"; `BtcSpender` gains `depth_answers`, `depth_asked`, `depth_needed`,
   `depths_said` and `depth_said()`.
 - **Signing agent: `TtyConfirmer(auto_confirm_under=...)` refuses anything but a non-negative int** with
