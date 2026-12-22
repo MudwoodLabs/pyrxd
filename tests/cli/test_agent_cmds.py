@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from pyrxd.agent import AgentDaemon
@@ -175,3 +176,37 @@ def test_lock_refused_by_the_agent_is_a_user_error_not_a_crash(runner: CliRunner
     assert result.exit_code != 0
     assert "refused the lock request" in result.output
     assert "unexpected" not in result.output.lower()
+
+
+def _unlock_reaching_the_prompt(runner: CliRunner, tmp_path: Path, monkeypatch, budget: str):
+    """``agent unlock --auto-confirm-under <budget>`` up to the mnemonic prompt, which only records it."""
+    from pyrxd.cli import agent_cmds
+
+    asked: list[bool] = []
+
+    def _prompt() -> str:
+        asked.append(True)
+        return ""  # "mnemonic is required": the command stops here
+
+    monkeypatch.setattr(agent_cmds, "harden_process", lambda: None)
+    monkeypatch.setattr(agent_cmds, "prompt_mnemonic_input", _prompt)
+    wallet = tmp_path / "wallet.dat"
+    wallet.write_bytes(b"x")
+    args = ["--wallet", str(wallet), "agent", "unlock", "--auto-confirm-under", budget]
+    return runner.invoke(cli, args), asked
+
+
+def test_a_negative_auto_confirm_budget_is_refused_before_any_prompt(
+    runner: CliRunner, tmp_path: Path, monkeypatch
+) -> None:
+    result, asked = _unlock_reaching_the_prompt(runner, tmp_path, monkeypatch, "-1")
+    assert asked == [], "the mnemonic was asked for before -1 was refused"
+    assert result.exit_code == 2 and "--auto-confirm-under" in result.output
+
+
+@pytest.mark.parametrize("budget", ["0", "5000"])
+def test_HONEST_a_non_negative_auto_confirm_budget_reaches_the_prompt(
+    runner: CliRunner, tmp_path: Path, monkeypatch, budget
+) -> None:
+    result, asked = _unlock_reaching_the_prompt(runner, tmp_path, monkeypatch, budget)
+    assert asked == [True] and "mnemonic is required" in result.output

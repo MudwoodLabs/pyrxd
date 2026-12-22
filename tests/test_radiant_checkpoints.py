@@ -630,3 +630,11 @@ def test_the_usage_text_and_the_module_state_the_skip_rule() -> None:
     from pyrxd.network.registry import DEFAULT_ENDPOINTS
 
     assert {source_key(u) for u in cp.SOURCES["mainnet"]} == {source_key(u) for u in DEFAULT_ENDPOINTS["mainnet"]}
+
+
+def test_the_usage_text_says_from_which_point_nothing_is_skipped() -> None:
+    """A stalled TLS or websocket handshake is skipped (the "timeout" case above), after the server
+    accepted the connection: the line is the websocket being open."""
+    said = " ".join(refresh.__doc__.split())
+    assert "Once the websocket is open" in said
+    assert "Once a server has accepted the connection" not in said

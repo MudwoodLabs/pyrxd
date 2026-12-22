@@ -18,7 +18,7 @@ import pytest
 from pyrxd.btc_wallet import taproot as t
 from pyrxd.gravity import swap_coordinator as sc
 from pyrxd.gravity.swap_state import SwapState
-from pyrxd.security.errors import NetworkError
+from pyrxd.security.errors import CounterLegRefundNeedsOperator, NetworkError
 from tests._fake_btc_chain import FakeBtcSource
 from tests.test_btc_counter_refund_coordinator import BURIAL, _fee, _Swap
 
@@ -201,3 +201,61 @@ async def test_with_the_other_sources_down_nothing_is_sent_and_it_raises(tmp_pat
     with pytest.raises(NetworkError, match="corroborated by only 1 source"):
         await coord.taker_refund_btc()
     assert len(s.sent) == 1 and bytes.fromhex(s.on_disk().counter_refund_raw) == s.sent[0]
+
+
+# ── a bump past the cap, while too few sources answer (0.30.0 release re-review, N-1) ─────────
+
+_EXPENSIVE = 6_000  # of 100,000 sats locked: a bump doubles it, past the cap of one tenth
+
+
+def _go_down(src: FakeBtcSource) -> None:
+    src.down = True
+
+
+async def _wait_on_an_expensive_refund(tmp_path, monkeypatch, n, silence, *, mine: int, liar: int | None = None):
+    """Our refund at a near-cap fee (the watchtower's pre-signed one, say), seen by source 0 and *mine*
+    deep; every other source is *silence*-d. Returns the swap and the pass run after the wait."""
+    s = _Swap(tmp_path, n=n)
+    expensive = s.chain.refund_tx(fee_sats=_EXPENSIVE)
+    s.chain.submit(expensive)
+    if mine:
+        s.chain.mine(mine)
+    if liar is not None:
+        s.sources[0].lie_depth = liar
+    for src in s.sources[1:]:
+        silence(src)
+    clock = _clock(monkeypatch)
+    coord = s.coord()
+    await coord.taker_refund_btc()
+    clock[0] += sc.REFUND_REPLACE_AFTER_S + 1
+    return s, coord, t.btc_txid_from_raw(expensive)
+
+
+@pytest.mark.parametrize("silence", [_go_down, _never_saw_the_refund], ids=["down", "404"])
+@pytest.mark.parametrize("n", [3, 4, 5])
+async def test_a_refund_that_may_be_mined_is_not_sent_to_the_operator_to_bump(tmp_path, monkeypatch, n, silence):
+    s, coord, txid = await _wait_on_an_expensive_refund(tmp_path, monkeypatch, n, silence, mine=BURIAL + 50)
+    with pytest.raises(NetworkError) as exc:  # retryable: the runners retry a NetworkError
+        await coord.taker_refund_btc()
+    assert type(exc.value) is NetworkError
+    said = str(exc.value)
+    assert txid in said and "may already be mined" in said and "too few sources answered" in said
+    assert "from a wallet" not in said
+    assert s.sent == [] and s.on_disk().state is SwapState.BTC_LOCKED
+
+
+@pytest.mark.parametrize("n", [3, 4, 5])
+async def test_one_source_saying_mined_past_the_cap_raises_on_every_pass(tmp_path, monkeypatch, n):
+    """B-1 holds: the refund is only in mempools and source 0 lies. Nothing waits in silence."""
+    _s, coord, _txid = await _wait_on_an_expensive_refund(tmp_path, monkeypatch, n, _go_down, mine=0, liar=100)
+    for _ in range(3):
+        with pytest.raises(NetworkError, match="may already be mined"):
+            await coord.taker_refund_btc()
+
+
+@pytest.mark.parametrize("n", [3, 4, 5])
+async def test_HONEST_past_the_cap_with_no_source_saying_mined_the_operator_is_told(tmp_path, monkeypatch, n):
+    s, coord, txid = await _wait_on_an_expensive_refund(tmp_path, monkeypatch, n, _go_down, mine=0)
+    with pytest.raises(CounterLegRefundNeedsOperator) as exc:
+        await coord.taker_refund_btc()
+    assert exc.value.cause == "fee_cap" and exc.value.tx_hash == txid and s.sent == []
