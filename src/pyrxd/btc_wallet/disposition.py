@@ -103,11 +103,13 @@ class BtcSpender:
     """One transaction some source names as spending the outpoint, checked and classified.
 
     ``verified``: its leaf signature verifies over the bytes served (always, for a refund).
-    ``confirmations`` is the depth a quorum of the sources that answered vouches for
-    (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`), or ``None`` when fewer than the
-    quorum did; ``deepest`` is the MAXIMUM any source answered (``None`` when none did), so
-    a caller can tell "mined, depth below quorum" from "no source has it mined". ``block`` is ``(height, block hash)`` when every source that places the
-    transaction in a block agrees on it and at least the quorum do, else ``None``. ``contested``:
+    ``confirmations`` is the depth ``depth_needed`` sources vouch for, the deepest that at least that
+    many report (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`), or ``None`` when fewer
+    answered; ``depth_needed`` is ``max(quorum, n // 2 + 1)`` of the ``depth_asked`` = n sources given to
+    the read, and ``depth_answers`` how many answered. ``deepest`` is the MAXIMUM any source answered
+    (``None`` when none did): one source's word, to report and never to act on as a depth. ``block`` is
+    ``(height, block hash)`` when every source that places the transaction in a block agrees on it and
+    at least ``depth_needed`` do, else ``None``. ``contested``:
     sources served this txid with witnesses that classify differently; ``raw`` is then a claim's
     bytes when any was served, so ``p`` can be read from it."""
 
@@ -123,6 +125,23 @@ class BtcSpender:
     #: On a verified refund: a claim witness (unverified, carrying p) that a source served for the
     #: same txid. Reported through :attr:`BtcCounterDisposition.claims_seen`.
     claim_raw: bytes | None = None
+    depth_answers: int = 0
+    depth_asked: int = 0
+    depth_needed: int = 0
+
+    def depth_said(self, burial_blocks: int) -> str:
+        """The depth against *burial_blocks*, in words; when there is none, why."""
+        if self.confirmations is None:
+            return (
+                f"only {self.depth_answers} of {self.depth_asked} source(s) answered its depth, and a depth needs "
+                f"{self.depth_needed}"
+            )
+        if self.confirmations >= burial_blocks and self.block is None:
+            return (
+                f"{self.confirmations} deep, burial {burial_blocks}, but no block that {self.depth_needed} of "
+                f"{self.depth_asked} source(s) place it in, with none placing it in another"
+            )
+        return f"{self.confirmations} of {burial_blocks}"
 
     def __repr__(self) -> str:  # the raw bytes are long; a claim's carry p, which is public but noisy
         return (
@@ -508,6 +527,9 @@ async def read_btc_counter_disposition(
                 deepest=max(good_depths) if good_depths else None,
                 contested=contested,
                 claim_raw=claim_raw,
+                depth_answers=len(good_depths),
+                depth_asked=len(readers),
+                depth_needed=vouch,
             )
         )
     spenders.sort(key=lambda s: (s.path.value, s.txid))
@@ -557,7 +579,7 @@ async def read_btc_counter_disposition(
     claims_seen = [s for s in spenders if s.path is SpendPath.CLAIM]
     if claims_seen:
         c = claims_seen[0]
-        why = "its signature cannot be verified here" if not c.verified else f"{c.confirmations} of {burial_blocks}"
+        why = "its signature cannot be verified here" if not c.verified else c.depth_said(burial_blocks)
         return answer(
             BtcDispositionKind.CLAIM_SEEN,
             f"tx {c.txid} claims the outpoint (its witness opens H) and is not terminal ({why})",
@@ -566,6 +588,6 @@ async def read_btc_counter_disposition(
     refund = spenders[0]
     return answer(
         BtcDispositionKind.REFUND_PENDING,
-        f"tx {refund.txid} refunds the outpoint and is not yet buried ({refund.confirmations} of {burial_blocks})",
+        f"tx {refund.txid} refunds the outpoint and is not yet buried ({refund.depth_said(burial_blocks)})",
         **common,
     )

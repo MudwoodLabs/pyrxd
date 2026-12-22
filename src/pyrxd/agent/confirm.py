@@ -83,8 +83,8 @@ def spend_cost(summary: SpendSummary) -> int:
 class TtyConfirmer:
     """Confirms spends on the daemon's controlling terminal (``/dev/tty``).
 
-    ``auto_confirm_under`` is a budget for spends that skip the prompt, documented as outside the
-    trust boundary. A spend skips it only when
+    ``auto_confirm_under`` (a non-negative int, in photons) is a budget for spends that skip the
+    prompt, documented as outside the trust boundary. A spend skips it only when
 
     * what it takes out of the wallet (external payees plus the fee, :func:`spend_cost`), added to
       what every spend this confirmer let through unprompted took, stays at or below the budget. The
@@ -114,6 +114,10 @@ class TtyConfirmer:
             raise ValueError("timeout_s must be a finite number of seconds")
         if timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
+        # An int only: every comparison with NaN is false, so a NaN budget is never "exceeded" and would
+        # let every spend without change through unprompted (0.30.0 release review, A-1).
+        if isinstance(auto_confirm_under, bool) or not isinstance(auto_confirm_under, int) or auto_confirm_under < 0:
+            raise ValueError("auto_confirm_under must be a non-negative int (photons)")
         self._threshold = auto_confirm_under
         self._timeout_s = float(timeout_s)
         #: What the spends let through unprompted have taken out of the wallet, summed.

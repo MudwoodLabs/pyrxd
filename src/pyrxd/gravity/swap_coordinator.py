@@ -5160,13 +5160,15 @@ class SwapCoordinator:
 
         * ``CLAIM_SEEN``: nothing is sent; the claim is on record (:meth:`_apply_btc_counter_disposition`).
         * ``REFUND_PENDING`` (ours, or the watchtower's pre-signed one: both spend the refund leaf):
-          mined at the depth the quorum and a majority of sources vouch for (``depth_vouched_by_quorum``), or placed
-          in a block by a source when too few answered, it waits. At a quorum depth of 0 (fewer than a
-          quorum of the answering sources hold it mined, however deep one says it is) for :data:`REFUND_REPLACE_AFTER_S` (counted by this
-          coordinator), it is replaced by BIP125 at a higher fee. When our own last bump pays more
-          than what the sources show, it is re-sent unchanged if the node took it, and priced over
-          only once the node has refused it for its fee for :data:`REFUND_REPLACE_AFTER_S` (``BitcoinTaprootLeg.refund_bump_fee``), the new bytes recorded
-          before the broadcast. A bump past the leg's cap raises
+          it waits, unbumped, only while it is mined at a vouched depth: ``confirmations`` above zero,
+          which takes ``max(quorum, n // 2 + 1)`` of the ``n`` sources. Otherwise (that many hold it at
+          0, or fewer answered, however deep any of them says it is) it is pending, and once it has
+          been for :data:`REFUND_REPLACE_AFTER_S` (counted by this coordinator) it is replaced by
+          BIP125 at a higher fee; each pass on which too few sources answered its depth also logs a
+          warning. When our own last bump pays more than what the sources show, it is re-sent
+          unchanged if the node took it, and priced over only once the node has refused it for its
+          fee for :data:`REFUND_REPLACE_AFTER_S` (``BitcoinTaprootLeg.refund_bump_fee``), the new
+          bytes recorded before the broadcast. A bump past the leg's cap raises
           :class:`CounterLegRefundNeedsOperator` (``cause`` ``"fee_cap"``) and sends nothing.
         * ``UNSPENT``, or ``UNKNOWN`` with no spender named (a read below quorum): the recorded refund
           is broadcast again, the same bytes; with none recorded one is signed, recorded, then sent.
@@ -5203,31 +5205,40 @@ class SwapCoordinator:
             )
         if kind is BtcDispositionKind.REFUND_PENDING:
             refunds = disposition.refunds_seen
-            # Mined: the quorum's depth is above zero, or too few sources answered and one of them has
-            # it in a block. A quorum that answers 0 is pending however deep one source says it is: one
-            # lying source must not stop the bump for good (third review, F1). The cost: while too few
-            # sources have caught up with a just-mined refund (with exactly a quorum answering, one
-            # lagging source is enough), each pass after the wait re-signs a bump, records
-            # it and has it refused for spent inputs, until the lag clears (re-review R2, accepted:
-            # the recorded bump is a valid refund of the same outpoint, and burial needs that source
-            # anyway). With no source placing it in a block it is pending, even if only one mempool
-            # holds it (review of part 2, F2).
-            mined = [r for r in refunds if r.confirmations or (r.confirmations is None and (r.deepest or 0) > 0)]
+            # Mined: the vouched depth is above zero. With no vouched depth (too few sources answered
+            # for this txid) or one of 0 it is pending, however deep any one source says it is: one
+            # lying source must not stop the bump for good (third review, F1; 0.30.0 release review,
+            # B-1). The cost: while too few sources answer for, or have caught up with, a refund that
+            # IS mined, each pass after the wait re-signs a bump, records it and has it refused for
+            # spent inputs, until enough do (re-review R2, accepted: the recorded bump is a valid
+            # refund of the same outpoint, and burial needs those sources anyway).
+            mined = [r for r in refunds if r.confirmations]
             if mined:
                 logger.info(
-                    "the BTC refund %s is %s; waiting until it is buried %d deep",
+                    "the BTC refund %s is mined; waiting until it is buried %d deep",
                     mined[0].txid,
-                    "mined at a depth below the quorum of answers" if not mined[0].confirmations else "mined",
                     self._btc_burial_blocks(),
                 )
                 return self.record
-            # In the mempool. Two of ours may be (one source holds the bump, another the original):
+            for r in refunds:
+                if r.confirmations is None:
+                    logger.warning(
+                        "whether the BTC refund %s is mined is not known: %s (the deepest any one source says is %s). "
+                        "It is treated as pending and bumped after %.0fs; check the BTC sources",
+                        r.txid,
+                        r.depth_said(self._btc_burial_blocks()),
+                        r.deepest,
+                        REFUND_REPLACE_AFTER_S,
+                    )
+            # Pending. Two of ours may be (one source holds the bump, another the original):
             # the bump is priced over the one paying the most.
             pending = min(refunds, key=lambda r: _paid_out(r.raw))
             since = self._refund_pending_since.setdefault(pending.txid, _monotonic())
             waited = _monotonic() - since
             if waited < REFUND_REPLACE_AFTER_S:
-                logger.info("the BTC refund %s is in the mempool (%.0fs seen); waiting", pending.txid, waited)
+                logger.info(
+                    "the BTC refund %s is not mined at a vouched depth (%.0fs seen); waiting", pending.txid, waited
+                )
                 return self.record
             # Our last bump, when it pays more than the pending refund the sources show (Mythos review
             # of #850 PR 9a, F3, and two re-reviews). Only a node's refusal for its fee (FeeRejected)
@@ -5261,7 +5272,7 @@ class SwapCoordinator:
                         )
                         await self._rebroadcast_btc_refund(ours, ours_txid)
                         return self.record
-            return await self._bump_btc_refund(pending.raw, pending.txid, f"has been in the mempool {waited:.0f}s")
+            return await self._bump_btc_refund(pending.raw, pending.txid, f"has been pending for {waited:.0f}s")
         # UNSPENT, or UNKNOWN with no spender named.
         recorded = self.record.counter_refund_raw
         if recorded is not None:
