@@ -15,10 +15,12 @@ import logging
 
 import pytest
 
+from pyrxd.btc_wallet import disposition as dp
 from pyrxd.btc_wallet import taproot as t
 from pyrxd.gravity import swap_coordinator as sc
 from pyrxd.gravity.swap_state import SwapState
 from pyrxd.security.errors import CounterLegRefundNeedsOperator, NetworkError
+from pyrxd.security.types import BlockHeight
 from tests._fake_btc_chain import FakeBtcSource
 from tests.test_btc_counter_refund_coordinator import BURIAL, _fee, _Swap
 
@@ -312,3 +314,76 @@ async def test_HONEST_past_the_cap_with_no_source_saying_mined_the_operator_is_t
         await coord.taker_refund_btc()
     assert exc.value.cause == "fee_cap" and exc.value.tx_hash == txid and s.sent == []
     assert "deep" not in str(exc.value) and "unvouched" not in str(exc.value)
+
+
+# ── an absurd depth, and how long the operator message can get (0.30.0 release re-review, N-A to N-C) ──
+
+_HUGE = 10**5000  # past CPython's int-to-str limit of 4300 digits
+_MESSAGE_LIMIT = 1_000
+
+
+@pytest.mark.parametrize(
+    "value",
+    [_HUGE, BlockHeight.MAX + 1, -1, True, 1.0, "5", None],
+    ids=["huge", "max+1", "negative", "bool", "float", "str", "none"],
+)
+def test_an_absurd_depth_is_no_answer(value):
+    assert dp._depth_or_none(value) is None
+
+
+@pytest.mark.parametrize("value", [0, 1, 900_000, BlockHeight.MAX])
+def test_HONEST_an_ordinary_depth_is_an_answer(value):
+    assert dp._depth_or_none(value) == value
+
+
+async def test_an_absurd_depth_below_the_cap_does_not_stop_the_bump(tmp_path, monkeypatch):
+    s = _panel(tmp_path, 5, {0, 4}, {4: _HUGE})
+    _assert_bumped(s, await _send_then_wait(s, _clock(monkeypatch)))
+
+
+async def _past_the_cap(tmp_path, monkeypatch, n: int, claims: dict[int, int]):
+    """A near-cap refund is mined according to *claims* (index to depth) and unknown to the rest."""
+    s = _Swap(tmp_path, n=n)
+    expensive = s.chain.refund_tx(fee_sats=_EXPENSIVE)
+    s.chain.submit(expensive)
+    for i, src in enumerate(s.sources):
+        if i in claims:
+            src.lie_depth = claims[i]
+        elif i:
+            _never_saw_the_refund(src)
+    clock = _clock(monkeypatch)
+    coord = s.coord()
+    await coord.taker_refund_btc()
+    clock[0] += sc.REFUND_REPLACE_AFTER_S + 1
+    with pytest.raises(CounterLegRefundNeedsOperator) as exc:
+        await coord.taker_refund_btc()
+    assert exc.value.cause == "fee_cap" and s.sent == []
+    return s, str(exc.value), t.btc_txid_from_raw(expensive)
+
+
+async def test_an_absurd_depth_past_the_cap_still_reaches_the_operator(tmp_path, monkeypatch):
+    _s, said, _txid = await _past_the_cap(tmp_path, monkeypatch, 5, {4: _HUGE})
+    assert "deep" not in said and "unvouched" not in said and len(said) < _MESSAGE_LIMIT
+
+
+async def test_several_sources_saying_mined_are_said_once_with_the_count(tmp_path, monkeypatch):
+    _s, said, txid = await _past_the_cap(tmp_path, monkeypatch, 7, {0: 5, 1: 4, 2: 5})
+    assert f"3 of 7 sources say the BTC refund {txid} is mined (depths 4, 5, 5); 4 needed to vouch." in said
+    assert said.count("is mined") == 1 and "deep." not in said
+    assert "Check that on other sources before bumping it from a wallet that holds the refund key." in said
+
+
+@pytest.mark.parametrize("claimants", [1, 3])
+async def test_the_operator_message_is_bounded_at_the_greatest_depth(tmp_path, monkeypatch, claimants):
+    claims = dict.fromkeys(range(claimants), BlockHeight.MAX)
+    _s, said, _txid = await _past_the_cap(tmp_path, monkeypatch, 7, claims)
+    assert str(BlockHeight.MAX) in said and len(said) < _MESSAGE_LIMIT
+
+
+async def test_the_claims_text_is_built_only_past_the_cap(tmp_path, monkeypatch):
+    def built(refunds):
+        raise AssertionError("claims text built below the fee cap")
+
+    monkeypatch.setattr(sc, "_unvouched_refund_claims", built)
+    s = _panel(tmp_path, 5, {0}, {0: 1})
+    _assert_bumped(s, await _send_then_wait(s, _clock(monkeypatch)))
