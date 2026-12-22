@@ -300,3 +300,157 @@ def test_the_newest_checkpoint_header_is_read_from_agreeing_sources_and_must_has
         refresh.newest_checkpoint_header({"s1": {**headers, 460_570: flipped}}, table)
     with pytest.raises(refresh.Disagreement, match="disagree"):
         refresh.newest_checkpoint_header({"s1": headers, "s2": {**headers, 460_570: flipped}}, table)
+
+
+# --- an unreachable server is skipped; a reachable one that disagrees is not ---------------------
+
+_S_R4P = "wss://electrumx.radiant4people.com:50022/"
+_S_CORE = "wss://electrumx.radiantcore.org/"
+_S_BLADE = "wss://electrumx.bladenet.io/"
+
+
+def _fake_servers(monkeypatch: pytest.MonkeyPatch, behaviour: dict) -> None:
+    """Each URL maps to an exception to raise at connect, or ``{height: hash}`` to answer with."""
+
+    async def tip(url: str) -> int:
+        if isinstance(behaviour[url], BaseException):
+            raise behaviour[url]
+        return 100_000
+
+    async def hashes(url: str, heights):
+        return 100_000, {h: behaviour[url][h] for h in heights}
+
+    monkeypatch.setattr(refresh, "_tip", tip)
+    monkeypatch.setattr(refresh, "electrumx_hashes", hashes)
+
+
+def _collect(servers: list[str]):
+    import asyncio
+
+    return asyncio.run(refresh._collect(servers, None, refresh.DEFAULT_MIN_DEPTH, [0, 2016]))
+
+
+def test_an_unreachable_server_is_skipped_and_named(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from pyrxd.security.errors import NetworkError
+
+    ok = {0: G, 2016: A}
+    _fake_servers(monkeypatch, {_S_R4P: NetworkError("tls name mismatch"), _S_CORE: ok, _S_BLADE: ok})
+    _, heights, answers = _collect([_S_R4P, _S_CORE, _S_BLADE])
+    assert set(answers) == {_S_CORE, _S_BLADE}
+    assert refresh.reconcile(answers, heights, G) == [(0, G), (2016, A)]
+    err = capsys.readouterr().err
+    assert _S_R4P in err and "tls name mismatch" in err and err.count("skipping") == 1
+    # the survivors alone are what the interval step is asked about
+    assert [u for u in [_S_R4P, _S_CORE, _S_BLADE] if u in answers] == [_S_CORE, _S_BLADE]
+
+
+def test_skipping_leaves_the_two_operator_rule_in_force(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pyrxd.security.errors import NetworkError
+
+    down = NetworkError("down")
+    _fake_servers(monkeypatch, {_S_R4P: {0: G, 2016: A}, _S_CORE: down, _S_BLADE: OSError("refused")})
+    _, heights, answers = _collect([_S_R4P, _S_CORE, _S_BLADE])
+    assert list(answers) == [_S_R4P]
+    with pytest.raises(refresh.Disagreement, match="different operators"):
+        refresh.reconcile(answers, heights, G)
+
+
+def test_every_server_unreachable_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pyrxd.security.errors import NetworkError
+
+    _fake_servers(monkeypatch, {_S_R4P: NetworkError("x"), _S_CORE: NetworkError("y")})
+    with pytest.raises(refresh.Disagreement, match="no source answered"):
+        _collect([_S_R4P, _S_CORE])
+
+
+def test_a_reachable_server_with_a_different_hash_still_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pyrxd.security.errors import NetworkError
+
+    _fake_servers(
+        monkeypatch,
+        {_S_R4P: NetworkError("tls"), _S_CORE: {0: G, 2016: A}, _S_BLADE: {0: G, 2016: "b" * 64}},
+    )
+    _, heights, answers = _collect([_S_R4P, _S_CORE, _S_BLADE])
+    assert set(answers) == {_S_CORE, _S_BLADE}  # the liar was NOT skipped
+    with pytest.raises(refresh.Disagreement):
+        refresh.reconcile(answers, heights, G)
+
+
+@pytest.mark.parametrize("exc_name", ["TlsPinMismatchError", "ServerInconsistencyError"])
+def test_a_tip_failure_that_signals_tampering_ends_the_run(monkeypatch: pytest.MonkeyPatch, exc_name: str) -> None:
+    """Both are NetworkError subclasses, so ``_UNREACHABLE`` would skip them without ``_NEVER_SKIP``."""
+    from pyrxd.security import errors
+
+    exc_type = getattr(errors, exc_name)
+    assert issubclass(exc_type, errors.NetworkError)
+    ok = {0: G, 2016: A}
+    _fake_servers(monkeypatch, {_S_R4P: exc_type("pin"), _S_CORE: ok, _S_BLADE: ok})
+    with pytest.raises(exc_type, match="pin"):
+        _collect([_S_R4P, _S_CORE, _S_BLADE])
+
+
+def test_a_hash_failure_after_the_tip_answered_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pyrxd.security.errors import NetworkError
+
+    ok = {0: G, 2016: A}
+    _fake_servers(monkeypatch, {_S_R4P: ok, _S_CORE: ok, _S_BLADE: ok})
+
+    async def hashes(url: str, heights):
+        if url == _S_BLADE:
+            raise NetworkError("dropped after the tip")
+        return 100_000, {h: ok[h] for h in heights}
+
+    monkeypatch.setattr(refresh, "electrumx_hashes", hashes)
+    with pytest.raises(NetworkError, match="dropped after the tip"):
+        _collect([_S_R4P, _S_CORE, _S_BLADE])
+
+
+# Honest-path pair for the two tests above: a plain NetworkError from the tip query is still skipped.
+# Covered by test_an_unreachable_server_is_skipped_and_named (NetworkError at tip) and
+# test_skipping_leaves_the_two_operator_rule_in_force (OSError at tip).
+
+
+def test_write_names_only_the_servers_that_answered(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """``main(["--write"])`` end to end, no network: one of three servers is unreachable.
+
+    Faked: ``_servers``, ``_tip``, ``electrumx_hashes`` and ``electrumx_interval`` (the last only records which
+    URLs it is asked about), plus ``reconcile_interval`` and ``newest_checkpoint_header``, which are replaced
+    with the recorded values because consistent fake header chains for the interval check are impractical. So
+    the interval *arithmetic* is not exercised here (``test_reconcile_interval_*`` cover it); what is exercised
+    is which servers ``main`` asks and which it lists in the written module.
+    """
+    from pyrxd.network.source_identity import source_key
+    from pyrxd.security.errors import NetworkError
+
+    urls = [_S_R4P, _S_CORE, _S_BLADE]
+    assert len({source_key(u) for u in urls}) == 3  # distinct operators, as the shipped hosts are
+    hash_at = {h: G if h == 0 else f"{h:064x}" for h in range(0, 100_001, 2016)}
+    behaviour = {_S_R4P: NetworkError("tls name mismatch"), _S_CORE: hash_at, _S_BLADE: hash_at}
+    _fake_servers(monkeypatch, behaviour)
+    interval_asked: list[str] = []
+
+    async def interval(url: str, lo: int, hi: int) -> dict[int, bytes]:
+        interval_asked.append(url)
+        return {}
+
+    target = tmp_path / "radiant_checkpoints.py"
+    monkeypatch.setattr(refresh, "REPO_ROOT", tmp_path)  # main() prints TARGET relative to it
+    monkeypatch.setattr(refresh, "TARGET", target)
+    monkeypatch.setattr(refresh, "_servers", lambda: tuple(urls))
+    monkeypatch.setattr(refresh, "electrumx_interval", interval)
+    monkeypatch.setattr(
+        refresh,
+        "reconcile_interval",
+        lambda answers, table: (
+            _WORK["last_interval_max_work"],
+            _WORK["last_interval_max_work_height"],
+            _WORK["newest_checkpoint_work"],
+        ),
+    )
+    monkeypatch.setattr(refresh, "newest_checkpoint_header", lambda answers, table: _WORK["newest_checkpoint_header"])
+
+    assert refresh.main(["--write"]) == 0
+    assert interval_asked == [_S_CORE, _S_BLADE]
+    text = target.read_text(encoding="utf-8")
+    assert _S_R4P not in text and "radiant4people" not in text
+    assert _S_CORE in text and _S_BLADE in text
