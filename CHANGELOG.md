@@ -37,13 +37,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   answering, where 0.29.0 bumped; with one source answering, 0.29.0 waited too. Now only a vouched
   depth above zero (`BtcSpender.confirmations`) stops the bump. While there is none, each pass logs a
   warning with how many sources answered. If the refund is in fact mined, the bump is tried and refused
-  by the node for its spent input, and that error is raised. The disposition's reason also says how
+  by the node for its spent input, and that error is raised. If the bump would pass the fee cap and
+  some source says the refund is mined, `taker_refund_btc` raises a retryable `NetworkError` saying
+  it may already be mined, not `CounterLegRefundNeedsOperator`. The disposition's reason also says how
   many sources answered instead of "None of 3"; `BtcSpender` gains `depth_answers`, `depth_asked`,
   `depth_needed` and `depth_said()`.
 - **Signing agent: `TtyConfirmer(auto_confirm_under=...)` refuses anything but a non-negative int** with
   a `ValueError`. A NaN budget was never exceeded, so every spend without change was signed without a
-  prompt. The CLI option was already an integer; only library callers could reach this. A test now also
-  drives the real signer and confirmer together with change at non-zero indices.
+  prompt. The CLI option was already an integer, so only library callers could pass a NaN; a negative
+  value on the command line is now refused while the arguments are parsed, before any prompt. A test
+  now also drives the real signer and confirmer together with change at non-zero indices.
 - **Checkpoint refresh script: a server is skipped only if it could not be connected to and another
   server of its operator answers.** Losing every server of an operator now ends the run, with or without a
   node, and so does a wrong, malformed, error or missing first answer, which was reported as

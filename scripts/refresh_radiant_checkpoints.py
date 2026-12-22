@@ -17,8 +17,8 @@ transaction.
 
 A server that cannot be connected to is skipped only while every operator in the list
 (:func:`pyrxd.network.source_identity.source_key`) still answers through another of its servers;
-otherwise the run fails, node or no node. Once a server has accepted the connection nothing it does
-is skipped: a wrong, malformed, missing or error answer ends the run.
+otherwise the run fails, node or no node. Once the websocket is open nothing the server does is
+skipped: a wrong, malformed, missing or error answer ends the run.
 
 How a hash is obtained, per source:
 
