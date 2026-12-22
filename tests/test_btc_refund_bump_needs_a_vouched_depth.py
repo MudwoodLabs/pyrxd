@@ -227,6 +227,22 @@ async def _wait_on_an_expensive_refund(tmp_path, monkeypatch, n, silence):
     return s, coord, t.btc_txid_from_raw(expensive)
 
 
+@pytest.mark.parametrize("silence", [_go_down, _never_saw_the_refund], ids=["down", "404"])
+@pytest.mark.parametrize("n", [3, 4, 5])
+async def test_a_mined_refund_only_one_source_shows_reaches_the_operator_with_the_claim(
+    tmp_path, monkeypatch, n, silence
+):
+    """The refund IS mined and one source says so: the operator is told what it said, as unvouched."""
+    s, coord, txid = await _wait_on_an_expensive_refund(tmp_path, monkeypatch, n, silence)
+    s.chain.mine(BURIAL + 50)
+    with pytest.raises(CounterLegRefundNeedsOperator) as exc:
+        await coord.taker_refund_btc()
+    said = str(exc.value)
+    assert f"source {s.sources[0].source_key} says the BTC refund {txid} is {BURIAL + 50} deep" in said
+    assert "unvouched claim" in said
+    assert s.sent == [] and s.on_disk().state is SwapState.BTC_LOCKED
+
+
 async def _assert_operator_on_every_pass(s: _Swap, coord, liar: FakeBtcSource, pending: str, claimed: str) -> None:
     """Every pass raises for the operator, naming who said what about which refund."""
     for _ in range(3):
