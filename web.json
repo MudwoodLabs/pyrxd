@@ -234,7 +234,25 @@
       "/pyrxd/how-to/run-a-two-host-swap-dry-run.html": 1,
       "/pyrxd/tutorials/": 2
     },
-    "2026-12-21": {}
+    "2026-12-21": {
+      "/pyrxd/how-to/start-a-project.html": 1
+    },
+    "2026-12-22": {
+      "/pyrxd/api/fee_sizing.html": 1,
+      "/pyrxd/concepts/glossary.html": 1,
+      "/pyrxd/how-to/troubleshoot-common-errors.html": 1,
+      "/pyrxd/htlc-handshake-wire-format.html": 1,
+      "/pyrxd/reference/glyph-token-protocol-spec.html": 1,
+      "/pyrxd/reference/index.html": 1,
+      "/pyrxd/reference/mutation-survivors/coordinator.html": 1,
+      "/pyrxd/reference/mutation-survivors/glyph.html": 1,
+      "/pyrxd/reference/mutation-survivors/index.html": 1,
+      "/pyrxd/reference/mutation-survivors/mint.html": 1,
+      "/pyrxd/reference/mutation-survivors/swap.html": 1,
+      "/pyrxd/reference/mutation-survivors/wallet.html": 1,
+      "/pyrxd/solutions/design-decisions/usdc-corridor-is-issuer-trusted-not-trustless.html": 1,
+      "/pyrxd/threat-model.html": 1
+    }
   },
   "visits": {
     "2026-11-09": {
@@ -471,6 +489,24 @@
       "/pyrxd/how-to/run-a-two-host-swap-dry-run.html": 1,
       "/pyrxd/tutorials/": 2
     },
-    "2026-12-21": {}
+    "2026-12-21": {
+      "/pyrxd/how-to/start-a-project.html": 1
+    },
+    "2026-12-22": {
+      "/pyrxd/api/fee_sizing.html": 1,
+      "/pyrxd/concepts/glossary.html": 1,
+      "/pyrxd/how-to/troubleshoot-common-errors.html": 1,
+      "/pyrxd/htlc-handshake-wire-format.html": 1,
+      "/pyrxd/reference/glyph-token-protocol-spec.html": 1,
+      "/pyrxd/reference/index.html": 1,
+      "/pyrxd/reference/mutation-survivors/coordinator.html": 1,
+      "/pyrxd/reference/mutation-survivors/glyph.html": 1,
+      "/pyrxd/reference/mutation-survivors/index.html": 1,
+      "/pyrxd/reference/mutation-survivors/mint.html": 1,
+      "/pyrxd/reference/mutation-survivors/swap.html": 1,
+      "/pyrxd/reference/mutation-survivors/wallet.html": 1,
+      "/pyrxd/solutions/design-decisions/usdc-corridor-is-issuer-trusted-not-trustless.html": 1,
+      "/pyrxd/threat-model.html": 1
+    }
   }
 }
