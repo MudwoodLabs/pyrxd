@@ -107,7 +107,8 @@ class BtcSpender:
     many report (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`), or ``None`` when fewer
     answered; ``depth_needed`` is ``max(quorum, n // 2 + 1)`` of the ``depth_asked`` = n sources given to
     the read, and ``depth_answers`` how many answered. ``deepest`` is the MAXIMUM any source answered
-    (``None`` when none did): one source's word, to report and never to act on as a depth. ``block`` is
+    (``None`` when none did): one source's word, to report and never to act on as a depth.
+    ``depths_said`` is every answer as ``(source key, depth)``, for the same use. ``block`` is
     ``(height, block hash)`` when every source that places the transaction in a block agrees on it and
     at least ``depth_needed`` do, else ``None``. ``contested``:
     sources served this txid with witnesses that classify differently; ``raw`` is then a claim's
@@ -128,6 +129,7 @@ class BtcSpender:
     depth_answers: int = 0
     depth_asked: int = 0
     depth_needed: int = 0
+    depths_said: tuple[tuple[str, int], ...] = ()
 
     def depth_said(self, burial_blocks: int) -> str:
         """The depth against *burial_blocks*, in words; when there is none, why."""
@@ -504,9 +506,12 @@ async def read_btc_counter_disposition(
             raw, path, verified = entry.served[0]
         depths = await _settle(readers, "confirmations", txid)
         blocks = await _settle(readers, "tx_block", txid)
-        good_depths = [
-            d for d in (_depth_or_none(x) for x in depths if not isinstance(x, BaseException)) if d is not None
-        ]
+        depths_said = tuple(
+            (key, d)
+            for key, x in zip(keys, depths, strict=True)
+            if not isinstance(x, BaseException) and (d := _depth_or_none(x)) is not None
+        )
+        good_depths = [d for _key_, d in depths_said]
         confirmations = depth_vouched_by_quorum(good_depths, vouch) if len(good_depths) >= vouch else None
         placed = [_block_or_none(b) for b in blocks if not isinstance(b, BaseException)]
         in_blocks = {b for b in placed if isinstance(b, tuple)}
@@ -530,6 +535,7 @@ async def read_btc_counter_disposition(
                 depth_answers=len(good_depths),
                 depth_asked=len(readers),
                 depth_needed=vouch,
+                depths_said=depths_said,
             )
         )
     spenders.sort(key=lambda s: (s.path.value, s.txid))

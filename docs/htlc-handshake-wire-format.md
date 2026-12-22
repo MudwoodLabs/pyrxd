@@ -828,7 +828,8 @@ that many place it in and no source places elsewhere. Every claim seen,
 verified or not, is recorded as `counter_claim_tx` (its txid) and holds an observed refund exactly
 as on ETH. One source, or a reader whose quorum is one, decides only on `bcrt` and `tb`. The taker's own refund is recorded before it
 is broadcast (`counter_refund_raw`), re-sent with the same bytes if it is dropped, and replaced by
-BIP125 at a higher fee once it has had no vouched depth above 0 for `REFUND_REPLACE_AFTER_S`, or
+BIP125 at a higher fee once `REFUND_REPLACE_AFTER_S` has passed since it was first seen pending, if
+it then has no vouched depth above 0, or
 once the node has refused it for its fee (`FeeRejected`) for as long; `taker_refund_btc`
 no longer advances on its broadcast. A BTC leg written before 0.27 (no `counter_disposition`) keeps
 the old behaviour.

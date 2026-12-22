@@ -5169,9 +5169,9 @@ class SwapCoordinator:
           unchanged if the node took it, and priced over only once the node has refused it for its
           fee for :data:`REFUND_REPLACE_AFTER_S` (``BitcoinTaprootLeg.refund_bump_fee``), the new
           bytes recorded before the broadcast. A bump past the leg's cap sends nothing and raises
-          :class:`CounterLegRefundNeedsOperator` (``cause`` ``"fee_cap"``), unless there is no
-          vouched depth and some source says the refund is mined: it may be, so that raises a
-          retryable :class:`NetworkError` instead of asking the operator to bump it.
+          :class:`CounterLegRefundNeedsOperator` (``cause`` ``"fee_cap"``). When a source says a
+          refund with no vouched depth is mined, its message says which source says which txid is how
+          deep, as an unvouched claim to check before bumping.
         * ``UNSPENT``, or ``UNKNOWN`` with no spender named (a read below quorum): the recorded refund
           is broadcast again, the same bytes; with none recorded one is signed, recorded, then sent.
           Re-broadcasting our own refund changes nothing that a read has not shown. When the node
@@ -5232,9 +5232,15 @@ class SwapCoordinator:
                         r.deepest,
                         REFUND_REPLACE_AFTER_S,
                     )
-            # A source that says it is mined, with too few answering to vouch: it does not stop a
-            # bump, but past the cap the operator must not be told to make one (re-review N-1).
-            said_mined = max((r.deepest or 0 for r in refunds if r.confirmations is None), default=0)
+            # A source that says one is mined, with too few answering to vouch: it changes nothing that
+            # is done, only what the operator is told past the cap (re-reviews N-1 and R-1).
+            claims = "".join(
+                f" One source's unvouched claim: source {source} says the BTC refund {r.txid} is {depth} deep."
+                for r in refunds
+                if r.confirmations is None
+                for source, depth in r.depths_said
+                if depth
+            )
             # Pending. Two of ours may be (one source holds the bump, another the original):
             # the bump is priced over the one paying the most.
             pending = min(refunds, key=lambda r: _paid_out(r.raw))
@@ -5268,7 +5274,7 @@ class SwapCoordinator:
                             )
                             return self.record
                         return await self._bump_btc_refund(
-                            ours, ours_txid, f"was refused for its fee for {refused_for:.0f}s", said_mined=said_mined
+                            ours, ours_txid, f"was refused for its fee for {refused_for:.0f}s", claims=claims
                         )
                     if ours_txid in self._refund_accepted_at:
                         logger.info(
@@ -5278,7 +5284,7 @@ class SwapCoordinator:
                         await self._rebroadcast_btc_refund(ours, ours_txid)
                         return self.record
             return await self._bump_btc_refund(
-                pending.raw, pending.txid, f"has been pending for {waited:.0f}s", said_mined=said_mined
+                pending.raw, pending.txid, f"has been pending for {waited:.0f}s", claims=claims
             )
         # UNSPENT, or UNKNOWN with no spender named.
         recorded = self.record.counter_refund_raw
@@ -5308,25 +5314,23 @@ class SwapCoordinator:
         self._refund_rejected_since.pop(txid, None)
         self._refund_accepted_at.setdefault(txid, _monotonic())
 
-    async def _bump_btc_refund(self, raw: bytes, txid: str, why: str, *, said_mined: int = 0) -> SwapRecord:
+    async def _bump_btc_refund(self, raw: bytes, txid: str, why: str, *, claims: str = "") -> SwapRecord:
         """Replace our BTC refund *raw* at a higher fee (``BitcoinTaprootLeg.refund_bump_fee``), the
         new bytes recorded before the broadcast. Past the leg's cap: :class:`CounterLegRefundNeedsOperator`
-        (``cause`` ``"fee_cap"``), nothing sent. With *said_mined* above zero (the deepest any one
-        source says the refund is, when no depth is vouched for) a :class:`NetworkError` instead,
-        which a runner retries."""
+        (``cause`` ``"fee_cap"``), nothing sent. *claims* (what single sources say is mined, with no
+        vouched depth) is added to that message and changes nothing else: a source must not choose
+        which error is raised."""
         locator = self.record.counterchain_locator
         try:
             fee = self.counter_leg.refund_bump_fee(locator, raw)
         except ValidationError as exc:
-            if said_mined:
-                raise NetworkError(
-                    f"the BTC refund {txid} {why} and may already be mined (a source says {said_mined} deep), but "
-                    f"too few sources answered to vouch for that. It was not bumped and nothing was sent: {exc}. "
-                    "Check the BTC sources and run this again."
-                ) from exc
+            advice = (
+                f"{claims} Check that on other sources before bumping it from a wallet that holds the refund key."
+                if claims
+                else " Bump it from a wallet that holds the refund key, or wait for it to confirm."
+            )
             raise CounterLegRefundNeedsOperator(
-                f"the BTC refund {txid} {why} and was not bumped: {exc}. Nothing was sent. Bump it from a wallet "
-                "that holds the refund key, or wait for it to confirm.",
+                f"the BTC refund {txid} {why} and was not bumped: {exc}. Nothing was sent.{advice}",
                 tx_hash=txid,
                 cause="fee_cap",
             ) from exc

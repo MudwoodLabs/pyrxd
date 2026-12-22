@@ -37,11 +37,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   answering, where 0.29.0 bumped; with one source answering, 0.29.0 waited too. Now only a vouched
   depth above zero (`BtcSpender.confirmations`) stops the bump. While there is none, each pass logs a
   warning with how many sources answered. If the refund is in fact mined, the bump is tried and refused
-  by the node for its spent input, and that error is raised. If the bump would pass the fee cap and
-  some source says the refund is mined, `taker_refund_btc` raises a retryable `NetworkError` saying
-  it may already be mined, not `CounterLegRefundNeedsOperator`. The disposition's reason also says how
-  many sources answered instead of "None of 3"; `BtcSpender` gains `depth_answers`, `depth_asked`,
-  `depth_needed` and `depth_said()`.
+  by the node for its spent input, and that error is raised. If the bump would pass the fee cap,
+  `taker_refund_btc` raises `CounterLegRefundNeedsOperator`; when a source says a refund with no
+  vouched depth is mined, the message names that source, the refund txid and the depth, as an
+  unvouched claim to check before bumping. The disposition's reason also says how many sources
+  answered instead of "None of 3"; `BtcSpender` gains `depth_answers`, `depth_asked`, `depth_needed`,
+  `depths_said` and `depth_said()`.
 - **Signing agent: `TtyConfirmer(auto_confirm_under=...)` refuses anything but a non-negative int** with
   a `ValueError`. A NaN budget was never exceeded, so every spend without change was signed without a
   prompt. The CLI option was already an integer, so only library callers could pass a NaN; a negative
