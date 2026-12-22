@@ -1584,26 +1584,6 @@ def _paid_out(raw: bytes) -> int:
     return sum(v for v, _spk in btc_spend_fields_from_raw(raw).outputs)
 
 
-def _unvouched_refund_claims(refunds: Sequence[Any]) -> str:
-    """What sources say is mined among *refunds* (``BtcSpender``) that have no vouched depth, one
-    sentence per txid; ``""`` when none says so. For the operator only: nothing acts on it."""
-    said = ""
-    for r in refunds:
-        if r.confirmations is not None:
-            continue
-        mined = [(source, depth) for source, depth in r.depths_said if depth]
-        if len(mined) == 1:
-            source, depth = mined[0]
-            said += f" One source's unvouched claim: source {source} says the BTC refund {r.txid} is {depth} deep."
-        elif mined:
-            depths = ", ".join(str(d) for d in sorted(d for _source, d in mined))
-            said += (
-                f" {len(mined)} of {r.depth_asked} sources say the BTC refund {r.txid} is mined (depths {depths}); "
-                f"{r.depth_needed} needed to vouch."
-            )
-    return said
-
-
 class DefinitiveFundRefusal(ValidationError):
     """The taker gate refused funding for a reason a retry cannot change (``PreBtcLockGate.definitive``)."""
 
@@ -6687,3 +6667,23 @@ def _claim_to_record(claims_seen: Sequence[Any]) -> Any:
             getattr(chosen, "tx_hash", None) or chosen.txid,
         )
     return chosen
+
+
+def _unvouched_refund_claims(refunds: Sequence[Any]) -> str:
+    """What sources say is mined among *refunds* (``BtcSpender``) that have no vouched depth, one
+    sentence per txid; ``""`` when none says so. For the operator only: nothing acts on it."""
+    said = ""
+    for r in refunds:
+        if r.confirmations is not None:
+            continue
+        mined = [(source, depth) for source, depth in r.depths_said if depth]
+        if len(mined) == 1:
+            source, depth = mined[0]
+            said += f" One source's unvouched claim: source {source} says the BTC refund {r.txid} is {depth} deep."
+        elif mined:
+            depths = ", ".join(str(d) for d in sorted(d for _source, d in mined))
+            said += (
+                f" {len(mined)} of {r.depth_asked} sources say the BTC refund {r.txid} is mined (depths {depths}); "
+                f"{r.depth_needed} needed to vouch."
+            )
+    return said
