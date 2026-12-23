@@ -51,7 +51,7 @@ ok "private vulnerability reporting enabled"
 
 say "Applying branch protection to ${BRANCH}"
 # REPRODUCES THE LIVE SETTING EXACTLY, read 2026-09-25 (after required signatures were
-# switched off) with
+# switched off; check list re-read 2026-12-23) with
 #   gh api repos/MudwoodLabs/pyrxd/branches/main/protection
 # A re-run must neither downgrade it nor add to it. This block used to require one
 # approval and enforce_admins=false ("so the maintainer can push hotfixes if CI is
@@ -83,7 +83,8 @@ gh api -X PUT "repos/${REPO}/branches/${BRANCH}/protection" \
       {"context": "Analyze (Python)", "app_id": 15368},
       {"context": "scan-pr / osv-scan", "app_id": 15368},
       {"context": "leak-scan", "app_id": 15368},
-      {"context": "counter-leg artifacts rebuild", "app_id": 15368}
+      {"context": "counter-leg artifacts rebuild", "app_id": 15368},
+      {"context": "proof lines", "app_id": 15368}
     ]
   },
   "enforce_admins": true,
