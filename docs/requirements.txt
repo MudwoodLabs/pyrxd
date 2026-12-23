@@ -1,9 +1,16 @@
 # Sphinx + extensions for building pyrxd's documentation on
 # Read the Docs. Pinned to compatible major versions.
 
-sphinx>=8.1.3,<9
-furo>=2024,<2026
-myst-parser>=4.0.1,<5
+# Sphinx 9.2 is the first release that allows docutils 0.23 (see the docutils floor below), and
+# it requires Python >= 3.13, so the docs workflow builds on 3.13 (.github/workflows/docs.yml).
+sphinx>=9.2,<10
+furo>=2025.12,<2026
+myst-parser>=5.2,<6
+
+# Transitive (via sphinx). Floor at the release that fixes GHSA-c3cf-rq9c-2hg9 (TeX injection in
+# the LaTeX writer) and GHSA-v94f-35v7-v735 (XSS through unescaped image alt text in the HTML
+# writers). The docs site is built with the HTML writer.
+docutils>=0.23.1
 
 # Transitive (via requests/sphinx). Pinned to the fixed release for the
 # idna.encode() DoS — GHSA-65pc-fj4g-8rjx (CVE bypass), fixed in 3.15.
@@ -11,5 +18,5 @@ idna>=3.20
 
 # Transitive (furo -> beautifulsoup4 -> soupsieve). Floor at the release that fixes
 # GHSA-mmhr-3c5m-f64f, GHSA-7g44-g9rc-x53w and GHSA-6655-6qjp-jx7x. soupsieve 4.x
-# requires Python >= 3.11.5; the docs workflow builds on 3.12 (.github/workflows/docs.yml).
+# requires Python >= 3.11.5; the docs workflow builds on 3.13 (.github/workflows/docs.yml).
 soupsieve>=4.0.0
