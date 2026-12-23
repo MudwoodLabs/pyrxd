@@ -44,15 +44,15 @@ consensus-valid until the upgrade height. The opcode-cost budget is the half
 that really is testnet-only for now: it is gated on `SCRIPT_SECURITY_UPGRADE`
 alone (`src/validation.cpp:1782-1784`).
 
-Both budgets' numeric values live in `consensus.h`, which is not among the
-sources vendored at `tests/vendor/radiant_core/`, so this guide deliberately
-quotes no figure for either — read them from the node you are running.
+Both budgets' numeric values live in `consensus.h`, vendored at
+`tests/vendor/radiant_core/consensus.h`; this guide deliberately quotes no
+figure for either — read them there or from the node you are running.
 
 ## 2. Point pyrxd at testnet
 
 pyrxd's CLI config takes a `network` of `mainnet | testnet | regtest`
 (`~/.pyrxd/config.toml`, see `pyrxd.cli.config`). Set `network = "testnet"` and
-put your testnet node's RPC/ElectrumX endpoints under `[networks.testnet]`.
+put your testnet ElectrumX endpoint under `[networks.testnet]` (`electrumx = ...` or `electrumx_servers = [...]`).
 
 **This is required, not optional.** pyrxd ships no default testnet ElectrumX
 server (none was confirmed to exist), and it will not fall back to the mainnet

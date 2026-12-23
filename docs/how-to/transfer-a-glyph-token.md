@@ -77,9 +77,10 @@ $ pyrxd glyph transfer-ft 9d3f…a1:1 250 --to 1Qq…recipient
     ref:          9d3f…a1:1
     amount:       250 units
     recipient:    1Qq…recipient
+    fee:          <N> photons (from plain RXD, not the token)
     network:      mainnet
 
-Broadcast this transfer? [y/N]: y
+Broadcast? [y/N]: y
 
 FT transfer broadcast: 4b1c…e7
 ```
@@ -105,12 +106,13 @@ finds the one UTXO holding `REF`, re-locks it to the recipient, and broadcasts.
 $ pyrxd glyph transfer-nft 7a0c…42:0 --to 1Rr…recipient
 
   NFT transfer
-    ref:          7a0c…42:0
-    recipient:    1Rr…recipient
-    fee:          4,120,000 photons (412 B @ 10,000/B)
-    network:      mainnet
+    ref:        7a0c…42:0
+    from:       <your address>
+    to:         1Rr…recipient
+    fee:        4,120,000 photons (412 B @ 10,000/B)
+    network:    mainnet
 
-Broadcast this transfer? [y/N]: y
+Broadcast? [y/N]: y
 
 NFT transfer broadcast: c88a…91
 ```
@@ -169,7 +171,7 @@ $ pyrxd glyph airdrop-ft 9d3f…a1:1 --recipients holders.csv
     vout 1: 100 units → 1Bob…
     vout 2: 50 units → 1Carol…
 
-Broadcast this airdrop? [y/N]: y
+Broadcast? [y/N]: y
 
 FT airdrop broadcast: 71ba…0c
 ```

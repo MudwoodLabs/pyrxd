@@ -101,9 +101,9 @@ error: Could not decrypt wallet file
 more specific decrypt-failure message (which, called directly, includes an
 NFKD hint pointing at this exact cause) and always re-raises this generic
 text —
-[`src/pyrxd/cli/prompts.py:166-174`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/cli/prompts.py)
+[`src/pyrxd/cli/prompts.py:196`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/cli/prompts.py)
 and
-[`src/pyrxd/cli/wallet_cmds.py:234-242`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/cli/wallet_cmds.py)
+[`src/pyrxd/cli/wallet_cmds.py:245`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/cli/wallet_cmds.py)
 both do this on purpose (never echo the user's input back). So at the CLI,
 this generic message is the *only* symptom you get — nothing on-screen
 mentions NFKD or normalization.
@@ -624,7 +624,7 @@ electrumx_servers = [
 ]
 ```
 
-An `operator` is 1-64 lower-case letters, digits, `.` or `-`. Unknown keys in a
+An `operator` is 1-64 lower-case letters, digits, `.` or `-`, and must start and end with a letter or digit. Unknown keys in a
 server table, one host counted as two sources (two operators on its URLs, or an
 operator on one and not another), and a declaration that contradicts a shipped
 operator (e.g. `electrumx2.radiant4people.com` as anything but `radiant4people`)
