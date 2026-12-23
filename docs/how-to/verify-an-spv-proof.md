@@ -68,15 +68,16 @@ parts and the failure modes.
 ## What `verify_tx_in_block` actually checks
 
 From [`src/pyrxd/spv/merkle.py`](https://github.com/MudwoodLabs/pyrxd/tree/main/src/pyrxd/spv/merkle.py),
-the function runs four defenses in order:
+the function runs these checks in order:
 
 | #   | Check                                          | Raises                                            |
 | --- | ---------------------------------------------- | ------------------------------------------------- |
 | 1   | `len(raw_tx) > 64`                             | `SpvVerificationError` (64-byte Merkle forgery)   |
 | 2   | `pos != 0`                                     | `SpvVerificationError` (coinbase guard)           |
 | 3   | `len(branch) % 33 == 0` (and depth match if `expected_depth` given) | `ValidationError` / `SpvVerificationError` |
-| 4   | `hash256(raw_tx) == txid` (parsed LE)          | `SpvVerificationError`                            |
-| 5   | `compute_root(txid, branch) == header[36:68]`  | `SpvVerificationError`                            |
+| 4   | `pos >> depth == 0` (pos fits within the branch depth) | `SpvVerificationError`                    |
+| 5   | `hash256(raw_tx) == txid` (parsed LE)          | `SpvVerificationError`                            |
+| 6   | `compute_root(txid, branch) == header[36:68]`  | `SpvVerificationError`                            |
 
 Each defense exists for a reason. The 64-byte length check rejects the
 classic Merkle forgery where a crafted "transaction" is byte-identical
@@ -179,7 +180,7 @@ yourself.
 | `header must be 80 bytes, got N`                                  | The header isn't 80 bytes. Block-header endpoints sometimes return JSON wrappers — pass only the raw 80-byte slice. |
 
 All of these raise `SpvVerificationError` (a subclass of
-`pyrxd.errors.RxdSdkError`) except the structural-input ones, which
+`pyrxd.security.errors.RxdSdkError`) except the structural-input ones, which
 raise `ValidationError`. Catch both if you want a single
 proof-rejection handler.
 

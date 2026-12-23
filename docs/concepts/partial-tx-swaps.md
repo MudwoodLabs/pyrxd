@@ -88,7 +88,7 @@ Radiant FTs carry their amount as the output's photon value (1 photon =
 - **Whole-UTXO give.** The maker spends their entire given UTXO; `SINGLE`
   protects only output[0], so a maker-side change output would be
   unprotected. Pre-split the UTXO to sell a partial amount.
-- **RXD and FT only.** NFTs (singletons) are out of scope.
+- **RXD, FT and NFT.** An NFT moves whole (its singleton ref must appear exactly once on each side; there is no NFT change).
 - **Explicit fee.** `accept_offer(fee=…)` takes an absolute photon fee;
   the taker funds it. It is checked against Radiant's min-relay floor for the
   **completed, signed** size before `accept_offer` returns, and refused below it —

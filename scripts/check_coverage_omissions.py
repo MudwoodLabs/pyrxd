@@ -59,6 +59,14 @@ def main() -> int:
                 "tests/",
                 "-o",
                 "addopts=",
+                # Only the coverage JSON is read here, never the exit status, so the assertion
+                # floor's pass hook buys nothing. On Python 3.12 (the weekly job's) it made test
+                # runs ~13x slower, and this job went past its 30-minute timeout on 2026-12-15
+                # (docs/how-to/mutation-testing.md, "No assertion counting in mutation runs").
+                "-o",
+                "enable_assertion_pass_hook=false",
+                "-n",
+                "auto",
                 "-q",
                 "--cov",
                 f"--cov-config={cfg}",

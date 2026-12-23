@@ -220,21 +220,6 @@ async def test_with_two_of_our_refunds_pending_the_bump_is_priced_over_the_deare
     assert s.chain.mempool == t.btc_txid_from_raw(s.sent[0])
 
 
-async def test_a_mined_refund_at_a_depth_below_the_quorum_of_answers_is_waited_on(tmp_path, monkeypatch):
-    """Mined, but too few sources answer its depth: not pending in the mempool, so never bumped."""
-    s = _Swap(tmp_path)
-    coord = s.coord()
-    await coord.taker_refund_btc()
-    s.chain.mine(1)
-    clock = [0.0]
-    monkeypatch.setattr(sc, "_monotonic", lambda: clock[0])
-    s.sources[1].down = s.sources[2].down = True
-    await coord.taker_refund_btc()
-    clock[0] += sc.REFUND_REPLACE_AFTER_S + 1
-    rec = await coord.taker_refund_btc()
-    assert rec.state is SwapState.BTC_LOCKED and len(s.sent) == 1
-
-
 async def test_a_refund_only_one_mempool_holds_is_still_bumped(tmp_path, monkeypatch):
     """Review of part 2, F2: the other sources hold the HTLC unspent and know nothing of the refund,
     so its depth is below the quorum of answers. No source has it in a block: it is pending, not

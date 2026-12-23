@@ -709,4 +709,4 @@ def test_the_coordinator_group_runs_the_taker_gates_test_file_last() -> None:
     assert files[-1] == "tests/test_taker_funding_spv_gate.py", files[-3:]
     assert files.count("tests/test_taker_funding_spv_gate.py") == 1
     assert float(timeout) >= 60.0, timeout
-    assert _script_shards().get("coordinator") == 2
+    assert _script_shards().get("coordinator") == 6  # re-sized 2026-12-15 (scripts/mutation_test.sh, group_shards)

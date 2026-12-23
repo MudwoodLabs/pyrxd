@@ -66,7 +66,11 @@ def shard(session: str, index: int, count: int) -> tuple[int, int]:
             con.executemany("DELETE FROM mutation_specs WHERE job_id = ?", ((j,) for j in drop))
             con.executemany("DELETE FROM work_items WHERE job_id = ?", ((j,) for j in drop))
         kept = con.execute("SELECT COUNT(*) FROM work_items").fetchone()[0]
-        if kept != len(ordered) - len(drop) or kept == 0:
+        # A module with fewer mutants than the group has shards (eth_wallet/keys has 3, and
+        # `ethleg` is split 4 ways) leaves the last shards owning none of it. That is a correct
+        # partition, so it is not an error; an EMPTY shard of a module at least COUNT big is.
+        may_be_empty = len(ordered) < count
+        if kept != len(ordered) - len(drop) or (kept == 0 and not may_be_empty):
             raise ValueError(f"{session}: expected {len(ordered) - len(drop)} mutants after sharding, found {kept}")
         return kept, len(ordered)
     finally:

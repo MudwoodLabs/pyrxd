@@ -80,3 +80,43 @@ def test_n9_empty_range_fails(tmp_path, capsys) -> None:
     repo, _base, head = _range(tmp_path, [])
     assert trailers.main([head, head, "--repo-dir", str(repo)]) == 1
     assert "no commits" in last_line(capsys)
+
+
+def _branch_with_base_merged_in(tmp_path, merge_message: str, *, evil: bool):
+    """main -> feature (one signed commit); main moves on; main is merged into feature, as
+    GitHub's "Update branch" does. With `evil`, the merge also changes a line neither parent has."""
+    repo = init_repo(tmp_path / "repo")
+    base = commit_all(repo, f"base\n\n{SIGN}", {"a.txt": "a"})
+    git(repo, "checkout", "-q", "-b", "feature")
+    commit_all(repo, f"feature\n\n{SIGN}", {"f.txt": "f"})
+    git(repo, "checkout", "-q", "main")
+    commit_all(repo, f"main moves on\n\n{SIGN}", {"m.txt": "m"})
+    git(repo, "checkout", "-q", "feature")
+    git(repo, "merge", "-q", "--no-ff", "--no-commit", "main")
+    if evil:
+        (repo / "f.txt").write_text("changed inside the merge", encoding="utf-8")
+        git(repo, "add", "f.txt")
+    git(repo, "commit", "-q", "-m", merge_message)
+    return repo, base, git(repo, "rev-parse", "HEAD")
+
+
+def test_n9_a_clean_merge_of_the_base_needs_no_sign_off(tmp_path, capsys) -> None:
+    repo, base, head = _branch_with_base_merged_in(tmp_path, "Merge branch 'main' into feature", evil=False)
+    assert len(git(repo, "rev-list", "--parents", "-n", "1", head).split()) == 3  # really a merge
+    assert trailers.main([base, head, "--repo-dir", str(repo)]) == 0
+    out = capsys.readouterr().out
+    assert "(1 clean merge(s) need no sign-off)" in out
+    assert out.strip().splitlines()[-1] == "COMMIT-TRAILERS: PASS"
+
+
+def test_n9_a_merge_that_changes_lines_still_needs_sign_off(tmp_path, capsys) -> None:
+    repo, base, head = _branch_with_base_merged_in(tmp_path, "Merge branch 'main' into feature", evil=True)
+    assert trailers.main([base, head, "--repo-dir", str(repo)]) == 1
+    assert f"no Signed-off-by: {head[:10]}" in last_line(capsys)
+
+
+def test_n9_a_clean_merge_is_still_checked_for_a_claude_coauthor(tmp_path, capsys) -> None:
+    msg = "Merge branch 'main' into feature\n\nCo-Authored-By: Claude <noreply@anthropic.com>"
+    repo, base, head = _branch_with_base_merged_in(tmp_path, msg, evil=False)
+    assert trailers.main([base, head, "--repo-dir", str(repo)]) == 1
+    assert "Claude/anthropic Co-Authored-By" in last_line(capsys)

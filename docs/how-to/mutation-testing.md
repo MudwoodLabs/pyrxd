@@ -44,7 +44,7 @@ poetry run task mutate cryptosec         # secret handling — RNG, reveal, vali
 poetry run task mutate cryptoutils       # utils.py — DER, address/WIF decode, script numbers (3 shards in CI)
 poetry run task mutate cryptohash        # hash.py — incl. pure-Python RIPEMD160 and SHA-512/256 (6 shards in CI)
 poetry run task mutate glyphverify       # creator signatures, credential binding, royalties
-poetry run task mutate glyphscan         # glyph scanner and glyph types
+poetry run task mutate glyphscan         # glyph scanner, spentness and glyph types
 poetry run task mutate glyphinspector    # glyph inspector, WAVE parsing, confusables
 poetry run task mutate waverules         # WAVE name rules
 poetry run task mutate inspectcore       # glyph/_inspect_core.py — the classification core (4 shards in CI)
@@ -60,8 +60,8 @@ poetry run task mutate inspectcli        # cli/glyph_inspect.py — what `pyrxd 
 poetry run task mutate swap               # gravity/htlc_spend.py + swap/rswp/orders.py
 poetry run task mutate coordinator        # gravity/swap_coordinator.py — the swap state machine (2 shards in CI)
 poetry run task mutate network            # network/ — remote-response parsing + failover
-poetry run task mutate keys               # security/secrets + base58 + hd/bip32 + hd/descriptor + watch/cli_secrets
-poetry run task mutate ethleg             # eth_wallet/ — the EVM counter leg (11 modules)
+poetry run task mutate keys               # security/errors + security/secrets + base58 + hd/bip32 + hd/descriptor + watch/cli_secrets
+poetry run task mutate ethleg             # eth_wallet/ — the EVM counter leg (13 modules)
 poetry run task mutate ethtimelock        # gravity/eth_rxd_timelock.py — cross-clock timelock arithmetic
 
 poetry run task mutate consensus          # the original four groups, now seven after the timeout split
@@ -143,7 +143,7 @@ That is how the baseline below was measured.
 The other four scopes protect arithmetic a *node* would eventually reject. `network` protects the
 one place where nothing else will: consensus does not defend an SPV client against a server that
 answers truthfully but about the wrong thing. Whether a lying ElectrumX / Esplora / Bitcoin Core
-endpoint can move value rests entirely on `_guards.py` (fail-closed coercions), the
+endpoint can move value rests entirely on `security/json_guards.py` (fail-closed coercions, re-exported by `network/_guards.py`), the
 request↔response bindings in `electrumx.py` and `bitcoin.py`, `confirm.py`'s depth gate,
 `tls_pin.py` + `registry.py` (which server, on which chain, under which pin) and `failover.py`
 (which of those may be relaxed on a retry).
@@ -457,7 +457,7 @@ worth stating up front, because in each case the guard is load-bearing and its r
   `if fee_rate < relay_floor_photons_per_byte()`, survives being rewritten to `<=`, `!=` and `is not`.
   Those differ from `<` only when `fee_rate == floor` — the single most common production value, and
   the case that decides whether a caller's sub-floor rate is honoured verbatim or raised.
-- **`fee_never_below_relay_floor`'s rate arithmetic is never decisive.** Line 336's
+- **`fee_never_below_relay_floor`'s rate arithmetic is never decisive.** Line 430's
   `size_bytes * fee_rate` survives `-`, `//`, `%`, `>>` and `&`: every test of this function lands on
   the `min_relay_fee` side of the `max()`. This is the "no opt-out" API documented for callers whose
   fee rate crosses a trust boundary.
@@ -669,6 +669,71 @@ suite; the mean alone would have given it four shards of ~123 minutes where the 
 
 The first weekly run of the new split replaces every **E** and **S** above with a measurement; if
 any job lands near the timeout, split or shard it further rather than raising the timeout.
+
+### The 2026-12-15 re-size
+
+The lane failed every week from 2026-10-06 to 2026-12-08. The five scheduled runs from 2026-11-10
+to 2026-12-08 (42820230127, 44019244963, 45328439981, 46578596588, 47988846705) show three causes
+besides the coverage-exemption job:
+
+1. **Timeouts.** `coordinator` (both shards) and `network` and `ethleg` were cancelled at 330 minutes
+   in all five runs; `radiantleg` (both shards) in the last three; `btcleg`, `keys`, `markblock` and
+   `waverules` in some. Several modules grew since they were sized: `cosmic-ray init` on 0ff5a13
+   counts 5,426 mutants in `gravity/swap_coordinator` (2,960 when sized) and 1,666 in
+   `gravity/radiant_leg` (970).
+2. **Runner shutdowns** ("The runner has received a shutdown signal", exit 143): `fundingspv` in all
+   five runs, `glyphinspector` in four, and `covenants`, `keys` and `markblock` once. See the next section.
+3. **A red `hdseed` baseline**: `tests/test_hd_wallet.py` reloaded `pyrxd.constants`, which made a
+   second `Network` class, and `tests/cli/test_security_paths.py:281` (`is Network.TESTNET`) failed
+   in the fixed order the lane runs (`-p no:randomly`). The reload fixture now puts the original
+   module objects back.
+
+`group_shards` was re-sized by one rule: the slowest job time seen in those runs, or for a group that
+never finished a projection from the modules it did finish, split so each shard needs at most about
+165 minutes. The week-to-week spread in those runs reached 1.65× (`btc_wallet/taproot`, 8,929 s and
+14,729 s). Each count and its basis is in the comment above `group_shards`; the ones marked
+ESTIMATED rest on a 31-mutant local sample (`swap_coordinator`) or on one module's runner rate
+applied to the rest of its group (`network`, `ethleg`, `keys`). The next weekly run measures them.
+
+A module with fewer mutants than its group has shards (`eth_wallet/keys` has 3; `ethleg` has 4
+shards) leaves the last shards with none of it. `scripts/mutation_shard.py` accepts that, and the
+module's line reads `0 mutants` in those shards.
+
+### Runner shutdowns and the memory cap
+
+A mutant that swaps an operator for `**` or `<<` can make an integer of gigabytes. Replaying the 37
+`spv/asert` mutants that ended in a timeout or `MemoryError` (local run, 2026-12-15, 30 s timeout as
+in `markblock`), the largest peaks were 4,189 MB (`... << 0xFFFFFFFF`), 2,141 MB and 1,875 MB, each
+still growing when the timeout killed it. That is the likeliest cause of the shutdowns and of
+`spv/asert` ending INCOMPLETE in four of the five runs (`cosmic-ray exec` exiting part-way). It is
+NOT proven on a runner: those jobs upload nothing, and `cosmic-ray exec`'s output used to go to
+`/dev/null`.
+
+So the script now caps each process's address space (`MUTATION_MEM_LIMIT_MB`, default 4096; 0 turns
+it off) for the clean baseline and every mutant. Under the cap the 4,189 MB mutant raised
+`MemoryError` at 3,166 MB after 8.8 s and was scored killed. The exec log is kept in the session
+directory, and a module that ends INCOMPLETE prints its last lines and any kernel OOM lines. If
+shutdowns continue with the cap in place, memory was not the cause; read those lines first.
+
+### No assertion counting in mutation runs
+
+The first run of the re-size above (run 49497436970, 2026-12-15) and that week's scheduled run on
+`main` both timed out groups that used to finish in 100-200 minutes (`markblock`, `verdicts`,
+`mutchain`, `waveverdicts`, `covenants`, `transaction` near the limit). The `transaction` group's
+clean baseline took 135-159 s on the runner against 16 s on 2026-12-08, and every one of its 690
+mutants was scored killed (0 survivors, against 255 on 2026-12-08).
+
+The cause is the assertion floor (`tests/conftest.py`, merged 2026-12-09), which needs pytest's
+`enable_assertion_pass_hook`. Measured locally on Python 3.12, the runner's version, the
+`transaction` test list took 145 s with the hook on and 11 s with it off (12.7 s at the 2026-12-08
+commit); on 3.13 the hook costs about 10%. Why every mutant was scored killed is not yet measured.
+
+So the script turns the hook off in both of its test commands, exports `PYRXD_MUTATION_RUN=1`, and
+keeps its own bytecode cache (`PYTHONPYCACHEPREFIX`), because pytest reuses a rewritten test module
+whatever hook setting it was written under. The floor switches off only when the variable is set
+AND the hook is off, and it prints `ASSERTIONS-RAN: SKIPPED` rather than nothing
+(`tests/test_mutation_runs_skip_the_assertion_floor.py`). With these settings the 3.12 run of the
+`transaction` list took 15.8 s.
 
 ### One module's score from its shards
 

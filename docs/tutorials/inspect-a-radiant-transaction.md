@@ -120,7 +120,8 @@ The four output rows you should see:
 | 3    | `P2PKH`      | RXD change back to the miner                                        |
 
 Below the outputs, a section titled **dMint mint scriptSig (vin 0)**
-shows the four pushes the miner placed on the input:
+shows the nonce width and the data pushes the miner placed on the input
+(a trailing `OP_0` sentinel is not listed):
 
 - `nonce width` — 4 bytes for this transaction. This is not a version:
   V1 mints use both 4- and 8-byte nonces, and the contract script is what
