@@ -153,6 +153,15 @@ def test_for_network_preserves_coin_type(tmp_path: Path) -> None:
     assert cfg.for_network("testnet").coin_type == 0
 
 
+def test_tomllib_is_available_at_module_load() -> None:
+    """The `config` module must import a TOML reader that parses (stdlib ``tomllib``)."""
+    assert _config.tomllib is not None
+    assert hasattr(_config.tomllib, "loads")
+    # And actually parse a trivial TOML payload.
+    parsed = _config.tomllib.loads('key = "value"\n')
+    assert parsed == {"key": "value"}
+
+
 # ── Network binding ───────────────────────────────────────────────────────────
 #
 # REGRESSION SUITE for the bug this section exists to make unreachable:
