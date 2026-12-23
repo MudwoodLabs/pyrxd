@@ -1,6 +1,6 @@
 """A pull request into ANY base branch must get the checks a pull request into main gets.
 
-Branch protection requires nine status checks on `main` (`_REQUIRED_CHECKS` below; the
+Branch protection requires eight status checks on `main` (`_REQUIRED_CHECKS` below; the
 count is checked against it). It requires nothing on any other branch. Until this file
 existed, seven workflows (ci, lint, codeql, docs, osv-scanner, trufflehog, integration) also
 filtered their `pull_request` trigger with `branches: [main]` or `branches: [main, dev]`. So a
@@ -69,12 +69,12 @@ _BASE_FILTER_EXEMPTIONS: dict[str, str] = {}
 #: and again 2026-09-25: the same six, each now bound to the GitHub Actions app (app_id 15368).
 #: 2026-10-07: `test (3.11)` and `test (3.10)` added (app_id 15368); eight in all.
 #: 2026-10-07, later: `counter-leg artifacts rebuild` added (app_id 15368); nine in all.
+#: 2026-12-23: removed with the 3.10 drop; eight in all.
 #: The workflow that produces each one is NOT written here; it is derived from the workflows' job
 #: names, so a renamed job fails this file rather than silently leaving a check unguarded.
 _REQUIRED_CHECKS = (
     "test (3.12)",
     "test (3.11)",  # added to branch protection 2026-10-07
-    "test (3.10)",  # added to branch protection 2026-10-07
     "lint",
     "Scan for leaked secrets",
     "Analyze (Python)",

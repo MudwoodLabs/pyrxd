@@ -86,6 +86,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+# Stdlib since 3.11, this package's floor. It sits in this block because ruff still targets py310.
+import tomllib
+
 from ..fee_sizing import MAX_FEE_OVERPAY_MULTIPLE, relay_floor_photons_per_byte
 from ..gravity.fee_policy import RADIANT_EFFECTIVE_MIN_RELAY_PHOTONS_PER_KB
 from ..network.redaction import redact_endpoint_secrets, redacted_url
@@ -98,14 +101,6 @@ from ..network.registry import (
 )
 from ..network.source_identity import source_key, source_keys
 from ..security.errors import ValidationError
-
-# tomllib landed in Python 3.11. pyproject.toml declares ``requires-python = ">=3.10"``
-# so 3.10 users must fall back to the ``tomli`` backport (it ships the same
-# API as ``tomllib`` and is what CPython itself adopted upstream).
-try:
-    import tomllib  # type: ignore[import-not-found]
-except ModuleNotFoundError:  # pragma: no cover — only fires on Python 3.10
-    import tomli as tomllib  # type: ignore[import-not-found, no-redef]
 
 DEFAULT_CONFIG_DIR = Path.home() / ".pyrxd"
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "config.toml"

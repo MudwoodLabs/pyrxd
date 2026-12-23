@@ -23,7 +23,7 @@ REQUIRED = common.required_checks(ROOT)
 
 
 def test_required_checks_are_parsed_from_the_guard_test_not_copied() -> None:
-    assert len(REQUIRED) >= 9 and "leak-scan" in REQUIRED and "lint" in REQUIRED
+    assert len(REQUIRED) >= 8 and "leak-scan" in REQUIRED and "lint" in REQUIRED
 
 
 # ---- N10 -----------------------------------------------------------------------------------------

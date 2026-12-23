@@ -43,12 +43,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # pyrxd advertises 3.10+ (classifiers + requires-python) and has a real 3.10-only
-        # code path (the tomli backport in cli/config.py), so CI verifies the whole range.
-        # The TestResponseCorrelation async tests that previously raced on slower 3.10/3.11
+        # pyrxd advertises 3.11+ (classifiers + requires-python), so CI runs the oldest and
+        # newest advertised versions.
+        # The TestResponseCorrelation async tests that previously raced on slower
         # runners now wait on a deterministic condition (_drain_until) instead of a fixed
         # number of sleep(0) yields.
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
         # 1..TEST_SHARDS (the workflow-level env above); tests/test_ci_test_shards.py checks it.
         shard: [1, 2, 3]
     steps:
@@ -128,7 +128,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
