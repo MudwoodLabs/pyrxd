@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-12-23
+
 ### Changed (breaking)
 
 - **Signing agent: `--auto-confirm-under` is a budget for the whole unlock, and unprompted change
@@ -28,6 +30,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   many answering, a BTC spend has no depth (`confirmations` is `None`). A Radiant one, when two or more
   operators were asked, is then not `buried`, and reads `disputed` only if a source that did answer
   reports it at the burial depth or deeper; below that it is an ordinary wait.
+
+### Changed
+
+- **Radiant checkpoints refreshed to block 491,904 (0.29.0 shipped 485,856) (#1034, #1049).**
+  `pyrxd verify` and the verification pages link at most 4,032 headers past the newest shipped
+  checkpoint, so 0.29.0 could prove a mark's block only up to block 489,888. This release reaches
+  block 495,936. The swap taker gate's reach moves from block 506,016 to 512,064. Each refresh was
+  written only after every configured source agreed on every entry.
 
 ### Fixed
 
