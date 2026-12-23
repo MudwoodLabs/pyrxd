@@ -499,6 +499,9 @@ dev = [
     # requires Python >= 3.11, so the floor applies from 3.11 only. Dev-scope only: filelock is
     # not a pyrxd runtime dependency and never ships in the published package.
     "filelock>=4.3.0; python_version >= '3.11'",
+    # No patched filelock installs on 3.10. Without this unfloored entry Poetry has no filelock
+    # candidate for 3.10 and the lock fails to resolve.
+    "filelock; python_version < '3.11'",
 ]
 test = [
     "bandit[toml]>=1.9.4,<2.0.0",
