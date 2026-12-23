@@ -8,13 +8,20 @@ who vouched for it) fails here — and that the script refuses on every disagree
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import json
 import re
+import socket
+import ssl
 from pathlib import Path
 
 import pytest
 
 from pyrxd.constants import GENESIS_BLOCK_HASHES
+from pyrxd.network.source_identity import source_key
+from pyrxd.security import errors
+from pyrxd.security.errors import NetworkError
 from pyrxd.spv import radiant_checkpoints as cp
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -113,7 +120,6 @@ def test_the_sources_are_shipped_defaults_of_at_least_two_operators() -> None:
     since (a second server of an operator already listed) was not asked, and listing it here
     would claim a confirmation that never happened. The next regeneration asks every default."""
     from pyrxd.network.registry import DEFAULT_ENDPOINTS
-    from pyrxd.network.source_identity import source_key
 
     recorded = cp.SOURCES["mainnet"]
     assert set(recorded) <= set(DEFAULT_ENDPOINTS["mainnet"])
@@ -302,15 +308,32 @@ def test_the_newest_checkpoint_header_is_read_from_agreeing_sources_and_must_has
         refresh.newest_checkpoint_header({"s1": headers, "s2": {**headers, 460_570: flipped}}, table)
 
 
-# --- an unreachable server is skipped; a reachable one that disagrees is not ---------------------
+# --- a server that cannot be connected to is skipped; nothing else is --------------------------------
 
 _S_R4P = "wss://electrumx.radiant4people.com:50022/"
+_S_R4P2 = "wss://electrumx2.radiant4people.com:50022/"  # the same operator as _S_R4P
 _S_CORE = "wss://electrumx.radiantcore.org/"
 _S_BLADE = "wss://electrumx.bladenet.io/"
+_OK = {0: G, 2016: A}
+
+
+def _cannot_connect(cause: BaseException | None = None) -> NetworkError:
+    """What ``ElectrumXClient`` raises when *cause* stops the connection: a NetworkError chained to one
+    that hides *cause* (its text could quote the URL's secrets) but still carries it as its context."""
+    cause = cause or ConnectionRefusedError(111, "Connection refused")
+    try:
+        try:
+            raise cause
+        except Exception as exc:
+            raise NetworkError(f"connect failed: {exc}") from None
+    except NetworkError as inner:
+        outer = NetworkError("Failed to connect to any ElectrumX server")
+        outer.__cause__ = inner
+        return outer
 
 
 def _fake_servers(monkeypatch: pytest.MonkeyPatch, behaviour: dict) -> None:
-    """Each URL maps to an exception to raise at connect, or ``{height: hash}`` to answer with."""
+    """Each URL maps to an exception its first tip query raises, or ``{height: hash}`` to answer with."""
 
     async def tip(url: str) -> int:
         if isinstance(behaviour[url], BaseException):
@@ -324,94 +347,190 @@ def _fake_servers(monkeypatch: pytest.MonkeyPatch, behaviour: dict) -> None:
     monkeypatch.setattr(refresh, "electrumx_hashes", hashes)
 
 
-def _collect(servers: list[str]):
-    import asyncio
-
-    return asyncio.run(refresh._collect(servers, None, refresh.DEFAULT_MIN_DEPTH, [0, 2016]))
+def _collect(servers: list[str], node: list[str] | None = None):
+    return asyncio.run(refresh._collect(servers, node, refresh.DEFAULT_MIN_DEPTH, [0, 2016]))
 
 
 def test_an_unreachable_server_is_skipped_and_named(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
-    from pyrxd.security.errors import NetworkError
-
-    ok = {0: G, 2016: A}
-    _fake_servers(monkeypatch, {_S_R4P: NetworkError("tls name mismatch"), _S_CORE: ok, _S_BLADE: ok})
-    _, heights, answers = _collect([_S_R4P, _S_CORE, _S_BLADE])
-    assert set(answers) == {_S_CORE, _S_BLADE}
+    """Skippable: its operator still answers through its other server."""
+    down = _cannot_connect(ssl.SSLCertVerificationError("tls name mismatch"))
+    _fake_servers(monkeypatch, {_S_R4P: down, _S_CORE: _OK, _S_R4P2: _OK})
+    _, heights, answers = _collect([_S_R4P, _S_CORE, _S_R4P2])
+    assert set(answers) == {_S_CORE, _S_R4P2}
     assert refresh.reconcile(answers, heights, G) == [(0, G), (2016, A)]
     err = capsys.readouterr().err
     assert _S_R4P in err and "tls name mismatch" in err and err.count("skipping") == 1
-    # the survivors alone are what the interval step is asked about
-    assert [u for u in [_S_R4P, _S_CORE, _S_BLADE] if u in answers] == [_S_CORE, _S_BLADE]
 
 
-def test_skipping_leaves_the_two_operator_rule_in_force(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pyrxd.security.errors import NetworkError
+@pytest.mark.parametrize("down_at", [0, 1, 2])
+@pytest.mark.parametrize("with_node", [False, True], ids=["no_node", "node"])
+def test_a_skip_that_loses_an_operator_fails(monkeypatch: pytest.MonkeyPatch, down_at: int, with_node: bool) -> None:
+    """0.30.0 release review, C-1: with three operators configured and one of them down, the other two
+    wrote the table without it. Two operators, or one and the node, are not every configured operator."""
+    servers = [_S_R4P, _S_CORE, _S_BLADE]
+    assert len({source_key(u) for u in servers}) == 3
+    _fake_servers(monkeypatch, {u: _cannot_connect() if i == down_at else _OK for i, u in enumerate(servers)})
+    monkeypatch.setattr(refresh, "node_hashes", lambda argv, heights: (100_000, {h: _OK[h] for h in heights}))
+    with pytest.raises(refresh.Disagreement, match="no server of") as exc:
+        _collect(servers, ["radiant-cli"] if with_node else None)
+    assert source_key(servers[down_at]) in str(exc.value)
 
-    down = NetworkError("down")
-    _fake_servers(monkeypatch, {_S_R4P: {0: G, 2016: A}, _S_CORE: down, _S_BLADE: OSError("refused")})
-    _, heights, answers = _collect([_S_R4P, _S_CORE, _S_BLADE])
-    assert list(answers) == [_S_R4P]
-    with pytest.raises(refresh.Disagreement, match="different operators"):
-        refresh.reconcile(answers, heights, G)
+
+def test_every_server_of_one_operator_down_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shipped shape: both radiant4people servers down leaves radiantcore alone."""
+    _fake_servers(monkeypatch, {_S_R4P: _cannot_connect(), _S_CORE: _OK, _S_R4P2: OSError("refused")})
+    with pytest.raises(refresh.Disagreement, match="no server of.*radiant4people"):
+        _collect([_S_R4P, _S_CORE, _S_R4P2])
 
 
 def test_every_server_unreachable_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pyrxd.security.errors import NetworkError
-
-    _fake_servers(monkeypatch, {_S_R4P: NetworkError("x"), _S_CORE: NetworkError("y")})
+    _fake_servers(monkeypatch, {_S_R4P: _cannot_connect(), _S_CORE: _cannot_connect()})
     with pytest.raises(refresh.Disagreement, match="no source answered"):
         _collect([_S_R4P, _S_CORE])
 
 
 def test_a_reachable_server_with_a_different_hash_still_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pyrxd.security.errors import NetworkError
-
-    _fake_servers(
-        monkeypatch,
-        {_S_R4P: NetworkError("tls"), _S_CORE: {0: G, 2016: A}, _S_BLADE: {0: G, 2016: "b" * 64}},
-    )
-    _, heights, answers = _collect([_S_R4P, _S_CORE, _S_BLADE])
-    assert set(answers) == {_S_CORE, _S_BLADE}  # the liar was NOT skipped
-    with pytest.raises(refresh.Disagreement):
+    _fake_servers(monkeypatch, {_S_R4P: _cannot_connect(), _S_CORE: _OK, _S_R4P2: {0: G, 2016: "b" * 64}})
+    _, heights, answers = _collect([_S_R4P, _S_CORE, _S_R4P2])
+    assert set(answers) == {_S_CORE, _S_R4P2}  # the liar was NOT skipped
+    with pytest.raises(refresh.Disagreement, match="disagree at height 2016"):
         refresh.reconcile(answers, heights, G)
 
 
 @pytest.mark.parametrize("exc_name", ["TlsPinMismatchError", "ServerInconsistencyError"])
 def test_a_tip_failure_that_signals_tampering_ends_the_run(monkeypatch: pytest.MonkeyPatch, exc_name: str) -> None:
-    """Both are NetworkError subclasses, so ``_UNREACHABLE`` would skip them without ``_NEVER_SKIP``."""
-    from pyrxd.security import errors
-
+    """Both are NetworkErrors, and end the run even when a connection failure is in their chain."""
     exc_type = getattr(errors, exc_name)
-    assert issubclass(exc_type, errors.NetworkError)
-    ok = {0: G, 2016: A}
-    _fake_servers(monkeypatch, {_S_R4P: exc_type("pin"), _S_CORE: ok, _S_BLADE: ok})
+    assert issubclass(exc_type, NetworkError)
+    tampered = exc_type("pin")
+    tampered.__cause__ = ConnectionResetError("reset")
+    _fake_servers(monkeypatch, {_S_R4P: tampered, _S_CORE: _OK, _S_R4P2: _OK})
     with pytest.raises(exc_type, match="pin"):
-        _collect([_S_R4P, _S_CORE, _S_BLADE])
+        _collect([_S_R4P, _S_CORE, _S_R4P2])
 
 
 def test_a_hash_failure_after_the_tip_answered_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pyrxd.security.errors import NetworkError
-
-    ok = {0: G, 2016: A}
-    _fake_servers(monkeypatch, {_S_R4P: ok, _S_CORE: ok, _S_BLADE: ok})
+    _fake_servers(monkeypatch, {_S_R4P: _OK, _S_CORE: _OK, _S_R4P2: _OK})
 
     async def hashes(url: str, heights):
-        if url == _S_BLADE:
-            raise NetworkError("dropped after the tip")
-        return 100_000, {h: ok[h] for h in heights}
+        if url == _S_R4P2:
+            raise _cannot_connect()
+        return 100_000, {h: _OK[h] for h in heights}
 
     monkeypatch.setattr(refresh, "electrumx_hashes", hashes)
-    with pytest.raises(NetworkError, match="dropped after the tip"):
-        _collect([_S_R4P, _S_CORE, _S_BLADE])
+    with pytest.raises(NetworkError, match="Failed to connect"):
+        _collect([_S_R4P, _S_CORE, _S_R4P2])
 
 
-# Honest-path pair for the two tests above: a plain NetworkError from the tip query is still skipped.
-# Covered by test_an_unreachable_server_is_skipped_and_named (NetworkError at tip) and
-# test_skipping_leaves_the_two_operator_rule_in_force (OSError at tip).
+# The same rule through the real ``_tip`` and the real ``ElectrumXClient``: only the socket is faked, so what
+# separates "could not connect" from "answered wrongly" is what the client really raises.
 
 
-def test_write_names_only_the_servers_that_answered(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """``main(["--write"])`` end to end, no network: one of three servers is unreachable.
+class _FakeSocket:
+    """A connected websocket that answers each request with ``reply(id)``, or never when it is None."""
+
+    def __init__(self, reply) -> None:
+        self._reply = reply
+        self._sent: asyncio.Queue = asyncio.Queue()
+
+    async def send(self, payload: str) -> None:
+        self._sent.put_nowait(json.loads(payload)["id"])
+
+    async def recv(self) -> str:
+        answer = self._reply(await self._sent.get())
+        if isinstance(answer, BaseException):
+            raise answer
+        if answer is None:
+            await asyncio.Event().wait()
+        return json.dumps(answer)
+
+    async def close(self) -> None:
+        pass
+
+
+def _result(value):
+    return lambda i: {"id": i, "result": value}
+
+
+def _fake_sockets(monkeypatch: pytest.MonkeyPatch, first) -> None:
+    """``_S_R4P`` does *first* (an exception at connect, or a reply function); every other URL answers well."""
+    from pyrxd.network import electrumx
+
+    async def connect(url: str, *args, **kwargs):
+        behaviour = first if url == _S_R4P else _result({"height": 100_000, "hex": "00" * 80})
+        if isinstance(behaviour, BaseException):
+            raise behaviour
+        return _FakeSocket(behaviour)
+
+    async def hashes(url: str, heights):
+        return 100_000, {h: _OK[h] for h in heights}
+
+    monkeypatch.setattr(electrumx.websockets, "connect", connect)
+    monkeypatch.setattr(refresh, "electrumx_hashes", hashes)
+
+
+@pytest.mark.parametrize(
+    "at_connect",
+    [
+        ConnectionRefusedError(111, "Connection refused"),
+        socket.gaierror(-2, "Name or service not known"),
+        ssl.SSLCertVerificationError("hostname mismatch"),
+        asyncio.TimeoutError("timed out during opening handshake"),
+    ],
+    ids=["refused", "dns", "tls", "timeout"],
+)
+def test_a_real_connection_failure_is_skipped(monkeypatch: pytest.MonkeyPatch, at_connect) -> None:
+    _fake_sockets(monkeypatch, at_connect)
+    _, _, answers = _collect([_S_R4P, _S_CORE, _S_R4P2])
+    assert set(answers) == {_S_CORE, _S_R4P2}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _result([1, 2]),
+        _result({"height": "100000"}),
+        _result({"height": -1}),
+        _result({"hex": "00"}),
+        lambda i: {"id": i, "error": {"code": 1, "message": "busy"}},
+        lambda i: {"id": i, "error": {"code": -32601, "message": "unknown method"}},
+        lambda i: {"id": i},
+        lambda i: ConnectionResetError("dropped instead of answering"),
+    ],
+    ids=["wrong_type", "text", "negative", "no_height", "rpc_error", "no_method", "no_result", "dropped"],
+)
+def test_a_wrong_first_answer_ends_the_run(monkeypatch: pytest.MonkeyPatch, capsys, reply) -> None:
+    """0.30.0 release review, C-3: each of these was reported as "unreachable" and skipped."""
+    _fake_sockets(monkeypatch, reply)
+    with pytest.raises(refresh.Disagreement, match="connected") as exc:
+        _collect([_S_R4P, _S_CORE, _S_R4P2])
+    assert _S_R4P in str(exc.value)
+    assert "skipping" not in capsys.readouterr().err
+
+
+def test_a_server_that_connects_and_never_answers_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its reply timeout has a TimeoutError in the chain, as a connect timeout does: the phase decides."""
+    from pyrxd.network import electrumx
+
+    real = electrumx.ElectrumXClient
+    monkeypatch.setattr(electrumx, "ElectrumXClient", lambda urls: real(urls, timeout=0.05))
+    _fake_sockets(monkeypatch, lambda i: None)
+    with pytest.raises(refresh.Disagreement, match="connected.*timed out"):
+        _collect([_S_R4P, _S_CORE, _S_R4P2])
+
+
+def test_a_refused_websocket_upgrade_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A host that answers the connection with something else than ElectrumX is up, not unreachable."""
+    from websockets.exceptions import InvalidHandshake
+
+    _fake_sockets(monkeypatch, InvalidHandshake("server rejected WebSocket connection: HTTP 502"))
+    with pytest.raises(NetworkError, match="Failed to connect"):
+        _collect([_S_R4P, _S_CORE, _S_R4P2])
+
+
+def _run_write(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, urls: list[str], down: str) -> tuple[Path, list[str]]:
+    """``main(["--write"])`` end to end, no network, with *down* unreachable: the target and the URLs the
+    interval step asked.
 
     Faked: ``_servers``, ``_tip``, ``electrumx_hashes`` and ``electrumx_interval`` (the last only records which
     URLs it is asked about), plus ``reconcile_interval`` and ``newest_checkpoint_header``, which are replaced
@@ -419,14 +538,8 @@ def test_write_names_only_the_servers_that_answered(monkeypatch: pytest.MonkeyPa
     the interval *arithmetic* is not exercised here (``test_reconcile_interval_*`` cover it); what is exercised
     is which servers ``main`` asks and which it lists in the written module.
     """
-    from pyrxd.network.source_identity import source_key
-    from pyrxd.security.errors import NetworkError
-
-    urls = [_S_R4P, _S_CORE, _S_BLADE]
-    assert len({source_key(u) for u in urls}) == 3  # distinct operators, as the shipped hosts are
     hash_at = {h: G if h == 0 else f"{h:064x}" for h in range(0, 100_001, 2016)}
-    behaviour = {_S_R4P: NetworkError("tls name mismatch"), _S_CORE: hash_at, _S_BLADE: hash_at}
-    _fake_servers(monkeypatch, behaviour)
+    _fake_servers(monkeypatch, {u: _cannot_connect() if u == down else hash_at for u in urls})
     interval_asked: list[str] = []
 
     async def interval(url: str, lo: int, hi: int) -> dict[int, bytes]:
@@ -448,9 +561,80 @@ def test_write_names_only_the_servers_that_answered(monkeypatch: pytest.MonkeyPa
         ),
     )
     monkeypatch.setattr(refresh, "newest_checkpoint_header", lambda answers, table: _WORK["newest_checkpoint_header"])
+    return target, interval_asked
 
+
+def test_write_names_only_the_servers_that_answered(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target, interval_asked = _run_write(monkeypatch, tmp_path, [_S_R4P, _S_CORE, _S_R4P2], down=_S_R4P)
     assert refresh.main(["--write"]) == 0
-    assert interval_asked == [_S_CORE, _S_BLADE]
+    assert interval_asked == [_S_CORE, _S_R4P2]
     text = target.read_text(encoding="utf-8")
-    assert _S_R4P not in text and "radiant4people" not in text
-    assert _S_CORE in text and _S_BLADE in text
+    assert _S_R4P not in text
+    assert _S_CORE in text and _S_R4P2 in text
+
+
+def test_write_writes_nothing_when_an_operator_is_lost(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target, _ = _run_write(monkeypatch, tmp_path, [_S_R4P, _S_CORE, _S_BLADE], down=_S_BLADE)
+    with pytest.raises(refresh.Disagreement, match="no server of"):
+        refresh.main(["--write"])
+    assert not target.exists()
+
+
+# --- the script's own prose ---------------------------------------------------------------------------
+
+
+def _render(servers: tuple[str, ...], node_cli: str | None) -> str:
+    text = refresh.render_module(
+        MAINNET[:2],
+        servers=servers,
+        node_cli=node_cli,
+        pinned_at_tip=5000,
+        min_depth=1000,
+        generated_utc="2026-01-01",
+        **_WORK,
+    )
+    compile(text, "rendered", "exec")
+    return " ".join(text.split())
+
+
+@pytest.mark.parametrize(
+    ("n", "agreed", "ordinal"),
+    [
+        (1, "the one server", "a second"),
+        (2, "both servers", "a third"),
+        (7, "all 7 servers", "an 8th"),
+        (20, "all 20 servers", "a 21st"),
+    ],
+)
+def test_the_rendered_counts_are_english(n: int, agreed: str, ordinal: str) -> None:
+    """0.30.0 release review, C-1: one server and the node rendered "all 1 servers" and "a 2th"."""
+    flat = _render(tuple(f"wss://s{i}.example/" for i in range(n)), "x")
+    assert f"{agreed} agreed on every entry" in flat
+    assert f"was {ordinal}, REQUIRED source" in flat
+    assert f"{agreed} and the node served them" in flat
+
+
+@pytest.mark.parametrize(("servers", "node_cli"), [((), "x"), (("wss://a.example/",), None)], ids=["none", "alone"])
+def test_a_table_too_few_sources_vouch_for_is_not_rendered(servers, node_cli) -> None:
+    with pytest.raises(refresh.Disagreement, match="cannot render"):
+        _render(servers, node_cli)
+
+
+def test_the_usage_text_and_the_module_state_the_skip_rule() -> None:
+    usage = " ".join((refresh.__doc__ or "").split())
+    module = " ".join((cp.__doc__ or "").split())
+    assert "from every default public ElectrumX server (all must agree" not in usage
+    assert "A server that cannot be connected to is skipped only while every operator" in usage
+    assert "A server the script could not connect to is not listed" in module
+    # What the committed module says of its own list: every operator pyrxd ships a server of is in it.
+    from pyrxd.network.registry import DEFAULT_ENDPOINTS
+
+    assert {source_key(u) for u in cp.SOURCES["mainnet"]} == {source_key(u) for u in DEFAULT_ENDPOINTS["mainnet"]}
+
+
+def test_the_usage_text_says_from_which_point_nothing_is_skipped() -> None:
+    """A stalled TLS or websocket handshake is skipped (the "timeout" case above), after the server
+    accepted the connection: the line is the websocket being open."""
+    said = " ".join(refresh.__doc__.split())
+    assert "Once the websocket is open" in said
+    assert "Once a server has accepted the connection" not in said

@@ -25,8 +25,37 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refund 100 deep made it terminal against three honest ones. Both now need `max(quorum, n // 2 + 1)`
   of the `n` sources (operators, on Radiant) asked, as `MultiSourceBtcFundingReader.confirmations`
   already did. On the shipped three-source, quorum-2 panel nothing changes. With fewer than that
-  majority answering, a BTC spend has no depth (`confirmations` is `None`) and a Radiant one is never
-  `buried` and reads `disputed`.
+  many answering, a BTC spend has no depth (`confirmations` is `None`). A Radiant one, when two or more
+  operators were asked, is then not `buried`, and reads `disputed` only if a source that did answer
+  reports it at the burial depth or deeper; below that it is an ordinary wait.
+
+### Fixed
+
+- **BTC refund: one source's word that it is mined no longer stops the fee bump.** With no vouched
+  depth, the coordinator took the deepest single answer as "mined" and waited at the first fee, logged
+  at INFO only. The majority rule above made that reachable on a panel of four or more sources with two
+  answering, where 0.29.0 bumped; with one source answering, 0.29.0 waited too. Now only a vouched
+  depth above zero (`BtcSpender.confirmations`) stops the bump. While there is none, each pass logs a
+  warning with how many sources answered. If the refund is in fact mined, the bump is tried and refused
+  by the node for its spent input, and that error is raised. If the bump would pass the fee cap,
+  `taker_refund_btc` raises `CounterLegRefundNeedsOperator`; when sources say a refund with no
+  vouched depth is mined, the message gives the refund txid to check before bumping: for one source,
+  which source and how deep; for several, how many of how many, their depths, and how many are needed
+  to vouch. In the disposition read (`read_btc_counter_disposition`), a source's depth for a spender
+  that is negative, not an int, or above `BlockHeight.MAX` (10,000,000) is treated as no answer from
+  that source. The disposition's reason also says how many sources
+  answered instead of "None of 3"; `BtcSpender` gains `depth_answers`, `depth_asked`, `depth_needed`,
+  `depths_said` and `depth_said()`.
+- **Signing agent: `TtyConfirmer(auto_confirm_under=...)` refuses anything but a non-negative int** with
+  a `ValueError`. A NaN budget was never exceeded, so every spend without change was signed without a
+  prompt. The CLI option was already an integer, so only library callers could pass a NaN; a negative
+  value on the command line is now refused while the arguments are parsed, before any prompt. A test
+  now also drives the real signer and confirmer together with change at non-zero indices.
+- **Checkpoint refresh script: a server is skipped only if it could not be connected to and another
+  server of its operator answers.** Losing every server of an operator now ends the run, with or without a
+  node, and so does a wrong, malformed, error or missing first answer, which was reported as
+  "unreachable" and skipped. The script's usage text and the text of the generated
+  `radiant_checkpoints.py` say so; no checkpoint changed.
 
 ## [0.29.0] — 2026-12-03
 
