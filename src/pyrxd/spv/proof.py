@@ -15,7 +15,7 @@ from pyrxd.security.errors import SpvVerificationError, ValidationError
 from pyrxd.security.types import Nbits
 
 from .chain import verify_chain
-from .merkle import build_branch, compute_root, extract_merkle_root, verify_tx_in_block
+from .merkle import _txid_le, build_branch, compute_root, extract_merkle_root, verify_tx_in_block
 from .payment import P2PKH, P2SH, P2TR, P2WPKH, verify_payment
 from .pow import hash256
 from .witness import strip_witness
@@ -321,9 +321,15 @@ class SpvProofBuilder:
         if pos < 0:
             raise ValidationError("pos must be non-negative")
 
-        # Step 1: parse and strip witness.
-        raw_tx = bytes.fromhex(raw_tx_hex)
-        stripped = strip_witness(raw_tx)
+        # Step 1: parse and strip witness. A raw tx that is not hex, or that
+        # strip_witness cannot parse, is a failed proof component: raise the
+        # documented SpvVerificationError, not ValueError / ValidationError,
+        # which a caller catching SpvVerificationError would miss.
+        try:
+            raw_tx = bytes.fromhex(raw_tx_hex)
+            stripped = strip_witness(raw_tx)
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise SpvVerificationError(f"raw_tx is malformed: {exc}") from exc
 
         # Audit 02-F-1: 64-byte Merkle forgery defense on the stripped tx.
         if len(stripped) <= 64:
@@ -331,7 +337,10 @@ class SpvProofBuilder:
 
         # Step 2: verify hash256(stripped) == txid.
         computed_txid_le = hash256(stripped)
-        claimed_txid_le = bytes.fromhex(txid_be)[::-1]
+        try:
+            claimed_txid_le = _txid_le(txid_be)
+        except ValidationError as exc:
+            raise SpvVerificationError(f"txid is malformed: {exc}") from exc
         if computed_txid_le != claimed_txid_le:
             raise SpvVerificationError("hash256(raw_tx) does not match txid")
 

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from pyrxd.security.errors import ValidationError
+from pyrxd.security.types import is_strict_hex
 
 __all__ = [
     "UNKNOWN_DEPLOY_TX_HASH",
@@ -77,10 +78,10 @@ def check_tx_hash(val: str) -> str:
         raise ValidationError(
             f"transaction hash must be 0x + 64 hex characters (66 total), got {len(val)}: {val[:12]!r}"
         )
-    try:
-        int(val[2:], 16)
-    except ValueError:
-        raise ValidationError(f"transaction hash is not hex: {val[:12]!r}") from None
+    # Not `int(val[2:], 16)`: that takes a sign, a second "0x", underscores, surrounding whitespace and
+    # any Unicode decimal digit, so 66-character strings that are no hash were stored (release Mythos C-4).
+    if not is_strict_hex(val[2:]):
+        raise ValidationError(f"transaction hash is not hex: {val[:12]!r}")
     return val
 
 
@@ -184,10 +185,8 @@ class EthHtlcLocator:
             raise ValidationError("deploy_tx_hash must be a 0x-prefixed hex hash")
         if not isinstance(self.hashlock, str) or not self.hashlock.startswith("0x") or len(self.hashlock) != 66:
             raise ValidationError("hashlock must be a 0x-prefixed 32-byte hex string")
-        try:
-            bytes.fromhex(self.hashlock[2:])
-        except ValueError as exc:
-            raise ValidationError("hashlock is not valid hex") from exc
+        if not is_strict_hex(self.hashlock[2:]):
+            raise ValidationError("hashlock is not valid hex")
         for name, val in (("timeout", self.timeout), ("amount_wei", self.amount_wei)):
             if not isinstance(val, int) or isinstance(val, bool) or val < 0:
                 raise ValidationError(f"{name} must be a non-negative int")

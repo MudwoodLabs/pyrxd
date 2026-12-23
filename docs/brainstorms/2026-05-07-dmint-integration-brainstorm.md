@@ -2,7 +2,7 @@
 
 **Date:** 2026-05-07 (revised same day after V1-vs-V2 ecosystem check)
 **Status:** Brainstorm (pre-plan)
-**Owner:** eric
+**Owner:** maintainer
 
 ## What We're Building
 

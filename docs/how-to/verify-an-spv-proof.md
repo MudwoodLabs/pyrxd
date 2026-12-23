@@ -68,15 +68,16 @@ parts and the failure modes.
 ## What `verify_tx_in_block` actually checks
 
 From [`src/pyrxd/spv/merkle.py`](https://github.com/MudwoodLabs/pyrxd/tree/main/src/pyrxd/spv/merkle.py),
-the function runs four defenses in order:
+the function runs these checks in order:
 
 | #   | Check                                          | Raises                                            |
 | --- | ---------------------------------------------- | ------------------------------------------------- |
 | 1   | `len(raw_tx) > 64`                             | `SpvVerificationError` (64-byte Merkle forgery)   |
 | 2   | `pos != 0`                                     | `SpvVerificationError` (coinbase guard)           |
 | 3   | `len(branch) % 33 == 0` (and depth match if `expected_depth` given) | `ValidationError` / `SpvVerificationError` |
-| 4   | `hash256(raw_tx) == txid` (parsed LE)          | `SpvVerificationError`                            |
-| 5   | `compute_root(txid, branch) == header[36:68]`  | `SpvVerificationError`                            |
+| 4   | `pos >> depth == 0` (pos fits within the branch depth) | `SpvVerificationError`                    |
+| 5   | `hash256(raw_tx) == txid` (parsed LE)          | `SpvVerificationError`                            |
+| 6   | `compute_root(txid, branch) == header[36:68]`  | `SpvVerificationError`                            |
 
 Each defense exists for a reason. The 64-byte length check rejects the
 classic Merkle forgery where a crafted "transaction" is byte-identical
@@ -115,21 +116,30 @@ async with ElectrumXClient(["wss://your.electrumx.server:50002"]) as client:
 
 `MerklePath` is the BEEF-style proof object from
 [`pyrxd.merkle_path`](https://github.com/MudwoodLabs/pyrxd/tree/main/src/pyrxd/merkle_path.py).
-If you have a `ChainTracker` (which can fetch headers from a
-`BtcDataSource` and check the Merkle root), `MerklePath.verify` gives
-you a one-liner:
+If you have a `ChainTracker` (which fetches the header at the proof's
+height and checks its Merkle root), `MerklePath.verify` gives you a
+one-liner:
 
 ```python
-from pyrxd.network.bitcoin import MempoolSpaceSource
+from pyrxd.network.bitcoin import BlockstreamSource, MempoolSpaceSource, MultiSourceBtcDataSource
 from pyrxd.network.chaintracker import ChainTracker
 
-tracker = ChainTracker(MempoolSpaceSource())
+source = MultiSourceBtcDataSource([MempoolSpaceSource(), BlockstreamSource()], quorum=2)
+tracker = ChainTracker(source)
 valid: bool = await merkle_path.verify(str(txid), tracker)
 ```
 
-This path is `bool`-returning rather than raise-on-failure, because it
-delegates the trust decision to the `ChainTracker`'s header source. If
-you want the audit defenses listed above, run the proof through
+The header must come from a majority of distinct operators: one server can
+write any Merkle root into a header, so `ChainTracker` refuses a single
+source unless you pass `allow_single_source=True`. It also checks each
+header's length and its proof of work against the header's own `nBits`;
+that catches a garbled header, but it is not a difficulty check, because
+the server chooses `nBits` too.
+
+This path returns `False` when the proof's root does not match the
+header, and raises when the header itself cannot be trusted (sources
+disagree, a malformed header, failed proof of work). It does not apply
+the audit defenses listed above; for those, run the proof through
 `verify_tx_in_block` instead.
 
 ### From a `BtcDataSource` (mempool.space / blockstream)
@@ -170,7 +180,7 @@ yourself.
 | `header must be 80 bytes, got N`                                  | The header isn't 80 bytes. Block-header endpoints sometimes return JSON wrappers — pass only the raw 80-byte slice. |
 
 All of these raise `SpvVerificationError` (a subclass of
-`pyrxd.errors.RxdSdkError`) except the structural-input ones, which
+`pyrxd.security.errors.RxdSdkError`) except the structural-input ones, which
 raise `ValidationError`. Catch both if you want a single
 proof-rejection handler.
 

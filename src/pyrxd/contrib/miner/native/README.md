@@ -82,7 +82,7 @@ ceiling; the request parser against the Python one; and the path through
 
 ## Speed
 
-Measured 2026-09-23 on one machine, an Intel Core i9-14900K (24 cores, 32
+Measured 2026-09-23 on one machine, an Intel desktop CPU (24 cores, 32
 threads, with the SHA extensions) that was also running a desktop session,
 three runs each, with `scripts/bench_dmint_miners.py`:
 

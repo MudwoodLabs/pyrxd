@@ -845,16 +845,19 @@ def parse_legacy_container_script(script: bytes) -> tuple[GlyphRef, GlyphRef, He
     return container_ref, child_ref, owner_pkh
 
 
+_HEX_RE = re.compile(r"(?:[0-9a-fA-F]{2})*")
+
+
 def _commit_core_hex(script_hex: str) -> str:
     """The commit script's 75-byte core hex, with any delegate prefix removed.
 
     Returns the input unchanged if it is not hex — the caller's regex then
-    fails, which is the same answer it would have given anyway.
+    fails, which is the same answer it would have given anyway. Whitespace counts as
+    not hex: ``bytes.fromhex`` skips it, which made a spaced-out commit hex match.
     """
-    try:
-        raw = bytes.fromhex(script_hex)
-    except ValueError:
-        return script_hex.lower()
+    if not _HEX_RE.fullmatch(script_hex):
+        return script_hex
+    raw = bytes.fromhex(script_hex)
     _delegate_ref, core = split_delegate_commit_prefix(raw)
     return core.hex()
 

@@ -112,13 +112,14 @@ from pyrxd.swap.rswp import (
 from pyrxd.transaction.transaction import Transaction
 from pyrxd.transaction.transaction_input import TransactionInput
 from pyrxd.transaction.transaction_output import TransactionOutput
+from tests._xdist_names import per_worker
 
 pytestmark = pytest.mark.integration
 
 #: DISTINCT from the shared harness's container. ``_RegtestNode.start`` does
 #: ``docker rm -f`` on its own name, so a shared name means two suites deleting each
 #: other's node mid-run.
-_CONTAINER = "pyrxd-mainnet-floor-regtest-pytest"
+_CONTAINER = per_worker("pyrxd-mainnet-floor-regtest-pytest")
 
 #: The node runs at MAINNET's relay floor, not regtest's default tenth of it.
 #:

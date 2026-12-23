@@ -130,15 +130,16 @@ for the exact decoding path.
 | Code           | Meaning                                                                |
 |----------------|------------------------------------------------------------------------|
 | `0`            | Solution written to stdout. pyrxd parses + re-verifies.                |
-| non-zero       | Treated as failure — pyrxd raises `ValidationError` with the code.     |
+| `2` + stdout `{"exhausted": true}` | Nonce space exhausted (added in 0.5.1) — pyrxd raises `MaxAttemptsError` immediately. |
+| any other non-zero | Treated as failure — pyrxd raises `ValidationError` with the code. |
 | (timeout)      | Subprocess killed, pyrxd raises `MaxAttemptsError`.                    |
 
-There is no separate "exhausted the nonce space" signal in 0.5.0 — a
-miner that runs out of nonces either has to keep spinning until the
-parent timeout fires, or exit non-zero (which surfaces as
-`ValidationError`, not `MaxAttemptsError`). An additive
-`{"exhausted": true}` response shape is planned for 0.5.1 — see the
-"Forward reference" section below.
+Exit code 2 with stdout `{"exhausted": true}` (added in 0.5.1) makes
+pyrxd raise `MaxAttemptsError` immediately; any other non-zero exit
+raises `ValidationError`. A miner that predates this convention either
+keeps spinning until the parent timeout fires (`MaxAttemptsError`) or
+exits non-zero (`ValidationError`). See
+[parallel mining](parallel-mining.md) for the response shape.
 
 ### Stderr
 
@@ -215,7 +216,7 @@ embed a bad nonce into a transaction.
   request = one preimage = one contract. The
   `mine_solution_external` JSON protocol carries no slot field; if
   you want to mine N contracts at once, run N child processes (or
-  use pyrxd's planned `pyrxd.contrib.miner` parallel module).
+  use the bundled `pyrxd.contrib.miner`).
 - **Do not write anything but the response JSON to stdout.** Log
   lines, progress meters, startup banners — everything that is not
   the single response object must go to stderr (which pyrxd
@@ -245,7 +246,7 @@ for n in range(1 << (8 * width)):
     if full[:4] == b"\x00\x00\x00\x00" and int.from_bytes(full[4:12], "big") < target:
         json.dump({"nonce_hex": nonce.hex(), "attempts": attempts}, sys.stdout)
         sys.exit(0)
-sys.exit(2)  # exhausted — pyrxd will surface this as ValidationError in 0.5.0
+sys.exit(2)  # exhausted — a bare exit 2 surfaces as ValidationError; print {"exhausted": true} first to get MaxAttemptsError (0.5.1+)
 ```
 
 Drop this in a file, point `EXTERNAL_MINER` at
@@ -257,25 +258,26 @@ contract is small enough to fit on one screen.
 
 ## Forward reference: `pyrxd.contrib.miner`
 
-A **stdlib-only parallel reference miner is planned for 0.5.1** and
-will ship inside the wheel as `pyrxd.contrib.miner`, invokable as
+A **stdlib-only parallel reference miner shipped in 0.5.1** inside
+the wheel as `pyrxd.contrib.miner`, invokable as
 `python -m pyrxd.contrib.miner` (or the `pyrxd-miner` console
-script). It will be the same `hashlib.sha256` primitive as the
+script). It uses the same `hashlib.sha256` primitive as the
 verifier — same source of truth, no silent-divergence risk — driven
 by a `multiprocessing` worker pool. Measured throughput on a 32-core
-i9-14900K during the project's first mainnet mint was ~28 Mh/s
+desktop CPU during the project's first mainnet mint was ~28 Mh/s
 aggregate, sweeping the full V1 nonce space in ≤ 2.5 minutes. The
 full design lives at
 [`docs/plans/2026-05-11-ship-parallel-miner-plan.md`](../plans/2026-05-11-ship-parallel-miner-plan.md).
 
-**`pyrxd.contrib.miner` does not ship in 0.5.0.** Until 0.5.1 lands,
-point `EXTERNAL_MINER` at your own miner binary (the canonical
+`pyrxd.contrib.miner` did not ship in 0.5.0; from 0.5.1 you can point
+`EXTERNAL_MINER` at it, or at your own miner binary (the canonical
 example being the standalone `glyph-miner` C binary).
 
-The 0.5.1 protocol freeze is **additive**: it adds an optional
+The 0.5.1 protocol freeze was **additive**: it added an optional
 `protocol: 1` field on the request and a `{"exhausted": true}`
-response shape on the exit-code-2 path. Miners that follow the 0.5.0
-contract documented above will continue to work without change.
+response shape on the exit-code-2 path (see
+[parallel mining](parallel-mining.md)). Miners that follow the 0.5.0
+contract documented above continue to work without change.
 
 Those throughput figures are one dated machine, not a spec. Benchmark
 yours with `pyrxd glyph dmint-estimate`.

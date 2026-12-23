@@ -403,6 +403,9 @@ class ClaimExecutor:
         # depth, at which each outpoint's claim was last built: near the deadline a held claim is rebuilt
         # at most once per new block, by both heights (_near_deadline). And the outpoints already
         # logged as near it.
+        # Like the reconciler's per-swap counts, these maps are not pruned when a swap retires: a claim
+        # held for an outpoint must survive a tick where the store leaves its swap out. Each grows by
+        # one small entry per covenant this process has claimed, and a tower restart clears them.
         self._built_at: dict[str, tuple[int, int]] = {}
         self._near_logged: set[str] = set()
         # Why this tick's execute() ended as it did, by swap id, for the claim page (#935). Set by

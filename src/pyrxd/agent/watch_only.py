@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..constants import SEQUENCE_FINAL
 from ..fee_sizing import assert_fee_rate_clears_relay_floor
 from ..hd.bip32 import Xpub
 from ..script.script import Script
@@ -197,10 +198,11 @@ class WatchOnlyTxBuilder:
                 source_txid=u.txid,
                 source_output_index=u.vout,
                 unlocking_script=Script(b""),  # UNSIGNED — the agent fills this in
+                sequence=SEQUENCE_FINAL,  # final: the agent signs nothing else (it cannot show it)
             )
             for u in selected
         ]
-        tx = Transaction(tx_inputs=inputs, tx_outputs=outputs)
+        tx = Transaction(tx_inputs=inputs, tx_outputs=outputs, locktime=0)
 
         request = SigningRequest(
             unsigned_tx_hex=tx.serialize().hex(),

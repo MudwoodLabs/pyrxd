@@ -5,6 +5,7 @@ from io import BytesIO
 
 from ..constants import PUSH_REF_OPCODES, REF_OPERAND_OPCODES, REF_OPERAND_WIDTH, SIGHASH
 from ..hash import hash256
+from ..script.script import _PUSHDATA_SIZE_WIDTH
 from .transaction_input import TransactionInput
 from .transaction_output import TransactionOutput
 
@@ -59,11 +60,16 @@ def _get_push_refs(script_bytes: bytes) -> list:
     against the vendored ``uint256.h`` itself by
     ``tests/test_preimage_differential.py::TestUint288OrderIsTheOneRadiantUses``.
 
-    Raises ``ValidationError`` if a pushref opcode is followed by fewer
-    than 36 bytes (truncated script). Earlier versions silently produced
-    a short ref entry that still got hashed, diverging from node consensus
-    on malformed inputs.
+    Raises ``ValidationError`` on any script ``GetOp`` cannot walk: a ref
+    opcode followed by fewer than 36 bytes, an ``OP_PUSHDATAn`` missing its
+    size operand, or a push declaring more bytes than remain. The node's
+    ``GetPushRefs`` returns false there and ``writeOutputDataSummaryVector``
+    (``primitives_transaction.h``) throws rather than hash, so there is no
+    consensus value to match. Earlier versions silently produced a hash (or
+    an ``IndexError``) for such a script.
     """
+    from pyrxd.security.errors import ValidationError
+
     refs = {}
     n_total = len(script_bytes)
     i = 0
@@ -72,8 +78,6 @@ def _get_push_refs(script_bytes: bytes) -> list:
         i += 1
         if op in REF_OPERAND_OPCODES:
             if i + REF_OPERAND_WIDTH > n_total:
-                from pyrxd.security.errors import ValidationError
-
                 raise ValidationError(
                     f"truncated pushref at offset {i - 1}: expected {REF_OPERAND_WIDTH} bytes "
                     f"of ref data, only {n_total - i} available"
@@ -82,18 +86,23 @@ def _get_push_refs(script_bytes: bytes) -> list:
             i += REF_OPERAND_WIDTH
             if op in PUSH_REF_OPCODES:
                 refs[ref.hex()] = ref
-        elif 0x01 <= op <= 0x4B:
-            i += op  # direct push: skip data bytes
-        elif op == 0x4C:  # OP_PUSHDATA1
-            n = script_bytes[i]
-            i += 1 + n
-        elif op == 0x4D:  # OP_PUSHDATA2
-            n = int.from_bytes(script_bytes[i : i + 2], "little")
-            i += 2 + n
-        elif op == 0x4E:  # OP_PUSHDATA4
-            n = int.from_bytes(script_bytes[i : i + 4], "little")
-            i += 4 + n
-        # else: single-byte opcode, already advanced by 1
+            continue
+        if 0x01 <= op <= 0x4B:
+            n = op  # direct push: the opcode is the length
+        elif op in _PUSHDATA_SIZE_WIDTH:
+            width = _PUSHDATA_SIZE_WIDTH[op]
+            if i + width > n_total:
+                raise ValidationError(
+                    f"truncated push at offset {i - 1}: OP_PUSHDATA needs a {width}-byte size, "
+                    f"only {n_total - i} available"
+                )
+            n = int.from_bytes(script_bytes[i : i + width], "little")
+            i += width
+        else:
+            continue  # single-byte opcode, already advanced by 1
+        if i + n > n_total:
+            raise ValidationError(f"truncated push at offset {i - 1}: declares {n} bytes, only {n_total - i} available")
+        i += n
     # Sort by uint288 numeric value (little-endian: byte[35] most-significant),
     # matching Radiant's std::set<uint288> iteration order — NOT raw lexicographic.
     return sorted(refs.values(), key=lambda r: r[::-1])

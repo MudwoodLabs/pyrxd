@@ -1723,7 +1723,10 @@ class GlyphBuilder:
             carried = {cbor_data.get("name"), cbor_data.get("n"), label}
             if isinstance(label, str) and isinstance(domain, str):
                 carried.add(f"{label}.{domain}")
-            if name not in {c for c in carried if isinstance(c, str) and c}:
+            # A bare name means the same as its `.rxd` form (see `name` above), and the
+            # old shape carries only `attrs.name = "alice.rxd"`, so ask for both spellings.
+            asked = {name, f"{name}.rxd"} if isinstance(name, str) and "." not in name else {name}
+            if asked.isdisjoint({c for c in carried if isinstance(c, str) and c}):
                 raise ValidationError(f"name argument {name!r} is not a name this CBOR carries")
         else:
             refuse_unregistrable_wave_claim(cbor_data)

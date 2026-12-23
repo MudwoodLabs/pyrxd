@@ -43,6 +43,7 @@ import pytest
 
 from pyrxd.btc_wallet import taproot as t
 from pyrxd.security.errors import ValidationError
+from tests._xdist_names import per_worker
 
 pytestmark = pytest.mark.integration
 
@@ -58,7 +59,7 @@ else:
     _IMAGE = "ruimarinho/bitcoin-core:24"
     _CLI = "bitcoin-cli"
     _HRP = "bcrt"
-_CONTAINER = "gravity-btc-regtest-pytest"
+_CONTAINER = per_worker("gravity-btc-regtest-pytest")
 _FEE_SATS = 2_000
 _REFUND_CSV = 3
 

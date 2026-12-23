@@ -60,7 +60,7 @@ Checked, not assumed:
    that forbids transfer entirely rather than pricing it.
 
 3. **pyrxd's own type already said so.** `GlyphRoyalty`
-   (`src/pyrxd/glyph/types.py:238-247`) documents itself as an "on-chain royalty
+   (`src/pyrxd/glyph/types.py:242-251`) documents itself as an "on-chain royalty
    **hint** for secondary-market wallets", and its `enforced` field means
    "whether *wallets* should enforce this royalty" — not the chain.
 

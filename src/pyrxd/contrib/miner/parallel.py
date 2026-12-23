@@ -246,6 +246,14 @@ def mine(
         raise ValueError(f"n_workers must be ≥ 1, got {params.n_workers}")
     if params.nonce_max < 1:
         raise ValueError(f"nonce_max must be ≥ 1, got {params.nonce_max}")
+    # Workers encode each nonce as nonce_width bytes, so a bound past the width's
+    # range makes every worker die with OverflowError once it gets there.
+    nonce_space = 2 ** (params.nonce_width * 8)
+    if params.nonce_max > nonce_space:
+        raise ValueError(
+            f"nonce_max must be ≤ 2**{params.nonce_width * 8} for nonce_width {params.nonce_width}, "
+            f"got {params.nonce_max}"
+        )
     if progress_interval_s <= 0:
         raise ValueError(f"progress_interval_s must be > 0, got {progress_interval_s}")
 

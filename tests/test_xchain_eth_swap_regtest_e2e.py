@@ -63,13 +63,14 @@ from pyrxd.transaction.transaction_input import TransactionInput
 from pyrxd.transaction.transaction_output import TransactionOutput
 from tests._anvil import start_anvil
 
+# Reuse the BTC e2e's Radiant-side helpers (no value moved; one source of truth).
+from tests._xdist_names import per_worker
+
 # A fake ref-authenticity indexer (resolves a genesis ref to a clean ResolvedRef — gly marker,
 # deep confs, genesis-outpoint == ref). For FT/NFT the coordinator's pre-lock gate requires one;
 # a REAL RXinDexer is the separate production-integration gap. (NB the on-chain covenant uses a
 # fake singleton per R1: consensus enforces ref UNIQUENESS, not mint PROVENANCE.)
 from tests.test_swap_coordinator import FakeIndexer
-
-# Reuse the BTC e2e's Radiant-side helpers (no value moved; one source of truth).
 from tests.test_xchain_swap_regtest_e2e import (
     _RXD_MIN_RELAY_RXD_PER_KB,
     _RXD_RELAY_FEE,
@@ -94,7 +95,7 @@ pytestmark = pytest.mark.integration
 #: `DEFAULT_RADIANT_VERSION`; a literal here could drift from it and the check would
 #: still pass while this lane ran a different node.
 _RXD_IMAGE = RegtestNode.IMAGE
-_RXD_CT = "xchain-eth-rxd-pytest"
+_RXD_CT = per_worker("xchain-eth-rxd-pytest")
 # The anvil chain id. Default 31337; override to run the SAME coordinator suite as another
 # EVM-family chain (Tier 2.3) — e.g. XCHAIN_ETH_CHAIN_ID=84532 runs it as Base Sepolia,
 # proving the finalized-checkpoint path is chain-id-agnostic end-to-end.

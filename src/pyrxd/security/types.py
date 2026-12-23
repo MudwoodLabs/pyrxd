@@ -36,6 +36,7 @@ __all__ = [
     "Satoshis",
     "SighashFlag",
     "Txid",
+    "is_strict_hex",
 ]
 
 # --------------------------------------------------------------------------- Txid
@@ -67,6 +68,19 @@ class Txid(str):
 #: silently widened back to the untyped base.
 _FB = TypeVar("_FB", bound="_FixedBytes")
 
+#: What ``_FixedBytes.from_hex`` accepts: hex digits only, either case, no whitespace or prefix.
+_STRICT_HEX_RE = re.compile(r"[0-9a-fA-F]*")
+
+
+def is_strict_hex(value: object) -> bool:
+    """Whether *value* is a ``str`` of hex digits only (either case, no whitespace, no prefix).
+
+    ``bytes.fromhex`` skips whitespace, so a validator that checks a string's length and then
+    that ``fromhex`` succeeds accepts a 64-character string that decodes to fewer than 32 bytes.
+    Check this instead of, or before, ``fromhex``.
+    """
+    return isinstance(value, str) and _STRICT_HEX_RE.fullmatch(value) is not None
+
 
 class _FixedBytes(bytes):
     """Base for fixed-length byte types.
@@ -92,6 +106,9 @@ class _FixedBytes(bytes):
         and wrong length. Use when inputs are human-readable (config, CLI)."""
         if not isinstance(value, str):
             raise ValidationError(f"{cls._name}.from_hex requires str, got {type(value).__name__}")
+        # bytes.fromhex skips ASCII whitespace, so it alone let "ab cd" through this "strict" parse.
+        if not _STRICT_HEX_RE.fullmatch(value):
+            raise ValidationError(f"{cls._name}.from_hex: invalid hex (only 0-9 a-f A-F allowed)")
         try:
             raw = bytes.fromhex(value)
         except ValueError as exc:

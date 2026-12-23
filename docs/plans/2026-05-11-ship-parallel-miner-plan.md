@@ -12,7 +12,7 @@ predecessor: docs/plans/2026-05-07-feat-dmint-v1-mint-and-reference-miner-plan.m
 
 A 130-line `multiprocessing`-based pure-Python miner produced the live
 mainnet PXD mint (txid `c9fdcd34…e530`, 2026-05-11). On the project
-machine (i9-14900K, 32 cores) it sustains ~28 Mh/s aggregate and sweeps
+machine (desktop CPU, 32 cores) it sustains ~28 Mh/s aggregate and sweeps
 the full V1 nonce space in ~2.5 minutes. The script currently lives at
 `/tmp/parallel_python_miner.py` — outside the repo. This plan promotes
 it into pyrxd as **contrib** (an officially-shipped, but explicitly
@@ -304,7 +304,7 @@ We do NOT add #2 or #3 to the 0.5.1 contract. We add only the
 - No changes to `pyrxd.glyph.*` or the core dMint mint flow.
 
 ### Performance
-Measured at deploy time (32-core i9-14900K): 28 Mh/s aggregate,
+Measured at deploy time (32-core desktop CPU): 28 Mh/s aggregate,
 ~900 Kh/s per core. Full V1 nonce space sweep ≤ 2.5 minutes. **31×
 faster** than serial `mine_solution()`; speedup is parallelism, no
 SIMD or assembly.

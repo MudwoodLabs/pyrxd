@@ -104,6 +104,10 @@ class ExternalOutput:
     output_index: int
     dest: str  # human-displayable destination (address/pkh/script summary)
     amount: int
+    #: ``(chain, index)`` in the wallet, set only on a change output the agent verified by
+    #: re-derivation. ``--auto-confirm-under`` reads it to keep unprompted change near the change
+    #: already approved (:class:`pyrxd.agent.confirm.TtyConfirmer`).
+    wallet_path: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +124,10 @@ class SpendSummary:
     input_total: int
     fee: int
     sighash_flags: tuple[int, ...] = field(default_factory=tuple)
+    #: Each verified change output, ``dest`` naming its address and wallet path, so the prompt shows
+    #: where the change goes and not only how much (re-review round 3: change parked at a deep index
+    #: looked the same as change at the next one).
+    change_outputs: tuple[ExternalOutput, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)

@@ -313,6 +313,8 @@ def bytes_to_bits(octets: str | bytes) -> str:
     convert bytes to binary 0/1 string
     """
     b: bytes = octets if isinstance(octets, bytes) else bytes.fromhex(octets)
+    if not b:
+        return ""  # bin(0) is "0b0": empty input used to come back as one bit, "0"
     bits: str = bin(int.from_bytes(b, "big"))[2:]
     if len(bits) < len(b) * 8:
         bits = "0" * (len(b) * 8 - len(bits)) + bits
@@ -323,7 +325,9 @@ def bits_to_bytes(bits: str) -> bytes:
     """
     convert binary 0/1 string to bytes
     """
-    byte_length = math.ceil(len(bits) / 8) or 1
+    if not bits:
+        return b""  # the inverse of bytes_to_bits(b""); int("", 2) raises
+    byte_length = math.ceil(len(bits) / 8)
     return int(bits, 2).to_bytes(byte_length, byteorder="big")
 
 

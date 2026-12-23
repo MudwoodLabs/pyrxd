@@ -263,3 +263,50 @@ class TestCancelFeeFunding:
 
         assert not _cancel_needs_fee_funding("rxd", 1_000_000, 1_000)
         assert _cancel_needs_fee_funding("rxd", 900, 1_000)  # value cannot cover the fee
+
+
+# --------------------------------------------------------------------------- take: which outputs the wallet reads
+
+
+class _NoNetworkClient:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        return None
+
+
+class TestTakeReadsTokenOutputsOnlyForAnFtDemand:
+    """An FT demand is paid from token outputs, which a Radiant ElectrumX lists only under the
+    token script's hash, so ``take`` must ask the wallet for them; an RXD demand must not."""
+
+    @pytest.fixture
+    def recorded(self, monkeypatch) -> list[bool]:
+        import pyrxd.cli.swap_book_cmds as mod
+        from pyrxd.cli.context import CliContext
+
+        seen: list[bool] = []
+
+        async def fake_fetch(_client, _txid):
+            return Transaction()
+
+        async def fake_collect(_ctx, _client, *, include_tokens: bool = False):
+            seen.append(include_tokens)
+            raise UserError("stop after the wallet read")
+
+        monkeypatch.setattr(CliContext, "make_client", lambda self: _NoNetworkClient())
+        monkeypatch.setattr(mod, "fetch_transaction", fake_fetch)
+        monkeypatch.setattr(mod, "_collect_funds", fake_collect)
+        return seen
+
+    def test_an_ft_demand_reads_the_token_outputs(self, runner: CliRunner, recorded: list[bool]) -> None:
+        post, _ = _posted_order(Asset(kind="ft", amount=50, ref=_REF))
+        result = runner.invoke(cli, ["swap", "take", "--advert", post.advert_script.hex()])
+        assert "stop after the wallet read" in result.output, result.output
+        assert recorded == [True]
+
+    def test_an_rxd_demand_reads_plain_outputs_only(self, runner: CliRunner, recorded: list[bool]) -> None:
+        post, _ = _posted_order(Asset(kind="rxd", amount=900))
+        result = runner.invoke(cli, ["swap", "take", "--advert", post.advert_script.hex()])
+        assert "stop after the wallet read" in result.output, result.output
+        assert recorded == [False]

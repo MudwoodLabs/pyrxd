@@ -147,8 +147,10 @@ walk away with both legs.
 
 ## Why there are multiple covenant variants in pyrxd
 
-Look in `pyrxd/gravity/artifacts/` and you'll see eight covenant
-artifact files plus a `maker_offer.artifact.json` helper:
+Look in `pyrxd/gravity/artifacts/` and you'll see eight
+`maker_covenant_*` SPV-oracle artifact files, a `maker_offer.artifact.json`
+helper, and three `GravityHtlcCovenant{Rxd,Ft,Nft}.artifact.json` HTLC
+artifacts. The SPV-oracle variants:
 
 | Artifact | Status |
 |---|---|

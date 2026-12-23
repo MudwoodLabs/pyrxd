@@ -6,7 +6,7 @@ build-backend = "poetry.core.masonry.api"
 
 [project]
 name = "pyrxd"
-version = "0.28.0"
+version = "0.30.0"
 description = "Python SDK for the Radiant (RXD) blockchain — transactions, HD wallets, Glyph tokens (NFT/FT/dMint), Gravity cross-chain atomic swaps, SPV, and ElectrumX."
 authors = [
     {name = "Mudwood Labs", email = "opensource@mudwoodlabs.com"}
@@ -383,8 +383,9 @@ typecheck = """mypy \
   scripts/radiant_mainnet_chainio.py \
   scripts/_dust_swap_shared.py"""
 coverage-security = 'pytest tests/security/ -o "addopts=" --cov=pyrxd.security --cov-fail-under=100'
-# `--dist loadgroup`: tests/conftest.py puts every `integration` test in one group, so the
-# regtest tests run on one worker, one at a time. They share fixed container names across modules.
+# `--dist loadgroup` is meant to keep the `integration` group on one worker, but with pytest 9.2 it
+# groups nothing (tests/conftest.py). The node-backed suites name their containers per worker
+# (tests/_xdist_names.py); tests/conftest.py refuses `-n` only for a suite bound to the operator's node.
 coverage-overall = 'pytest tests/ -o "addopts=" -n auto --dist loadgroup --cov=pyrxd --cov-fail-under=85'
 # `task check-private-links` ensures tracked docs (and staged additions) don't
 # link to gitignored paths. Catches leaks where a public doc references a
@@ -412,8 +413,10 @@ test-chunked = "python scripts/run_tests_in_chunks.py"
 # `task test-regtest` runs the node-backed suites the per-push integration lane runs
 # (.github/workflows/integration.yml, job `regtest-core`). Needs docker and the
 # radiant-core regtest image — build it once with `pyrxd regtest setup`. Each module
-# stands up its own container, so this is sequential by construction; ~2 min.
-test-regtest = 'RADIANT_REGTEST=1 pytest -o "addopts=" -m integration -q tests/test_htlc_regtest_e2e.py tests/test_soulbound_covenant_regtest.py tests/test_wallet_send_regtest_e2e.py tests/test_container_regtest_e2e.py tests/test_mut_wave_regtest_e2e.py tests/test_wave_registration_fee_regtest_e2e.py tests/test_ft_airdrop_regtest_e2e.py tests/test_ft_transfer_regtest_e2e.py tests/test_gravity_maker_offer_regtest_e2e.py tests/test_cold_recovery_regtest_e2e.py tests/test_remaining_builder_floors_regtest_e2e.py tests/test_fee_floor_boundary_regtest_e2e.py tests/test_authority_regtest_e2e.py tests/test_hashmark_regtest_e2e.py tests/test_fresh_wallet_spends_regtest_e2e.py tests/test_glyph_timelock_regtest_e2e.py tests/test_dat_and_burn_regtest_e2e.py tests/test_delegate_regtest_e2e.py tests/test_starter_kit_regtest_e2e.py'
+# stands up its own container, named per xdist worker (tests/_xdist_names.py), and
+# `--dist loadfile` keeps a module on one worker (tests/conftest.py refuses anything else).
+# Measured 2026-12-10 on a 32-thread host: 240 s without -n, 69 s with -n 8.
+test-regtest = 'RADIANT_REGTEST=1 pytest -o "addopts=" -m integration -q -n auto --dist loadfile tests/test_htlc_regtest_e2e.py tests/test_soulbound_covenant_regtest.py tests/test_wallet_send_regtest_e2e.py tests/test_container_regtest_e2e.py tests/test_mut_wave_regtest_e2e.py tests/test_wave_registration_fee_regtest_e2e.py tests/test_ft_airdrop_regtest_e2e.py tests/test_ft_transfer_regtest_e2e.py tests/test_gravity_maker_offer_regtest_e2e.py tests/test_cold_recovery_regtest_e2e.py tests/test_remaining_builder_floors_regtest_e2e.py tests/test_fee_floor_boundary_regtest_e2e.py tests/test_authority_regtest_e2e.py tests/test_hashmark_regtest_e2e.py tests/test_fresh_wallet_spends_regtest_e2e.py tests/test_glyph_timelock_regtest_e2e.py tests/test_dat_and_burn_regtest_e2e.py tests/test_delegate_regtest_e2e.py tests/test_starter_kit_regtest_e2e.py'
 # `task check-manifest` diffs git-tracked files against the built sdist and
 # fails on any gap, so a file declared in `[tool.poetry] include` can't
 # silently stop shipping again, and a new top-level file/dir can't silently go
@@ -490,6 +493,15 @@ dev = [
     # sets no upper cap, so floor at the highest patched version. Dev-scope only — gitpython is not a
     # pyrxd runtime dependency and never ships in the published package.
     "gitpython>=3.2.1",
+    # Transitive security floor (dev-only): pre-commit -> virtualenv pulls filelock, which had
+    # lock-file races and Windows soft-lock recovery bugs patched in 4.3.0 (GHSA-fmp2-7mgr-gp5h,
+    # GHSA-jcf5-mpj4-xfg8 and others; the full list is in ci/poetry-pin.in). filelock 4.2.0+
+    # requires Python >= 3.11, so the floor applies from 3.11 only. Dev-scope only: filelock is
+    # not a pyrxd runtime dependency and never ships in the published package.
+    "filelock>=4.3.0; python_version >= '3.11'",
+    # No patched filelock installs on 3.10. Without this unfloored entry Poetry has no filelock
+    # candidate for 3.10 and the lock fails to resolve.
+    "filelock; python_version < '3.11'",
 ]
 test = [
     "bandit[toml]>=1.9.4,<2.0.0",
@@ -563,7 +575,6 @@ ignore = [
     "E501",   # line-too-long: ruff format handles wrapping; long URLs/strings are OK
     "E741",   # ambiguous variable name 'l' / 'I' — sometimes the natural choice in math
     "E702",   # multiple statements on one line with semicolon — used in compact byte parsers
-    "S101",   # assert: legitimate in src/ where used as runtime invariants
     "S105",   # hardcoded password string false positives on BIP39 passphrase=""
     "S110",   # try/except/pass — flagged when the exception is intentional swallow with explanatory comment
     "S324",   # SHA1 used in BIP32 (per spec, not for security)
@@ -609,6 +620,8 @@ ignore = [
     "E402",   # examples may reorder imports for narrative clarity
 ]
 "scripts/**" = [
+    "S101",   # assert: dev/operator scripts use it in self-checks and for type narrowing.
+              # src/ is NOT exempt: `python -O` strips asserts, so runtime checks there must raise.
     "S603",   # subprocess call with non-shell args: dev scripts trust their own argv
     "S607",   # partial executable path: `git`, `python3` etc. resolved via PATH at dev time
 ]
@@ -622,6 +635,8 @@ ignore = [
     "S607",   # `ssh` / `docker` resolved via PATH, same as scripts/** dev-script convention
 ]
 "docs/conf.py" = ["E", "F", "I"]
+"docs/brainstorms/**" = ["S101"]  # archived spike scripts, not shipped
+"docs/inspect_static/**" = ["S101"]  # Pyodide playground code, runs in the browser without -O
 
 [tool.ruff.lint.isort]
 required-imports = ["from __future__ import annotations"]
@@ -657,7 +672,11 @@ omit = [
     # not move the number. Nobody read the list wrong; the rationale was true when written and
     # quietly stopped being true as the tests arrived, and nothing was watching for that.
     #
-    # Only the three genuinely below the gate remain. They leave the same way: by being tested.
+    # REMOVED 2026-12-15: locator.py and private_submit.py. The weekly coverage-exemptions job
+    # reported both at 100% with the omit disabled (run of 2026-12-08). That job had failed every week
+    # since at least 2026-11-10, unnoticed, because the rest of the mutation workflow was red too.
+    #
+    # Only the one genuinely below the gate remains. They leave the same way: by being tested.
     # `scripts/check_coverage_omissions.py` fails when an entry here rises above the gate, and the
     # weekly `coverage-exemptions` job in .github/workflows/mutation.yml RUNS it. That second half
     # was missing for a day: the script existed as a taskipy task nothing invoked, while this
@@ -665,8 +684,6 @@ omit = [
     # decayed claims whose own claim decayed on arrival. Caught by a verification pass, not by
     # reading it.
     "src/pyrxd/eth_wallet/keys.py",          # 83% — provenance/verdict logic covered, network calls not
-    "src/pyrxd/eth_wallet/locator.py",       # 81% — equality/normalisation covered, on-chain reads not
-    "src/pyrxd/eth_wallet/private_submit.py",  # 53% — Flashbots header signing covered, submission not
 ]
 
 [tool.coverage.report]
@@ -698,6 +715,9 @@ pythonpath = [
 testpaths = "tests"
 junit_family = "xunit2"
 asyncio_mode = "auto"
+# Fires pytest_assertion_pass for every passing assert in a rewritten module; tests/conftest.py counts them
+# (the assertion-count floor, see tests/expected_assertionless.py).
+enable_assertion_pass_hook = true
 markers = [
     "integration: marks as integration test",
     "notebooks: marks as notebook test",

@@ -54,6 +54,7 @@ from pyrxd.security.types import Hex20
 from pyrxd.transaction.transaction import Transaction
 from pyrxd.transaction.transaction_input import TransactionInput
 from pyrxd.transaction.transaction_output import TransactionOutput
+from tests._xdist_names import per_worker
 
 pytestmark = pytest.mark.integration
 
@@ -61,7 +62,7 @@ pytestmark = pytest.mark.integration
 #: `DEFAULT_RADIANT_VERSION`; a literal here could drift from it and the check would
 #: still pass while this lane ran a different node.
 _IMAGE = RegtestNode.IMAGE
-_CONTAINER = "gravity-regtest-pytest"
+_CONTAINER = per_worker("gravity-regtest-pytest")
 
 #: Radiant MAINNET's relay floor, spelled the way ``-minrelaytxfee`` wants it (RXD/kB).
 #:

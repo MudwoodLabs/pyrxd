@@ -42,12 +42,13 @@ of those two callers to be wrong, so the caller owns it.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from ..constants import DUST_THRESHOLD_PHOTONS
 from ..security.errors import InsufficientFundsError, NetworkError, ValidationError
 from ..security.types import Hex20, Txid
+from ..security.units import PhotonValue
 from ..transaction.transaction import Transaction
 from .builder import (
     AirdropFunding,
@@ -72,6 +73,7 @@ __all__ = [
     "assert_fee_matches_size",
     "build_ft_transfer",
     "build_nft_transfer",
+    "collect_spendable_with_tokens",
     "find_nft_utxo",
     "find_plain_rxd_utxo",
     "ft_funding",
@@ -169,6 +171,41 @@ def ft_ref_or_none(script: bytes) -> GlyphRef | None:
         return None
 
 
+async def collect_spendable_with_tokens(
+    wallet: HdWallet, client: ElectrumXClient
+) -> list[tuple[UtxoRecord, str, PrivateKey]]:
+    """The wallet's UTXOs INCLUDING its token outputs, for a spend that moves a token.
+
+    A Radiant ElectrumX lists a token output under the token script's hash with its refs
+    zeroed, never under the owner's P2PKH hash, so :meth:`HdWallet.collect_spendable`'s
+    default result holds no token at all. Every caller here that looks for a token to spend
+    used to read that default, and reported a token ``glyph list`` had just listed as "not
+    held by this wallet". An :class:`~pyrxd.hd.wallet.HdWallet` is asked with
+    ``include_tokens=True``.
+
+    A duck-typed wallet (``pyrxd.testing.RegtestWallet``, the examples, a caller's own) whose
+    ``collect_spendable`` takes no ``include_tokens`` is called as before: what it lists is its
+    own business, and passing it an argument it does not take would raise ``TypeError`` in code
+    that worked yesterday.
+
+    The result mixes plain and token outputs. Callers check each output's on-chain script
+    before spending it as one or the other (:func:`find_plain_rxd_utxo`,
+    :func:`select_ft_inputs`, :func:`find_nft_utxo`).
+    """
+    import inspect
+
+    collect = wallet.collect_spendable
+    params: list[inspect.Parameter]
+    try:
+        params = list(inspect.signature(collect).parameters.values())
+    except (TypeError, ValueError):  # a callable inspect cannot read: ask it the old way
+        params = []
+    takes_it = any(p.name == "include_tokens" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+    if takes_it:
+        return await collect(client, include_tokens=True)
+    return await collect(client)
+
+
 async def select_ft_inputs(
     wallet: HdWallet,
     ref: GlyphRef,
@@ -200,10 +237,18 @@ async def select_ft_inputs(
     # already answers. It also contradicted this function's own rule: the scanner IS
     # the index path, and holdings here are read from the on-chain locking script.
     if triples is None:
-        triples = await wallet.collect_spendable(client)
+        triples = await collect_spendable_with_tokens(wallet, client)
     ft_inputs: list[tuple[FtUtxo, str, PrivateKey]] = []
     total_ft = 0
+    # One outpoint is one holding. The same UTXO listed twice (an index answering for it
+    # under two script hashes) was counted twice and could be selected twice — a
+    # double-spend the node rejects, built in place of an honest InsufficientFundsError.
+    seen: set[tuple[str, int]] = set()
     for utxo, addr, pk in triples:
+        outpoint = (str(utxo.tx_hash), utxo.tx_pos)
+        if outpoint in seen:
+            continue
+        seen.add(outpoint)
         try:
             raw = await client.get_transaction(Txid(utxo.tx_hash))
         except NetworkError:
@@ -217,11 +262,14 @@ async def select_ft_inputs(
         if ft_ref_or_none(out_script) != ref:
             continue
         # 1 photon = 1 FT unit — ``from_output`` takes the number once so a future
-        # edit cannot reintroduce a second, divergent quantity.
+        # edit cannot reintroduce a second, divergent quantity. The number is the
+        # fetched OUTPUT's, not the index's `utxo.value`: a stale or lying index
+        # must not raise the balance or the input amount the spend is signed with.
+        # (`get_transaction` binds the bytes to the txid: `hash256(raw)` is checked.)
         ft_utxo = FtUtxo.from_output(
             txid=utxo.tx_hash,
             vout=utxo.tx_pos,
-            value=utxo.value,
+            value=tx.outputs[utxo.tx_pos].satoshis,
             ft_script=out_script,
         )
         ft_inputs.append((ft_utxo, addr, pk))
@@ -329,6 +377,10 @@ async def find_plain_rxd_utxo(
     Each candidate's **on-chain** script is verified to be a bare 25-byte P2PKH, so a
     token-bearing UTXO is never spent as fee — which would burn the token it carries.
     ``exclude`` drops outpoints already committed to the transaction.
+
+    The returned record carries the fetched output's amount, not the index's: the fee
+    input is signed and its change computed with it, so a stale or lying index cannot set
+    either (the FT inputs already work this way, #1013).
     """
     for u, a, k in sorted(triples, key=lambda t: t[0].value, reverse=True):
         if (u.tx_hash, u.tx_pos) in exclude or u.value < needed:
@@ -341,8 +393,11 @@ async def find_plain_rxd_utxo(
         if tx is None or u.tx_pos >= len(tx.outputs):
             continue
         spk = tx.outputs[u.tx_pos].locking_script.serialize()
+        on_chain = tx.outputs[u.tx_pos].satoshis
+        if on_chain < needed:
+            continue
         if len(spk) == 25 and spk[:3] == b"\x76\xa9\x14" and spk[23:25] == b"\x88\xac":
-            return u, a, k
+            return replace(u, value=PhotonValue(on_chain)), a, k
     return None
 
 
@@ -470,7 +525,12 @@ async def build_ft_airdrop(
     # UTXO set, and each used to fetch it (and each candidate's parent transaction)
     # independently — doubling the round trips and opening a window in which the two
     # phases could disagree about what the wallet holds.
-    triples = await wallet.collect_spendable(client)
+    #
+    # ``include_tokens``: a Radiant ElectrumX lists a token output under the token script's
+    # hash, never under the owner's P2PKH hash, so the default collection holds no FT UTXO
+    # to select. Fee funding takes only outputs whose on-chain script is a bare P2PKH
+    # (``find_plain_rxd_utxo``), so the token outputs in the same list cannot be spent as fee.
+    triples = await collect_spendable_with_tokens(wallet, client)
     selected = await select_ft_inputs(wallet, ref, total, client, triples)
     first_key = single_ft_signing_key(selected, _what)
     funding = await ft_funding(
@@ -677,7 +737,9 @@ async def find_nft_utxo(
     Each candidate's **on-chain** locking script is fetched and parsed rather than
     trusting any index: the ref is read back out of the script that actually
     encumbers the coin. Returns the UTXO, its address, its key and that script, or
-    ``None`` when this wallet does not hold the singleton.
+    ``None`` when this wallet does not hold the singleton. The returned record carries
+    the fetched output's amount, not the index's, because the transfer re-locks and signs
+    with it.
     """
     from .script import extract_ref_from_nft_script
 
@@ -695,7 +757,7 @@ async def find_nft_utxo(
         except Exception:  # noqa: S112 — non-NFT scripts raise; this loop filters, it does not handle  # nosec B112
             continue
         if this_ref == ref:
-            return utxo, addr, key, out_script
+            return replace(utxo, value=PhotonValue(tx.outputs[utxo.tx_pos].satoshis)), addr, key, out_script
     return None
 
 
@@ -763,7 +825,10 @@ async def build_nft_transfer(
         error_type=ValidationError,
     )
 
-    triples = await wallet.collect_spendable(client)
+    # ``include_tokens``: the singleton is listed under its script's zero-ref hash, not the
+    # owner's P2PKH hash (see ``HdWallet.collect_spendable``). The fee input below is still
+    # taken only from outputs whose on-chain script is a bare P2PKH.
+    triples = await collect_spendable_with_tokens(wallet, client)
     found = await find_nft_utxo(triples, ref, client)
     if found is None:
         raise NoHoldingsError(f"NFT {ref.txid}:{ref.vout} is not held by this wallet")

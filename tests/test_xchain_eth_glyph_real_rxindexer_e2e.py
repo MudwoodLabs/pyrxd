@@ -88,6 +88,11 @@ from tests.test_xchain_swap_regtest_e2e import _RXD_RELAY_FEE, _FeeSource, _Radi
 
 pytestmark = pytest.mark.integration
 
+#: Read by tests/_node_optins.py: this suite mints and mines on the one RXinDexer-indexed node the
+#: operator runs (RXD_NODE_CT), not on a node of its own, so parallel workers would share its
+#: wallet and chain. tests/conftest.py refuses ``-n`` while its opt-in is set.
+XDIST_SERIAL_ONLY = "binds to the operator's RXinDexer-indexed node"
+
 _ARTIFACT = json.loads((pathlib.Path(__file__).parent / "fixtures" / "EthHtlc.json").read_text())
 _COMMIT_VALUE = 5_000_000
 

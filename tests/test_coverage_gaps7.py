@@ -126,72 +126,44 @@ class TestTransactionInputFromHex:
 
 
 class TestChainTracker:
-    def _make_mock_source(self, header_bytes: bytes):
+    """Coverage of the coercion paths. The trust rules are pinned in tests/network/test_chaintracker.py."""
+
+    # Real Bitcoin block 840000 header (the bytes tests/test_spv.py pins): genuine proof of work.
+    _HEADER = bytes.fromhex(
+        "00e05f2aab948491071265ad552351d0ad625745668da54b01720100000000000000"
+        "00004f89a5d73bd4d4887f25981fe81892ccafda10c27f52d6f3dd28183a7c411b03"
+        "b7072366194203177d9863ea"
+    )
+    _ROOT = _HEADER[36:68]
+
+    def _tracker(self):
+        from pyrxd.network.chaintracker import ChainTracker
+
         src = MagicMock()
-        src.get_block_header_hex = AsyncMock(return_value=header_bytes)
-        return src
+        src.get_block_header_hex = AsyncMock(return_value=self._HEADER)
+        return ChainTracker(src, allow_single_source=True)
 
     @pytest.mark.asyncio
     async def test_is_valid_root_true(self):
-        from pyrxd.network.chaintracker import ChainTracker
-
-        # Build a fake 80-byte header with a known merkle root at bytes 36-68
-        merkle_root = bytes(range(32))  # 32 bytes, offset 36
-        header = b"\x00" * 36 + merkle_root + b"\x00" * 12
-        src = self._make_mock_source(header)
-        tracker = ChainTracker(src)
-        valid = await tracker.is_valid_root(Hex32(merkle_root), BlockHeight(100))
-        assert valid is True
+        assert await self._tracker().is_valid_root(Hex32(self._ROOT), BlockHeight(840000)) is True
 
     @pytest.mark.asyncio
     async def test_is_valid_root_false(self):
-        from pyrxd.network.chaintracker import ChainTracker
-
-        merkle_root = bytes(range(32))
-        wrong_root = bytes([0xFF] * 32)
-        header = b"\x00" * 36 + wrong_root + b"\x00" * 12
-        src = self._make_mock_source(header)
-        tracker = ChainTracker(src)
-        valid = await tracker.is_valid_root(Hex32(merkle_root), BlockHeight(100))
+        valid = await self._tracker().is_valid_root(Hex32(bytes([0xFF] * 32)), BlockHeight(840000))
         assert valid is False
 
     @pytest.mark.asyncio
     async def test_is_valid_root_coerces_plain_height(self):
-        """is_valid_root accepts raw int height."""
-        from pyrxd.network.chaintracker import ChainTracker
-
-        merkle_root = bytes(range(32))
-        header = b"\x00" * 36 + merkle_root + b"\x00" * 12
-        src = self._make_mock_source(header)
-        tracker = ChainTracker(src)
-        valid = await tracker.is_valid_root(Hex32(merkle_root), 100)  # plain int
-        assert valid is True
+        assert await self._tracker().is_valid_root(Hex32(self._ROOT), 840000) is True  # plain int
 
     @pytest.mark.asyncio
     async def test_is_valid_root_coerces_plain_hex32(self):
-        """is_valid_root accepts raw bytes merkle_root."""
-        from pyrxd.network.chaintracker import ChainTracker
-
-        merkle_root = bytes(range(32))
-        header = b"\x00" * 36 + merkle_root + b"\x00" * 12
-        src = self._make_mock_source(header)
-        tracker = ChainTracker(src)
-        valid = await tracker.is_valid_root(merkle_root, BlockHeight(100))  # raw bytes
-        assert valid is True
+        assert await self._tracker().is_valid_root(self._ROOT, BlockHeight(840000)) is True  # raw bytes
 
     @pytest.mark.asyncio
     async def test_is_valid_root_for_height_happy(self):
-        from pyrxd.network.chaintracker import ChainTracker
-
-        # compute_root returns display-order hex, is_valid_root_for_height reverses it
-        merkle_root_le = bytes(range(32))  # little-endian (stored in header)
-        header = b"\x00" * 36 + merkle_root_le + b"\x00" * 12
-        src = self._make_mock_source(header)
-        tracker = ChainTracker(src)
-        # root_hex is big-endian display order (reversed of what's in header)
-        root_hex = merkle_root_le[::-1].hex()
-        valid = await tracker.is_valid_root_for_height(root_hex, 100)
-        assert valid is True
+        # root_hex is big-endian display order (reversed of what's in the header)
+        assert await self._tracker().is_valid_root_for_height(self._ROOT[::-1].hex(), 840000) is True
 
 
 # ──────────────────────────────────────────────────────────────────────────────

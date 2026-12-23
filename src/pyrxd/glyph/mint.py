@@ -1625,7 +1625,7 @@ class GlyphMinter:
 
         ``encode_payload`` is a pure function of the metadata (``glyph/payload.py``), and
         ``GlyphMetadata.created`` / ``commit_outpoint`` both default to ``""`` and are
-        omitted from the encoded dict when empty (``glyph/types.py:316-317, 452-455``).
+        omitted from the encoded dict when empty (``glyph/types.py:320-321, 452-455``).
         So two independent mints of the SAME metadata — a batch of identical badges, or a
         re-run after a perceived failure — produce byte-identical CBOR. Demonstrated:
         two fresh ``GlyphMetadata`` objects with the same fields encode equal. Matching on

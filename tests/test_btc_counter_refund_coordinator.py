@@ -220,21 +220,6 @@ async def test_with_two_of_our_refunds_pending_the_bump_is_priced_over_the_deare
     assert s.chain.mempool == t.btc_txid_from_raw(s.sent[0])
 
 
-async def test_a_mined_refund_at_a_depth_below_the_quorum_of_answers_is_waited_on(tmp_path, monkeypatch):
-    """Mined, but too few sources answer its depth: not pending in the mempool, so never bumped."""
-    s = _Swap(tmp_path)
-    coord = s.coord()
-    await coord.taker_refund_btc()
-    s.chain.mine(1)
-    clock = [0.0]
-    monkeypatch.setattr(sc, "_monotonic", lambda: clock[0])
-    s.sources[1].down = s.sources[2].down = True
-    await coord.taker_refund_btc()
-    clock[0] += sc.REFUND_REPLACE_AFTER_S + 1
-    rec = await coord.taker_refund_btc()
-    assert rec.state is SwapState.BTC_LOCKED and len(s.sent) == 1
-
-
 async def test_a_refund_only_one_mempool_holds_is_still_bumped(tmp_path, monkeypatch):
     """Review of part 2, F2: the other sources hold the HTLC unspent and know nothing of the refund,
     so its depth is below the quorum of answers. No source has it in a block: it is pending, not
@@ -435,11 +420,26 @@ async def test_a_quorum_of_one_on_mainnet_is_one_source(tmp_path):
     must not end the record on mainnet while our refund is only in the mempool."""
     s = _Swap(tmp_path, network="bc", n=3, quorum=1)
     s.chain.submit(s.chain.refund_tx())
+    # Two of three lie, so the depth has the majority it needs (0.29.0 review residual): only the
+    # quorum of one now stands between them and the terminal answer.
+    for liar in s.sources[:2]:
+        liar.lie_depth = 50
+        liar.lie_block = (190, "aa" * 32)
+    with pytest.raises(CounterLegSingleSourceAnswer):
+        await s.coord().taker_refund_btc()
+    assert s.on_disk().state is SwapState.BTC_LOCKED and s.on_disk().counter_disposition is None
+
+
+async def test_one_lying_source_of_three_answering_alone_has_no_depth_even_at_a_quorum_of_one(tmp_path):
+    """The depth needs a majority of the configured sources whatever the quorum, so one source
+    answering alone of three gives no depth, and the record does not move."""
+    s = _Swap(tmp_path, network="bc", n=3, quorum=1)
+    s.chain.submit(s.chain.refund_tx())
     s.sources[1].down = s.sources[2].down = True
     s.sources[0].lie_depth = 50
     s.sources[0].lie_block = (190, "aa" * 32)
-    with pytest.raises(CounterLegSingleSourceAnswer):
-        await s.coord().taker_refund_btc()
+    rec = await s.coord().taker_refund_btc()
+    assert rec.state is SwapState.BTC_LOCKED
     assert s.on_disk().state is SwapState.BTC_LOCKED and s.on_disk().counter_disposition is None
 
 

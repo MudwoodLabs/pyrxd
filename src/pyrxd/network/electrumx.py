@@ -772,7 +772,7 @@ class ElectrumXClient:
             raise NetworkError("Server returned invalid txid after broadcast") from exc
         return verified_broadcast_txid(bytes(validated), echoed)
 
-    async def get_balance(self, script_hash: Hex32 | bytes | str) -> tuple[Photons, Photons]:
+    async def get_balance(self, script_hash: Hex32 | bytes | str) -> tuple[Photons, int]:
         """Return the confirmed and unconfirmed balance for *script_hash*, in photons.
 
         The ``script_hash`` is ``sha256(locking_script)`` with bytes reversed
@@ -781,8 +781,10 @@ class ElectrumXClient:
 
         Returns
         -------
-        tuple[Photons, Photons]
-            ``(confirmed, unconfirmed)``
+        tuple[Photons, int]
+            ``(confirmed, unconfirmed)``. ``unconfirmed`` is the mempool DELTA and is
+            negative when the mempool spends confirmed coins; ``confirmed + unconfirmed``
+            is always in ``[0, RADIANT_MAX_PHOTONS]``.
         """
         script_hash = _coerce_hex32(script_hash)
         result = await self._call("blockchain.scripthash.get_balance", [script_hash.hex()])
@@ -793,7 +795,13 @@ class ElectrumXClient:
             # rejected any address holding more than 21,000,000 RXD — reporting a truthful
             # answer as a malformed one. See ``pyrxd.security.types``.
             confirmed = Photons(nonneg_int(result["confirmed"]))
-            unconfirmed = Photons(nonneg_int(result["unconfirmed"]))
+            # Signed: the Electrum protocol's `unconfirmed` is the mempool delta, negative when
+            # the mempool spends confirmed coins. It was read through `nonneg_int`, so every
+            # wallet with an outgoing unmined spend got "malformed", and the failover client
+            # discarded a healthy endpoint for a truthful answer. The bound that does hold: the
+            # mempool cannot spend more than is confirmed, so the total is itself a balance.
+            unconfirmed = finite_int(result["unconfirmed"])
+            Photons(confirmed + unconfirmed)
         except (KeyError, TypeError, ValueError, ValidationError):
             raise NetworkError("Malformed balance response from server")
         return confirmed, unconfirmed
@@ -1166,6 +1174,14 @@ class ElectrumXClient:
                     # but it does mean we can't dispatch this one. Continue.
                     logger.debug("ElectrumX reader skipped non-JSON message")
                     continue
+                except RecursionError:
+                    # A frame nested past the recursion limit (`[[[[...]]]]`, well inside the
+                    # size cap). Nothing honest sends one, and its id cannot be read, so the call
+                    # it answers would wait out its whole timeout. It also escaped every handler
+                    # here and killed this task, leaving EVERY in-flight call to time out. Treat
+                    # it like an oversized frame: fail the calls now and drop the connection.
+                    self._fail_all_pending(NetworkError("ElectrumX response is nested too deeply to parse"))
+                    return
 
                 if not isinstance(data, dict):
                     logger.debug("ElectrumX reader skipped non-dict message")

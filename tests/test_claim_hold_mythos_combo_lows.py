@@ -972,3 +972,33 @@ async def test_real_reader_residual_a_lagging_index_costs_one_refused_rebuild() 
     await coord._claim_asset_once(swap.p)
     assert len(primary.broadcasts) == 2 and coord._mismatched_claim_txid is None
     assert _read_by_every_source(swap)
+
+
+class _NoCovenantReaderLeg(_Leg):
+    """A chain IO that can read a depth but not whether the covenant is spent."""
+
+    covenant_outpoint_unspent = None  # type: ignore[assignment]
+
+
+async def test_a_confirmed_claim_with_no_covenant_reader_is_not_sent_again() -> None:
+    """Without a covenant reader the chain IO's depth is the only word, so one confirmation ends it."""
+    leg = _NoCovenantReaderLeg()
+    coord = _coordinator(leg)
+    with pytest.raises(RadiantEchoMismatch):
+        await coord._claim_asset_once(_P)
+    leg.confs[_txid(leg.claims[0])] = 1
+    leg.lie = False
+    await coord._claim_asset_once(_P)
+    assert len(leg.claims) == 1, "nothing sent again"
+
+
+async def test_an_unconfirmed_claim_with_no_covenant_reader_is_sent_again() -> None:
+    """Honest path: the depth read answers zero, so the claim did not land and is sent again."""
+    leg = _NoCovenantReaderLeg()
+    coord = _coordinator(leg)
+    with pytest.raises(RadiantEchoMismatch):
+        await coord._claim_asset_once(_P)
+    leg.confs[_txid(leg.claims[0])] = 0
+    leg.lie = False
+    await coord._claim_asset_once(_P)
+    assert len(leg.claims) == 2

@@ -62,8 +62,9 @@ those for depth; use this page to look something up mid-task.
 
 - **carrier value** — the photon amount sitting on a Glyph-bearing output. On
   a contract/anchor output (commit, dMint contract, mutable-companion NFT)
-  it's a fixed minimal amount — Radiant consensus requires exactly 1 photon
-  on these ([`docs/concepts/dmint-v1-deploy.md`](dmint-v1-deploy.md)). On an
+  it's a fixed minimal amount — 1 photon on a dMint contract (its covenant pins
+  `OP_OUTPUTVALUE OP_1`; see [`docs/concepts/dmint-v1-deploy.md`](dmint-v1-deploy.md)),
+  and on other anchor outputs 1 photon is pyrxd's own choice, not a consensus rule. On an
   **FT** output the carrier value directly *is* the token amount: 1 photon =
   1 FT unit (see [Radiant FTs are on-chain](radiant-fts-are-on-chain.md)).
 - **CBOR envelope** — the Glyph metadata wire format. pyrxd encodes it via
@@ -124,7 +125,7 @@ those for depth; use this page to look something up mid-task.
   consensus-enforced `OP_CHECKSEQUENCEVERIFY` on a relative-block count
   (`refund_csv`). Lets the funder reclaim the asset if the claim branch
   (preimage reveal) never happens.
-  ([`src/pyrxd/gravity/htlc_covenant.py:371`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/gravity/htlc_covenant.py))
+  ([`src/pyrxd/gravity/htlc_covenant.py:112`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/gravity/htlc_covenant.py))
   Radiant's CSV is block-consensus-enforced (`ConnectBlock`), but that
   safety rests on the *spending* transaction using v2 + `nSequence`
   correctly, not on the opcode alone.
@@ -192,8 +193,9 @@ those for depth; use this page to look something up mid-task.
   [V1 dMint deploys](dmint-v1-deploy.md) and
   [V1 dMint mint mechanics](v1-mint-mechanics.md).
 - **dust floor** — the historical flat minimum output value, **546 photons**
-  (`DUST_THRESHOLD` / `DUST_LIMIT`,
-  [`src/pyrxd/wallet.py:36`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/wallet.py)).
+  (`DUST_THRESHOLD`,
+  [`src/pyrxd/wallet.py:67`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/wallet.py);
+  a pyrxd policy value rather than a Radiant rule. `DUST_LIMIT` is the separate BTC-leg constant in `btc_wallet/payment.py`).
   Still enforced as a cheap pre-check, but it is **not sufficient** for a
   time-critical HTLC spend: at Radiant's effective relay rate a ~266-byte
   claim needs on the order of 2,660,000 photons — about 4,900× the dust
@@ -217,7 +219,7 @@ those for depth; use this page to look something up mid-task.
 ## F
 
 - **FORKID** — the sighash flag bit `0x40` (`SIGHASH.FORKID`,
-  [`src/pyrxd/constants.py:31`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/constants.py)),
+  [`src/pyrxd/constants.py:166`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/constants.py)),
   combined into composite flags like `ALL_FORKID`, `SINGLE_ANYONECANPAY_FORKID`
   (RSWP's `0xC3`). Radiant's BIP143-style sighash requires it set; a
   signature computed without FORKID is simply invalid on Radiant.
@@ -261,7 +263,7 @@ those for depth; use this page to look something up mid-task.
 - **GlyphRef** — the 36-byte wire encoding of a ref inside a locking script:
   reversed (little-endian, on-wire) 32-byte txid + 4-byte little-endian
   vout. The frozen dataclass lives at
-  [`src/pyrxd/glyph/types.py:31`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/glyph/types.py)
+  [`src/pyrxd/glyph/types.py:42`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/glyph/types.py)
   (`txid`, `vout` fields; `to_bytes()` / `from_bytes()`). Contrast with
   **contract_id**, which is the same bytes in a different, human-readable
   display order.
@@ -289,7 +291,7 @@ those for depth; use this page to look something up mid-task.
   commit to *other outputs'* refs, not just their scripts/values. See
   [Handle Radiant's BIP143 sighash quirks](../how-to/handle-radiant-bip143-quirks.md)
   and
-  [`src/pyrxd/transaction/transaction_preimage.py:77`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/transaction/transaction_preimage.py).
+  [`src/pyrxd/transaction/transaction_preimage.py:111`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/transaction/transaction_preimage.py).
 
 ## I
 
@@ -311,13 +313,13 @@ those for depth; use this page to look something up mid-task.
 - **min-relay fee** — Radiant's relay policy is **per-kB, not flat**:
   `effective_minrelaytxfee` on the reference mainnet node is **0.10 RXD/kB**
   (the required fee is `ceil(size × rate / 1000)`,
-  [`src/pyrxd/gravity/fee_policy.py:82`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/gravity/fee_policy.py)).
+  [`src/pyrxd/fee_sizing.py:210`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/fee_sizing.py), `fee_for_kb_rate`).
   Critically, **Radiant supports neither RBF nor CPFP**: any mempool
   conflict is rejected outright (`txn-mempool-conflict`, no `bumpfee` RPC),
   and the miner selects purely on each transaction's own fee over its own
   size, so a high-fee child cannot rescue a low-fee parent. An under-fee'd
   time-critical claim or refund is therefore **unrepairable** — it squats
-  on its inputs for up to `DEFAULT_MEMPOOL_EXPIRY` (8 hours) before they
+  on its inputs for up to `MEMPOOL_EXPIRY_HOURS` (8 hours, `src/pyrxd/gravity/fee_policy.py:118`) before they
   free up. Verified against `Radiant-Core` source and a live mainnet node;
   see [threat-model.md S21](../threat-model.md) for the full analysis and
   the pre-sizing control that exists instead.
@@ -363,7 +365,7 @@ those for depth; use this page to look something up mid-task.
   The concrete result of the **free option** above being exercised.
 - **`OP_PUSHINPUTREF`** and its variants — the opcode family Radiant adds
   for ref manipulation
-  ([`src/pyrxd/constants.py:299`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/constants.py)):
+  ([`src/pyrxd/constants.py:436`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/constants.py)):
   `OP_PUSHINPUTREF` (`0xd0`, push a 36-byte ref and require it present in
   some input — what FTs use), `OP_REQUIREINPUTREF` (`0xd1`, assert a ref is
   present in an input without pushing it), `OP_DISALLOWPUSHINPUTREF` /
@@ -381,7 +383,7 @@ those for depth; use this page to look something up mid-task.
 - **photon** — the base (indivisible) unit of RXD. `1 RXD = 100,000,000
   photons`
   ([`PHOTONS_PER_RXD = 100_000_000`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/gravity/fee_policy.py),
-  `src/pyrxd/gravity/fee_policy.py:81`; the same ratio is used in
+  `src/pyrxd/gravity/fee_policy.py:94`; the same ratio is used in
   `src/pyrxd/cli/format.py`). Radiant's equivalent of Bitcoin's satoshi.
 - **PoW mint** — claiming a dMint contract by finding a valid
   proof-of-work solution. A V1 mint transaction's scriptSig carries a
@@ -392,11 +394,11 @@ those for depth; use this page to look something up mid-task.
   covenant's **hashlock**. Revealing `p` on one chain (in a witness, in
   calldata) is what lets it be scraped and reused to claim the paired leg
   on the other chain — the entire mechanism an HTLC atomic swap runs on.
-- **premine** — an FT/dMint deploy where the entire declared supply is
-  minted directly to the deployer's own output at `vout[0]` of the reveal,
-  rather than released only through PoW mining. `pyrxd glyph deploy-ft`
-  supports this; `premine_amount` sets that output's value 1:1 (1 photon =
-  1 FT unit).
+- **premine** — an FT deploy (`pyrxd glyph deploy-ft`) that mints the entire
+  declared supply directly to the deployer's own output at `vout[0]` of the
+  reveal, rather than releasing it through PoW mining. `premine_amount` sets
+  that output's value 1:1 (1 photon = 1 FT unit). On a dMint deploy,
+  `premine_amount` is instead an extra output on top of the mineable supply.
 
 ## R
 
@@ -512,7 +514,7 @@ those for depth; use this page to look something up mid-task.
 - **WIF** — Wallet Import Format, the base58check-encoded serialization of
   a single private key (network prefix + key bytes + optional compression
   flag byte). `PrivateKey.wif()` in
-  [`src/pyrxd/keys.py:189`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/keys.py).
+  [`src/pyrxd/keys.py:212`](https://github.com/MudwoodLabs/pyrxd/blob/main/src/pyrxd/keys.py).
 
 ## X
 

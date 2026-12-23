@@ -59,6 +59,7 @@ from pyrxd.swap.rswp import (
 from pyrxd.transaction.transaction import Transaction
 from pyrxd.transaction.transaction_input import TransactionInput
 from pyrxd.transaction.transaction_output import TransactionOutput
+from tests._xdist_names import per_worker
 
 pytestmark = pytest.mark.integration
 
@@ -66,7 +67,7 @@ pytestmark = pytest.mark.integration
 #: `DEFAULT_RADIANT_VERSION`; a literal here could drift from it and the check would
 #: still pass while this lane ran a different node.
 _IMAGE = RegtestNode.IMAGE
-_CONTAINER = "rswp-regtest-pytest"
+_CONTAINER = per_worker("rswp-regtest-pytest")
 _FEE = 1_000_000  # 0.01 RXD — comfortably above THIS node's relay floor for sub-kB txs
 
 #: This suite's node runs at the LEGACY 0.01 RXD/kB floor, a tenth of mainnet's — the

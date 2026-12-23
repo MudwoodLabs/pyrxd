@@ -249,7 +249,7 @@ class FailoverElectrumXClient:
     async def get_transaction_merkle_branch(self, txid: Txid, height: BlockHeight) -> TxMerkleBranch:
         return await self._run("get_transaction_merkle_branch", lambda c: c.get_transaction_merkle_branch(txid, height))
 
-    async def get_balance(self, script_hash: Hex32 | bytes | str) -> tuple[Photons, Photons]:
+    async def get_balance(self, script_hash: Hex32 | bytes | str) -> tuple[Photons, int]:
         return await self._run("get_balance", lambda c: c.get_balance(script_hash))
 
     async def get_utxos(self, script_hash: Hex32 | bytes | str) -> list[UtxoRecord]:
@@ -354,8 +354,9 @@ class FailoverElectrumXClient:
         last_exc: Exception | None = None
         attempted = 0
         for endpoint in self._candidates():
+            seen: list[ElectrumXClient] = []  # see `_run`: discard only the client this call used
             try:
-                client = await self._client_for(endpoint)
+                client = await self._client_for(endpoint, seen)
                 try:
                     result = await client.broadcast(payload)
                 except _VerdictShaped as exc:
@@ -400,7 +401,7 @@ class FailoverElectrumXClient:
                 logger.warning(
                     "broadcast failed on %s (%s); next endpoint", redacted_url(endpoint.url), type(exc).__name__
                 )
-                await self._discard(endpoint)
+                await self._discard(endpoint, seen[-1] if seen else None)
                 continue
             # The txid is a pure function of the bytes we sent; a server that returns a
             # different one is either broken or answering about some other transaction.
@@ -470,30 +471,47 @@ class FailoverElectrumXClient:
         remaining = [e for e in self._order if e.key != endpoint.key]
         self._order = [endpoint, *remaining]
 
-    async def _client_for(self, endpoint: Endpoint) -> ElectrumXClient:
-        """Return (creating if needed) the chain-verified client for *endpoint*."""
+    async def _client_for(self, endpoint: Endpoint, seen: list[ElectrumXClient] | None = None) -> ElectrumXClient:
+        """Return (creating if needed) the chain-verified client for *endpoint*.
+
+        *seen*, when given, receives each client this call waits on, so a caller whose call
+        fails can tell :meth:`_discard` which client the failure belongs to.
+        """
         genesis = self._profile.genesis_hash if self._verify_chain else None
-        check: asyncio.Future[None] | None = None
-        async with self._lock:
-            client = self._clients.get(endpoint.key)
-            if client is None:
-                client = self._factory(endpoint)
-                self._clients[endpoint.key] = client
-            if genesis is not None and endpoint.key not in self._chain_verified:
-                pending = self._chain_checks.get(endpoint.key)
-                if pending is not None and pending[0] is client:
-                    check = pending[1]
-                else:
-                    check = asyncio.ensure_future(self._check_chain(endpoint.key, client, genesis))
-                    check.add_done_callback(_consume_outcome)
-                    self._chain_checks[endpoint.key] = (client, check)
-        if check is not None:
+        # Bounded: each extra round means another call's fault discarded this endpoint's
+        # client while we waited on its chain check. Three in a row is a failing endpoint.
+        for _ in range(3):
+            check: asyncio.Future[None] | None = None
+            async with self._lock:
+                client = self._clients.get(endpoint.key)
+                if client is None:
+                    client = self._factory(endpoint)
+                    self._clients[endpoint.key] = client
+                if genesis is not None and endpoint.key not in self._chain_verified:
+                    pending = self._chain_checks.get(endpoint.key)
+                    if pending is not None and pending[0] is client:
+                        check = pending[1]
+                    else:
+                        check = asyncio.ensure_future(self._check_chain(endpoint.key, client, genesis))
+                        check.add_done_callback(_consume_outcome)
+                        self._chain_checks[endpoint.key] = (client, check)
+            if seen is not None:
+                seen.append(client)
+            if check is None:
+                return client
             # Awaited outside the lock: a genesis read is a network round trip, and holding
             # the creation lock across it would serialise calls to every other endpoint.
             # Shielded, so one caller being cancelled does not cancel the check the
             # others are waiting on.
             await asyncio.shield(check)
-        return client
+            # The wait is a window: another call's transport fault may have discarded, and
+            # CLOSED, this client meanwhile. Returning it anyway ran the caller's op on a closed
+            # client outside this wrapper's bookkeeping. Take the endpoint's current client.
+            if self._clients.get(endpoint.key) is client:
+                return client
+        raise NetworkError(
+            f"ElectrumX client for {redacted_url(endpoint.url)} was discarded during each of 3 chain checks"
+        )
 
     async def _check_chain(self, key: str, client: ElectrumXClient, genesis: str) -> None:
         """Run the one chain check for *client*, and record it only if *client* is still the
@@ -507,8 +525,14 @@ class FailoverElectrumXClient:
             if pending is not None and pending[0] is client:
                 del self._chain_checks[key]
 
-    async def _discard(self, endpoint: Endpoint) -> None:
-        """Close and forget the client for *endpoint* after a transport failure."""
+    async def _discard(self, endpoint: Endpoint, used: ElectrumXClient | None = None) -> None:
+        """Close and forget the client for *endpoint* after a transport failure.
+
+        *used* is the client the failing call ran on. When another call has already replaced
+        it, the failure is that old client's and the replacement is left alone.
+        """
+        if used is not None and self._clients.get(endpoint.key) is not used:
+            return
         client = self._clients.pop(endpoint.key, None)
         self._chain_verified.discard(endpoint.key)
         self._chain_checks.pop(endpoint.key, None)
@@ -559,8 +583,11 @@ class FailoverElectrumXClient:
         refused = 0  # endpoints that answered this read with a reject code or reason (see _VerdictShaped)
         for endpoint in self._candidates():
             reached_op = False  # False while the failure can only have come from _client_for
+            # The client this call used, so a failure discards only that client: when another
+            # call has already replaced it, discarding "the endpoint" closed the REPLACEMENT.
+            seen: list[ElectrumXClient] = []
             try:
-                client = await self._client_for(endpoint)
+                client = await self._client_for(endpoint, seen)
                 reached_op = True
                 result = await op(client)
             except PolicyRejection:
@@ -589,7 +616,7 @@ class FailoverElectrumXClient:
                     continue
                 faulted = True
                 logger.warning("%s failed on %s (%s)", description, redacted_url(endpoint.url), type(exc).__name__)
-                await self._discard(endpoint)
+                await self._discard(endpoint, seen[-1] if seen else None)
                 if not retryable:
                     raise
                 continue

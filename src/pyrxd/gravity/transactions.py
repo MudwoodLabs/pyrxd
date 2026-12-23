@@ -21,6 +21,7 @@ from pyrxd.constants import SEQUENCE_LOCKTIME_ENABLED
 from pyrxd.fee_sizing import trial_size_with_slack
 from pyrxd.security.errors import ValidationError
 from pyrxd.security.secrets import PrivateKeyMaterial
+from pyrxd.security.types import is_strict_hex
 from pyrxd.spv.proof import SpvProof
 from pyrxd.transaction.transaction_output import TransactionOutput
 from pyrxd.transaction.transaction_preimage import _compute_hash_output_hashes as _general_hash_output_hashes
@@ -59,10 +60,8 @@ def _validate_txid(txid: str) -> None:
     """Raise ValidationError if txid is not a 64-char lowercase hex string."""
     if len(txid) != 64:
         raise ValidationError(f"funding_txid must be 64 hex chars (32 bytes); got {len(txid)} chars")
-    try:
-        bytes.fromhex(txid)
-    except ValueError as exc:
-        raise ValidationError(f"funding_txid is not valid hex: {exc}") from exc
+    if not is_strict_hex(txid):
+        raise ValidationError("funding_txid is not valid hex (hex digits only, no whitespace)")
 
 
 def _validate_fee_sats(fee_sats: int) -> None:

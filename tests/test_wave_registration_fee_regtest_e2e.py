@@ -90,11 +90,12 @@ from pyrxd.transaction.transaction import Transaction
 from pyrxd.transaction.transaction_input import TransactionInput
 from pyrxd.transaction.transaction_output import TransactionOutput
 from tests import rxindexer_oracle as oracle
+from tests._xdist_names import per_worker
 
 pytestmark = pytest.mark.integration
 
 #: DISTINCT from every other suite's container: ``_RegtestNode.start`` force-removes by name.
-_CONTAINER = "pyrxd-wave-fee-regtest-pytest"
+_CONTAINER = per_worker("pyrxd-wave-fee-regtest-pytest")
 
 _MIN_FEE_RATE = 10_000  # photons/byte: mainnet's floor, which this node enforces
 _FEE = 20_000_000  # flat reveal fee for the hand-assembled Photonic shape; checked per tx

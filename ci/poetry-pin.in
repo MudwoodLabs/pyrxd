@@ -13,9 +13,11 @@ cryptography>=50.0.2
 #             before use.
 # CI installs this pin, so it must not resolve to a flagged version.
 virtualenv>=21.15.5
-# Floor for the transitive filelock dep (Dependabot alerts #37, #45, #46, #55-#60):
+# Floor for the transitive filelock dep (Dependabot alerts #37, #45, #46, #55-#60, #75-#104):
 #   <=4.2.0  symlink, hard-link and directory-swap races in its lock files
 #            (GHSA-v4x8-3wr5-3wq8, GHSA-69hj-f68j-2879 and others), patched in 4.2.1.
+#   <4.3.0   a further 2026-12 cluster of lock-file races and Windows soft-lock recovery bugs
+#            (GHSA-fmp2-7mgr-gp5h, GHSA-jcf5-mpj4-xfg8 and others), patched in 4.3.0.
 # filelock 4.2.0+ requires Python >= 3.11, so no patched release installs on 3.10: the floor
 # applies from 3.11, and the 3.10 CI job keeps the newest filelock 3.10 can resolve.
-filelock>=4.2.1; python_version >= "3.11"
+filelock>=4.3.0; python_version >= "3.11"

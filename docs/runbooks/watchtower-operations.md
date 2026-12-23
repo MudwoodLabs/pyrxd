@@ -552,7 +552,7 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
   | `CRITICAL … UNACKNOWLEDGED for Ns` | The tower is alive and paging; nobody has ACK'd. | Check the primary channel, act on the swap, append the page's `ack:` line (`(umask 077; echo "<swap_id> <situation key>" >> $ACK_INBOX)`). |
   | `CRITICAL (blind) …` | The heartbeat carries no usable count (`-1` sentinel, missing key, or an unknown `schema_version`). | Fix the tower's wiring. Until then the escalation path is **not** protecting you — watch in-flight swaps by hand. |
   | `WARN … monitor is BLIND` | The heartbeat is stale/absent/future-dated. Sent **once** per episode. | Nothing new: the dead-man's-switch owns this alarm. The WARN doubles as proof this channel still works. |
-  | `INFO escalation cleared` | `unacked_critical` is back to zero. | Nothing. |
+  | `INFO escalation cleared` | `unacked_critical` is back to zero. | Nothing to ACK; the page does not mean anyone acknowledged the CRITICAL. If you did not act on it, check the tower's pages and the swap. |
 
 - **A silent escalation channel is not proof it works.** It is silent whenever the operator is
   keeping up. Smoke-test it deliberately: point a throwaway run at it with

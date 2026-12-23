@@ -45,6 +45,7 @@ from typing import Any
 import click
 
 from ..security.errors import ValidationError
+from ..security.types import is_strict_hex
 from .context import CliContext
 from .errors import UserError
 from .format import emit, sanitize_terminal
@@ -205,10 +206,9 @@ def parse_eth_key(text: str) -> Any:
     raw = text.strip().removeprefix("0x").removeprefix("0X")
     if len(raw) != 64:
         raise ValidationError("the ETH key must be 32 bytes written as 64 hex characters")
-    try:
-        key = bytes.fromhex(raw)
-    except ValueError:
-        raise ValidationError("the ETH key is not hex") from None
+    if not is_strict_hex(raw):  # fromhex skips whitespace: 64 chars could be < 32 bytes
+        raise ValidationError("the ETH key is not hex")
+    key = bytes.fromhex(raw)
     try:
         return PrivateKeyMaterial(key)
     except Exception:

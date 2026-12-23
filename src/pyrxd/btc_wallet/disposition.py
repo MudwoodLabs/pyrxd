@@ -24,14 +24,15 @@ anything, and in this PR nothing in the coordinator calls it yet.
   signatures both verify read :attr:`BtcDispositionKind.UNKNOWN`. A claim witness that does not
   verify beside a verified refund does not hold the refund off (anyone who knows ``p`` can write
   one over our refund's txid); it is still reported in ``claims_seen``.
-* **Burial decides.** A spender changes nothing until it is ``burial_blocks`` deep at the depth a
-  quorum of sources vouches for (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`), with
-  at least ``quorum`` sources answering the depth and every source that places it in a block placing
+* **Burial decides.** A spender changes nothing until it is ``burial_blocks`` deep at the depth
+  vouched for by ``max(quorum, n // 2 + 1)`` of the ``n`` sources, the quorum and a majority
+  (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`), with at least that many sources
+  answering the depth and placing it in a block, and every source that places it in a block placing
   it in the SAME block. Below that a claim is
   :attr:`BtcDispositionKind.CLAIM_SEEN` and a refund :attr:`BtcDispositionKind.REFUND_PENDING`: the
   claim leaf has no timelock and the refund signals BIP125, so an unburied refund can still be
   replaced by a claim, and either can be reorged out. One source that over-reports cannot raise
-  that depth, and one that under-reports cannot hold it down while a quorum of others answers (it
+  that depth, and one that under-reports cannot hold it down while that many others answer (it
   was the minimum until register R13). One source that places the spender in another block still
   holds every terminal answer back.
 * **Unspent** needs ``quorum`` sources saying so and none naming a spender that passes the checks:
@@ -64,6 +65,7 @@ from typing import Any
 from ..network.quorum_depth import depth_vouched_by_quorum
 from ..network.source_identity import require_distinct_sources
 from ..security.errors import ValidationError
+from ..security.types import BlockHeight
 from . import taproot as t
 
 __all__ = [
@@ -102,11 +104,14 @@ class BtcSpender:
     """One transaction some source names as spending the outpoint, checked and classified.
 
     ``verified``: its leaf signature verifies over the bytes served (always, for a refund).
-    ``confirmations`` is the depth a quorum of the sources that answered vouches for
-    (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`), or ``None`` when fewer than the
-    quorum did; ``deepest`` is the MAXIMUM any source answered (``None`` when none did), so
-    a caller can tell "mined, depth below quorum" from "no source has it mined". ``block`` is ``(height, block hash)`` when every source that places the
-    transaction in a block agrees on it and at least the quorum do, else ``None``. ``contested``:
+    ``confirmations`` is the depth ``depth_needed`` sources vouch for, the deepest that at least that
+    many report (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum`), or ``None`` when fewer
+    answered; ``depth_needed`` is ``max(quorum, n // 2 + 1)`` of the ``depth_asked`` = n sources given to
+    the read, and ``depth_answers`` how many answered. ``deepest`` is the MAXIMUM any source answered
+    (``None`` when none did): one source's word, to report and never to act on as a depth.
+    ``depths_said`` is every answer as ``(source key, depth)``, for the same use. ``block`` is
+    ``(height, block hash)`` when every source that places the transaction in a block agrees on it and
+    at least ``depth_needed`` do, else ``None``. ``contested``:
     sources served this txid with witnesses that classify differently; ``raw`` is then a claim's
     bytes when any was served, so ``p`` can be read from it."""
 
@@ -122,6 +127,24 @@ class BtcSpender:
     #: On a verified refund: a claim witness (unverified, carrying p) that a source served for the
     #: same txid. Reported through :attr:`BtcCounterDisposition.claims_seen`.
     claim_raw: bytes | None = None
+    depth_answers: int = 0
+    depth_asked: int = 0
+    depth_needed: int = 0
+    depths_said: tuple[tuple[str, int], ...] = ()
+
+    def depth_said(self, burial_blocks: int) -> str:
+        """The depth against *burial_blocks*, in words; when there is none, why."""
+        if self.confirmations is None:
+            return (
+                f"only {self.depth_answers} of {self.depth_asked} source(s) answered its depth, and a depth needs "
+                f"{self.depth_needed}"
+            )
+        if self.confirmations >= burial_blocks and self.block is None:
+            return (
+                f"{self.confirmations} deep, burial {burial_blocks}, but no block that {self.depth_needed} of "
+                f"{self.depth_asked} source(s) place it in, with none placing it in another"
+            )
+        return f"{self.confirmations} of {burial_blocks}"
 
     def __repr__(self) -> str:  # the raw bytes are long; a claim's carry p, which is public but noisy
         return (
@@ -323,7 +346,8 @@ async def _settle(readers: Sequence[Any], method: str, *args: Any) -> list[Any]:
 
 
 def _depth_or_none(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    """One source's depth; ``None`` (no answer) unless it is an int a block height could be."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= BlockHeight.MAX:
         return None
     return int(value)
 
@@ -386,7 +410,8 @@ async def read_btc_counter_disposition(
     Each reader needs ``outpoint_spender(txid, vout) -> bytes | None`` (``None`` only for "unspent",
     raising when it cannot tell), ``confirmations(txid) -> int`` and ``tx_block(txid) -> (height,
     hash) | None``. Readers are counted one per source (:func:`require_distinct_sources`), and
-    *quorum* of them must answer each read a decision rests on. Never raises for an unreadable chain:
+    *quorum* of them must answer each read a decision rests on, and a spender's depth and block need
+    the quorum and a majority of the readers, ``max(quorum, n // 2 + 1)``. Never raises for an unreadable chain:
     that is :attr:`BtcDispositionKind.UNKNOWN` with the reason."""
     readers = list(readers)
     if not readers:
@@ -403,6 +428,12 @@ async def read_btc_counter_disposition(
     keys = tuple(_key(r) for r in readers)
     # A quorum of one lets any one source decide, however many are asked (review of part 2, F1).
     single = len(readers) == 1 or quorum < 2
+    # A depth, and the block that places it, must be vouched for by the quorum AND a majority of the
+    # configured sources, as MultiSourceBtcFundingReader.confirmations requires (release review B-1
+    # residual): with the quorum alone, `quorum` colluders of a larger panel set the depth against an
+    # answering honest majority (2 of 5 reporting 100 buried a refund three others saw 1 deep). On a
+    # 3-source, quorum-2 panel the two rules agree.
+    vouch = max(quorum, len(readers) // 2 + 1)
     op = locator.funding_outpoint
 
     failed: dict[str, str] = {}
@@ -477,15 +508,18 @@ async def read_btc_counter_disposition(
             raw, path, verified = entry.served[0]
         depths = await _settle(readers, "confirmations", txid)
         blocks = await _settle(readers, "tx_block", txid)
-        good_depths = [
-            d for d in (_depth_or_none(x) for x in depths if not isinstance(x, BaseException)) if d is not None
-        ]
-        confirmations = depth_vouched_by_quorum(good_depths, quorum) if len(good_depths) >= quorum else None
+        depths_said = tuple(
+            (key, d)
+            for key, x in zip(keys, depths, strict=True)
+            if not isinstance(x, BaseException) and (d := _depth_or_none(x)) is not None
+        )
+        good_depths = [d for _key_, d in depths_said]
+        confirmations = depth_vouched_by_quorum(good_depths, vouch) if len(good_depths) >= vouch else None
         placed = [_block_or_none(b) for b in blocks if not isinstance(b, BaseException)]
         in_blocks = {b for b in placed if isinstance(b, tuple)}
         block = (
             next(iter(in_blocks))
-            if len(in_blocks) == 1 and sum(isinstance(b, tuple) for b in placed) >= quorum
+            if len(in_blocks) == 1 and sum(isinstance(b, tuple) for b in placed) >= vouch
             else None
         )
         spenders.append(
@@ -500,6 +534,10 @@ async def read_btc_counter_disposition(
                 deepest=max(good_depths) if good_depths else None,
                 contested=contested,
                 claim_raw=claim_raw,
+                depth_answers=len(good_depths),
+                depth_asked=len(readers),
+                depth_needed=vouch,
+                depths_said=depths_said,
             )
         )
     spenders.sort(key=lambda s: (s.path.value, s.txid))
@@ -549,7 +587,7 @@ async def read_btc_counter_disposition(
     claims_seen = [s for s in spenders if s.path is SpendPath.CLAIM]
     if claims_seen:
         c = claims_seen[0]
-        why = "its signature cannot be verified here" if not c.verified else f"{c.confirmations} of {burial_blocks}"
+        why = "its signature cannot be verified here" if not c.verified else c.depth_said(burial_blocks)
         return answer(
             BtcDispositionKind.CLAIM_SEEN,
             f"tx {c.txid} claims the outpoint (its witness opens H) and is not terminal ({why})",
@@ -558,6 +596,6 @@ async def read_btc_counter_disposition(
     refund = spenders[0]
     return answer(
         BtcDispositionKind.REFUND_PENDING,
-        f"tx {refund.txid} refunds the outpoint and is not yet buried ({refund.confirmations} of {burial_blocks})",
+        f"tx {refund.txid} refunds the outpoint and is not yet buried ({refund.depth_said(burial_blocks)})",
         **common,
     )

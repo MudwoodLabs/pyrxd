@@ -1424,3 +1424,123 @@ class TestAudit20260529Fixes:
 
         with pytest.raises(ValidationError, match="non-canonical"):
             witness_read_varint(bytes([0xFE, 0x01, 0x00, 0x00, 0x00]), 0)  # 0xFE encodes 1
+
+
+# --------------------------------------------------------------------------- malformed input: error types and padding
+
+# A well-formed legacy tx: one input, one P2PKH output paying 0x77*20 (the
+# hash TestSpvProofBuilder's params commit to), 1000 sats.
+_LEGACY_TX = bytes.fromhex(
+    "01000000"
+    "01"
+    + "11" * 32
+    + "00000000"
+    + "00"
+    + "ffffffff"
+    + "01"
+    + "e803000000000000"
+    + "19"
+    + "76a914"
+    + "77" * 20
+    + "88ac"
+    + "00000000"
+)
+# The same tx in segwit encoding with one empty witness stack.
+_SEGWIT_TX = _LEGACY_TX[:4] + b"\x00\x01" + _LEGACY_TX[4:-4] + b"\x01\x00" + _LEGACY_TX[-4:]
+
+
+class TestMalformedInputErrorTypes:
+    """Each public SPV entry point raises its documented error class on
+    malformed input, and a segwit tx padded after its locktime is refused."""
+
+    def _builder(self) -> SpvProofBuilder:
+        return SpvProofBuilder(
+            CovenantParams(
+                btc_receive_hash=b"\x77" * 20,
+                btc_receive_type=P2PKH,
+                btc_satoshis=1000,
+                chain_anchor=bytes.fromhex(BLOCK_840000)[4:36],
+                anchor_height=839999,
+                merkle_depth=1,
+            )
+        )
+
+    def _build(self, raw_tx_hex: str, txid_be: str | None = None) -> None:
+        if txid_be is None:
+            txid_be = hash256(_LEGACY_TX)[::-1].hex()
+        self._builder().build(
+            txid_be=txid_be,
+            raw_tx_hex=raw_tx_hex,
+            headers_hex=[BLOCK_840000],
+            merkle_be=["ff" * 32],
+            pos=1,
+            output_offset=4,
+        )
+
+    # strip_witness: trailing bytes ------------------------------------------
+
+    @pytest.mark.parametrize("padding", [b"\x00", b"\xde\xad\xbe\xef"])
+    def test_strip_witness_refuses_bytes_after_segwit_locktime(self, padding: bytes) -> None:
+        with pytest.raises(ValidationError, match="trailing bytes"):
+            strip_witness(_SEGWIT_TX + padding)
+
+    def test_strip_witness_unpadded_segwit_still_strips(self) -> None:
+        assert strip_witness(_SEGWIT_TX) == _LEGACY_TX
+
+    def test_padded_legacy_tx_keeps_its_padding(self) -> None:
+        """The legacy path is not parsed: padding stays in the bytes, so the
+        hash no longer matches the genuine txid. Neither path hands a padded tx
+        the genuine txid."""
+        padded = _LEGACY_TX + b"\x00"
+        assert strip_witness(padded) == padded
+        assert hash256(strip_witness(padded)) != hash256(_LEGACY_TX)
+
+    # SpvProofBuilder.build: malformed raw tx / txid ---------------------------
+
+    @pytest.mark.parametrize(
+        "raw_tx_hex",
+        [
+            "zz" * 80,  # not hex
+            "abc",  # odd length
+            (_SEGWIT_TX + b"\x00").hex(),  # padded segwit
+            (_SEGWIT_TX[:5] + b"\x02" + _SEGWIT_TX[6:]).hex(),  # bad segwit flag
+            "00" * 5,  # too short for strip_witness
+        ],
+    )
+    def test_build_raises_spv_error_on_malformed_raw_tx(self, raw_tx_hex: str) -> None:
+        with pytest.raises(SpvVerificationError, match="raw_tx is malformed"):
+            self._build(raw_tx_hex)
+
+    @pytest.mark.parametrize("txid_be", ["zz" * 32, "ab" * 31, " " + "ab" * 31 + " "])
+    def test_build_raises_spv_error_on_malformed_txid(self, txid_be: str) -> None:
+        with pytest.raises(SpvVerificationError, match="txid is malformed"):
+            self._build(_LEGACY_TX.hex(), txid_be=txid_be)
+
+    @pytest.mark.parametrize("raw_tx", [_LEGACY_TX, _SEGWIT_TX])
+    def test_build_well_formed_tx_reaches_the_merkle_check(self, raw_tx: bytes) -> None:
+        """Honest path: a well-formed tx (either encoding) with its genuine txid
+        passes step 1 and the txid check, and fails only later, on the bogus
+        branch's root."""
+        with pytest.raises(SpvVerificationError, match="root") as ei:
+            self._build(raw_tx.hex())
+        assert "malformed" not in str(ei.value)
+
+    # verify_tx_in_block: malformed txid ---------------------------------------
+
+    def _verify(self, txid_be_hex: str) -> None:
+        verify_tx_in_block(
+            raw_tx=_LEGACY_TX,
+            txid_be_hex=txid_be_hex,
+            branch=build_branch(["ff" * 32], 1),
+            pos=1,
+            header=bytes.fromhex(BLOCK_840000),
+        )
+
+    @pytest.mark.parametrize("txid_be", ["zz" * 32, "ab" * 31, " " + "ab" * 31 + " ", "ab" * 33])
+    def test_verify_tx_in_block_raises_validation_error_on_malformed_txid(self, txid_be: str) -> None:
+        with pytest.raises(ValidationError, match="txid_be_hex"):
+            self._verify(txid_be)
+
+    def test_verify_tx_in_block_well_formed_txid_reaches_the_root_check(self) -> None:
+        with pytest.raises(SpvVerificationError, match="Merkle root mismatch"):
+            self._verify(hash256(_LEGACY_TX)[::-1].hex())

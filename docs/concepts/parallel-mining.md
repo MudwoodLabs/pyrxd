@@ -171,7 +171,7 @@ point, not a spec — benchmark your own with `pyrxd glyph dmint-estimate`.
 
 Measured against the canonical pyrxd PXD mint at txid
 `c9fdcd3488f3e396bec3ce0b766bb8070963e7e75bb513b8820b6663e469e530`
-(2026-05-11), on a 32-core i9-14900K:
+(2026-05-11), on a 32-core desktop CPU:
 
 - ~28 Mh/s aggregate
 - ~900 Kh/s per core
@@ -319,7 +319,7 @@ pyrxd glyph claim-dmint ... --miner-cmd ./sha256d-grind
 
 It computes the same rule as `verify_sha256d_solution`, compresses the
 64-byte preimage once per request instead of once per attempt, and uses the x86
-SHA extensions where the CPU has them. Measured on the i9-14900K named under
+SHA extensions where the CPU has them. Measured on the 32-core machine named under
 [Performance](#performance) (2026-09-23, three runs each): 313–318 M hash/s on
 32 threads against the bundled miner's 25.3–25.7 M hash/s on 32 workers, and
 12.6–12.7 against 1.5–1.7 M hash/s on one. Like any external miner, every nonce

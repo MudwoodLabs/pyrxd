@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import pytest
 
+from pyrxd.constants import REF_OPERAND_OPCODES
 from pyrxd.keys import PrivateKey
-from pyrxd.script.script import Script
+from pyrxd.script.script import Script, ScriptMalformedError
 from pyrxd.script.type import P2PKH, BareMultisig, RPuzzle
 from pyrxd.security.errors import RxdSdkError, UnsupportedScriptError, ValidationError
 
@@ -110,3 +111,56 @@ def test_rpuzzle_valid_types():
     for ptype in ["raw", "SHA1", "SHA256", "HASH256", "RIPEMD160", "HASH160"]:
         rp = RPuzzle(puzzle_type=ptype)
         assert rp.type == ptype
+
+
+# ── from_asm / to_asm round trip ──────────────────────────────────────────────
+
+_REF36 = bytes(range(36))
+
+
+@pytest.mark.parametrize("op", sorted(REF_OPERAND_OPCODES))
+def test_from_asm_reads_the_ref_operand_to_asm_writes(op):
+    """to_asm writes a ref opcode as "<OP_NAME> <72 hex chars>" (its bare
+    36-byte operand). from_asm must read that back to the same bytes, not as
+    an opcode followed by a separate 36-byte push."""
+    script = Script(bytes([op]) + _REF36 + bytes.fromhex("7576a914" + "cc" * 20 + "88ac"))
+    asm = script.to_asm()
+    assert asm.split()[1] == _REF36.hex()
+    back = Script.from_asm(asm)
+    assert back.hex() == script.hex()
+    assert back.to_asm() == asm
+
+
+@pytest.mark.parametrize(
+    "operand",
+    [
+        "",  # nothing follows the opcode
+        "ab" * 35,  # one byte short
+        "ab" * 37,  # one byte long
+        "zz" * 36,  # not hex
+        "AB" * 36,  # not the lowercase hex to_asm writes
+        "OP_DUP",  # an opcode where the operand belongs
+    ],
+)
+def test_from_asm_refuses_a_malformed_ref_operand(operand):
+    asm = f"OP_PUSHINPUTREF {operand}".strip()
+    with pytest.raises(ScriptMalformedError, match="36-byte operand"):
+        Script.from_asm(asm)
+
+
+def test_from_asm_of_the_empty_string_is_the_empty_script():
+    """The empty script disassembles to "" and must read back as empty, not
+    as a lone OP_0."""
+    assert Script(b"").to_asm() == ""
+    assert Script.from_asm("").hex() == ""
+
+
+@pytest.mark.parametrize("script_hex", ["4c0051", "4d000051", "4e0000000051", "514c00", "514c0052"])
+def test_from_asm_keeps_an_empty_push_to_asm_writes_as_an_empty_token(script_hex):
+    """to_asm renders a non-minimal empty push as an empty token ("4c0051" is
+    " OP_1"). Reading it back must keep that stack item (as OP_0, its minimal
+    form), not drop it: the empty-string case above is the whole string only."""
+    asm = Script(script_hex).to_asm()
+    expected = Script(script_hex.replace("4e00000000", "00").replace("4d0000", "00").replace("4c00", "00"))
+    assert Script.from_asm(asm).hex() == expected.hex()
+    assert len(Script.from_asm(asm).chunks) == len(Script(script_hex).chunks)

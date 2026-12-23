@@ -348,7 +348,7 @@ async def test_one_source_over_reporting_depth_does_not_bury_the_refund():
     swap.chain.add(swap.refund_tx())  # in the mempool
     swap.sources[0].depth_bonus = 50
     coord = swap.coordinator(pin=True)
-    with pytest.raises(NetworkError, match="not at the depth a quorum vouches for"):
+    with pytest.raises(NetworkError, match="not at the depth a majority vouches for"):
         await coord.reconcile_covenant()
     assert coord.record.state is SwapState.NEGOTIATED and coord.persisted == []
 
@@ -373,7 +373,7 @@ async def test_with_two_sources_an_under_reporter_holds_the_record_loudly():
     swap.sources[1].depth_bonus = -1000
     coord = swap.coordinator(pin=True)
     for step in (coord.reconcile_covenant, coord.maker_refund_covenant):
-        with pytest.raises(NetworkError, match="buried at some sources but not at the depth a quorum vouches for"):
+        with pytest.raises(NetworkError, match="buried at some sources but not at the depth a majority vouches for"):
             await step()
     assert coord.record.state is SwapState.NEGOTIATED and coord.persisted == [] and _broadcasts(swap) == 0
 
@@ -448,6 +448,21 @@ async def test_an_unknown_read_with_an_echo_mismatch_does_not_say_the_refund_was
         await coord.maker_refund_covenant()
     assert not isinstance(info.value, NetworkError)
     assert len(primary.broadcasts) == 1 and info.value.raw == primary.broadcasts[0]
+
+
+async def test_a_mismatched_maker_refund_is_recorded_like_the_other_refunds():
+    """Release panel lane 2: the stall and mutual refunds record a mismatched refund's own txid as
+    `asset_refund_txid`; the maker's covenant refund recorded nothing. It now records the txid of
+    the bytes it sent, and persists it before raising."""
+    swap = _Swap()
+    primary = _EchoLiar(swap.chain, "https://rxd0.example-0.org")
+    coord = swap.coordinator(pin=True, leg=swap.leg(sources=[primary, *swap.sources[1:]]))
+    with pytest.raises(RadiantEchoMismatch) as info:
+        await coord.maker_refund_covenant()
+    sent = str(info.value.local_txid).lower()
+    assert coord.record.asset_refund_txid == sent
+    assert coord.persisted[-1].asset_refund_txid == sent
+    assert coord.record.state is SwapState.NEGOTIATED
 
 
 async def test_HONEST_an_unknown_read_with_a_transport_failure_still_says_not_sent():
@@ -729,7 +744,7 @@ async def test_one_operator_with_two_hosts_cannot_bury_a_mempool_refund(monkeypa
     liars = [FakeRadiantSource(swap.chain, f"https://a{i}.evil-op.org", depth_bonus=100) for i in (1, 2)]
     coord = swap.coordinator(pin=True, leg=swap.leg(sources=[*swap.sources, *liars]))
     monkeypatch.setattr(sc, "_leg_is_value_bearing", lambda leg: True)
-    with pytest.raises(NetworkError, match="not at the depth a quorum vouches for"):
+    with pytest.raises(NetworkError, match="not at the depth a majority vouches for"):
         await coord.reconcile_covenant()
     assert coord.record.state is SwapState.NEGOTIATED and coord.persisted == []
 
@@ -742,7 +757,7 @@ async def test_unidentified_sources_cannot_vouch_for_a_burial(monkeypatch):
         liar.source_key = "unlabelled"
     coord = swap.coordinator(pin=True, leg=swap.leg(sources=[*swap.sources, *liars]))
     monkeypatch.setattr(sc, "_leg_is_value_bearing", lambda leg: True)
-    with pytest.raises(NetworkError, match="not at the depth a quorum vouches for"):
+    with pytest.raises(NetworkError, match="not at the depth a majority vouches for"):
         await coord.reconcile_covenant()
     assert coord.record.state is SwapState.NEGOTIATED and coord.persisted == []
 
@@ -774,7 +789,7 @@ async def test_with_fewer_than_two_operators_the_least_depth_of_every_source_cou
     unlabelled = FakeRadiantSource(swap.chain, "https://u.example-u.org", depth_bonus=-1000)
     unlabelled.source_key = "unlabelled"
     coord = swap.coordinator(pin=True, leg=swap.leg(sources=[*swap.sources, unlabelled], min_confirmations=3))
-    with pytest.raises(NetworkError, match="not at the depth a quorum vouches for"):
+    with pytest.raises(NetworkError, match="not at the depth a majority vouches for"):
         await coord.reconcile_covenant()
     assert coord.record.state is SwapState.NEGOTIATED and coord.persisted == []
     # The honest pair: the same identified source alone ends the record.

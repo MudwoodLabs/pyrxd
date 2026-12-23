@@ -416,6 +416,17 @@ def test_net_position_sums_filled_and_open_exact_ints() -> None:
     assert totals["rxd"]["given"] == 1000  # not 6000
 
 
+def test_net_position_labels_an_nft_as_an_nft() -> None:
+    """An NFT position used to be keyed ``ft:<txid>:<vout>``, as if it were fungible."""
+    rxd_for_nft = TrackedOffer(
+        Txid("55" * 32), 0, SwapTerms(give=Asset("rxd", 1000), receive=Asset("nft", 546, _REF_R))
+    )
+    ft_for_rxd = TrackedOffer(Txid("66" * 32), 0, SwapTerms(give=Asset("ft", 200, _REF_G), receive=Asset("rxd", 900)))
+    totals = net_position([rxd_for_nft, ft_for_rxd], [OfferStatus.FILLED, OfferStatus.FILLED])
+    assert set(totals) == {"rxd", f"nft:{_REF_R.txid}:{_REF_R.vout}", f"ft:{_REF_G.txid}:{_REF_G.vout}"}
+    assert totals[f"nft:{_REF_R.txid}:{_REF_R.vout}"] == {"given": 0, "received": 546, "exposed": 0}
+
+
 def test_net_position_rejects_mismatched_lengths() -> None:
     offer = TrackedOffer(Txid("11" * 32), 0, SwapTerms(give=Asset("rxd", 1000), receive=Asset("rxd", 600)))
     with pytest.raises(ValidationError, match="same Length"):

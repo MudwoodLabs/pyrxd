@@ -105,7 +105,7 @@ async def resolve_ref(self, genesis_ref: bytes) -> ResolvedRef | None:
 
 **The byte-order subtlety (the part that costs an hour if you guess).** `GlyphRef` keeps the txid in
 **display** order in `.txid` and reverses it to **internal** order in `.to_bytes()`
-(`src/pyrxd/glyph/types.py:45` — `bytes.fromhex(self.txid)[::-1] + struct.pack("<I", self.vout)`):
+(`src/pyrxd/glyph/types.py:49` — `bytes.fromhex(self.txid)[::-1] + struct.pack("<I", self.vout)`):
 
 - **URL key** (`/tokens/{ref}`): `ref.txid` (display order) + 4-byte little-endian vout, hex.
 - **Response identifier** that you bind against: `bytes(genesis_ref).hex()` = **internal**-order

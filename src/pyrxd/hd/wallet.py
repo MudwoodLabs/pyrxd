@@ -184,6 +184,44 @@ def _validate_coin_type(value: object, *, source: str) -> int:
     return value
 
 
+def _validate_account(value: object, *, source: str) -> int:
+    """Validate a BIP44 account number: a non-bool int in ``[0, 2**31)``.
+
+    The account is appended as a hardened step, ``/{account}'``. ``-1'`` parses to the
+    UNhardened index ``0x7FFFFFFF`` and ``2**31'`` overflows the index, so either would
+    derive keys no other wallet reproduces. Same rule as :func:`_validate_coin_type`.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{source} account must be a non-bool int (got {type(value).__name__})")
+    if not 0 <= value < 2**31:
+        raise ValidationError(f"{source} account {value} out of BIP44 hardened range [0, 2**31)")
+    return value
+
+
+def _out_of_range_account_message(path: Path, account: int, coin_type: int) -> str:
+    """Say what an earlier pyrxd derived for a saved out-of-range *account*, and how to reach it.
+
+    Before the account range was enforced, ``HdWallet`` formatted the account into the hardened
+    step ``/{account}'`` and BIP32 parsing added ``2**31`` to it. For ``-2**31 <= account < 0``
+    that is the UNhardened index ``2**31 + account`` (``-1`` became ``2147483647``), a real
+    derivation that may hold funds. Any other out-of-range value made every derivation raise,
+    so no key was ever derived from it. HdWallet cannot express an unhardened account, so the
+    recovery is a direct BIP32 derivation.
+    """
+    head = f"Wallet file at {path} records account {account}, outside BIP44's hardened range [0, 2**31). "
+    if -(2**31) <= account < 0:
+        index = 2**31 + account
+        return (
+            head + f"Earlier pyrxd accepted it and derived this wallet's keys at the UNHARDENED "
+            f"account index {index}: m/44'/{coin_type}'/{index}/<change>/<index> (not /{account}'). "
+            "HdWallet no longer derives there. To move those funds, derive each key directly with "
+            f"pyrxd.hd.bip32.ckd(master_xprv_from_seed(seed_from_mnemonic(mnemonic, passphrase=...)), "
+            f"\"m/44'/{coin_type}'/{index}/<change>/<index>\").private_key() and sweep them to a "
+            "wallet made with a valid account."
+        )
+    return head + "Earlier pyrxd raised on every derivation from this account, so no key was derived from it."
+
+
 def _resolve_coin_type(coin_type: int | None) -> tuple[str, int]:
     """Resolve a coin_type kwarg to (path_without_account, coin_type).
 
@@ -327,6 +365,22 @@ def raise_if_reads_failed(triples: object, shortfall: str) -> None:
         )
 
 
+def refuse_unbounded_scan(client: object, change: int, index: int, *, gap_limit: int = _GAP_LIMIT) -> None:
+    """Raise :class:`NetworkError` once a gap-limit scan has reached :data:`_MAX_SCAN_ADDRESSES_PER_CHAIN`.
+
+    Shared by :meth:`HdWallet._scan_chain` and the watch-only scan in
+    :mod:`pyrxd.agent.discover`, so both stop at the same depth with the same message (#772).
+    The cap is read from this module at call time.
+    """
+    if index >= _MAX_SCAN_ADDRESSES_PER_CHAIN:
+        raise NetworkError(
+            f"{_server_name(client)} reported history for {_MAX_SCAN_ADDRESSES_PER_CHAIN:,} "
+            f"{'change' if change else 'receive'} addresses without the {gap_limit}-address "
+            "unused gap that ends a wallet scan; refusing to keep deriving. A server that "
+            "claims history everywhere is misbehaving: use a different ElectrumX endpoint."
+        )
+
+
 @dataclass
 class AddressRecord:
     address: str
@@ -383,6 +437,7 @@ class HdWallet:
             that point on, any write to ``_coin_type`` raises.
         """
         _validate_coin_type(self._coin_type, source="HdWallet constructor")
+        _validate_account(self.account, source="HdWallet constructor")
         # Seal the field. Other dataclass attributes (external_tip,
         # internal_tip, addresses) remain mutable — gap scanning and
         # next_receive_address need to update them. Only _coin_type
@@ -727,6 +782,8 @@ class HdWallet:
             # load without complaint and silently route the wallet to the wrong
             # path. The persisted value must pass the same gate as a fresh kwarg.
             persisted_coin_type = _validate_coin_type(data["coin_type"], source=f"wallet file at {path}")
+            if not 0 <= account < 2**31:
+                raise ValidationError(_out_of_range_account_message(path, account, persisted_coin_type))
             if coin_type is not None and coin_type != persisted_coin_type:
                 raise ValidationError(
                     f"Wallet file at {path} was saved at coin type {persisted_coin_type} "
@@ -821,12 +878,21 @@ class HdWallet:
         fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=f".{path.name}.", suffix=".tmp")
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, blob)
+            # os.write may write fewer bytes than asked (a filling disk, a signal); the return
+            # value used to be ignored, so a short write was renamed over the good wallet file.
+            view = memoryview(blob)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("os.write wrote no bytes while saving the wallet file")
+                view = view[written:]
             os.fsync(fd)
-            os.close(fd)
-            fd = -1
+            fd, to_close = -1, fd  # cleared first: an interrupt must not close a reused fd number
+            os.close(to_close)
             os.replace(tmp_path, path)
-        except Exception:
+        except BaseException:
+            # BaseException, not Exception: a Ctrl-C or SystemExit between mkstemp and the
+            # rename must not leave a partial temp file holding wallet ciphertext beside it.
             if fd != -1:
                 try:
                     os.close(fd)
@@ -839,6 +905,7 @@ class HdWallet:
                 # Best-effort cleanup; original exception is re-raised below.
                 pass
             raise
+        _fsync_dir(parent)
 
     # ------------------------------------------------------------------
     # Address derivation
@@ -899,13 +966,7 @@ class HdWallet:
         # caching keeps that O(1) HMAC per index instead of a full master walk each call).
         account_xprv = self._xprv
         while consecutive_unused < _GAP_LIMIT:
-            if index >= _MAX_SCAN_ADDRESSES_PER_CHAIN:
-                raise NetworkError(
-                    f"{_server_name(client)} reported history for {_MAX_SCAN_ADDRESSES_PER_CHAIN:,} "
-                    f"{'change' if change else 'receive'} addresses without the {_GAP_LIMIT}-address "
-                    "unused gap that ends a wallet scan; refusing to keep deriving. A server that "
-                    "claims history everywhere is misbehaving: use a different ElectrumX endpoint."
-                )
+            refuse_unbounded_scan(client, change, index)
             # Fetch one address at a time — correct BIP44 gap-limit semantics.
             addr = self._derive_address(change, index, account_xprv)
             pkey = self._path_key(change, index)
@@ -1282,10 +1343,26 @@ class HdWallet:
         tx_input.source_transaction = _SrcTx()
         return tx_input
 
-    async def collect_spendable(self, client: ElectrumXClient, *, strict: bool = True) -> Spendable:
+    async def collect_spendable(
+        self, client: ElectrumXClient, *, strict: bool = True, include_tokens: bool = False
+    ) -> Spendable:
         """Return ``(utxo, address, privkey)`` triples for every UTXO across known addresses.
 
         Address→key mapping is preserved so signing works correctly per UTXO.
+
+        By default it reads each address's P2PKH script hash only, and a Radiant ElectrumX
+        lists a Glyph token output there NOT AT ALL: it lists it under the token script's
+        hash with its refs zeroed (:func:`~pyrxd.network.electrumx.script_hash_for_output`,
+        measured against both public mainnet servers on 2026-09-29). So the default result
+        is the wallet's plain outputs, which is what a plain-RXD spend wants.
+        ``include_tokens=True`` also reads every used address's owned token script hashes
+        (:func:`~pyrxd.glyph.scanner.owned_token_script_hashes`, the ones ``glyph list``
+        reads) and adds what they list. It is for a caller looking for a token to spend:
+        without it ``transfer-nft`` and ``transfer-ft`` reported a token ``glyph list`` had
+        just shown as "not held by this wallet". A caller that takes both kinds from the
+        result must still check each output's on-chain script before spending it as one
+        kind or the other (:func:`pyrxd.glyph.transfer.find_plain_rxd_utxo` does), because
+        the listing is the server's word.
 
         Runs the gap-limit scan (:meth:`refresh`) first, every call. An address is
         read here only once it is marked ``used``, only the scan marks it, and the
@@ -1321,12 +1398,25 @@ class HdWallet:
 
         # Fan out one get_utxos call per used address; preserve the
         # address (and therefore the key derivation path) per result.
-        results = await self._read_per_address(
-            used,
-            lambda address: client.get_utxos(script_hash_for_address(address)),
-            what="collect_spendable",
-            strict=strict,
-        )
+        if include_tokens:
+            # Lazy, as in _has_token_history: pyrxd.glyph is a heavier import than this module.
+            from ..glyph.scanner import owned_token_script_hashes
+            from ..security.types import Hex20
+
+            async def _read(address: str) -> list[UtxoRecord]:
+                # One address's reads succeed or fail together, so a failed token read marks
+                # the whole address unread rather than leaving its tokens silently out.
+                utxos = list(await client.get_utxos(script_hash_for_address(address)))
+                for script_hash in owned_token_script_hashes(Hex20(address_to_public_key_hash(address))):
+                    utxos.extend(await client.get_utxos(script_hash))
+                return utxos
+
+        else:
+
+            async def _read(address: str) -> list[UtxoRecord]:
+                return await client.get_utxos(script_hash_for_address(address))
+
+        results = await self._read_per_address(used, _read, what="collect_spendable", strict=strict)
 
         # Bind the account xprv once for the whole collection (avoid re-deriving the master per
         # used address — see _scan_chain).
@@ -1652,3 +1742,21 @@ def _derive_enc_key(seed: bytes, salt: bytes) -> bytes:
         maxmem=128 * 1024 * 1024,
         dklen=32,
     )
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Flush the directory entry after the rename, so the new wallet file's name survives a crash.
+
+    Best-effort, as in :func:`pyrxd.cli.glyph_timelock_cmds._fsync_dir`: the file's bytes are
+    already flushed, and some hosts (Windows, some network filesystems) cannot fsync a directory.
+    """
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)

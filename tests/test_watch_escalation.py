@@ -761,3 +761,354 @@ async def test_ack_then_escalation_to_a_different_intent_re_arms_the_count(tmp_p
     verdict = await monitor.check(now=tower_clock["ts"])
     assert verdict.escalated is True
     assert escalation_channel.severities == [Severity.CRITICAL]
+
+
+# --- a CRITICAL that opens after the escalation, while the count never returns to zero ---------
+
+
+def write_counted_beat(path: Path, *, ts: float, unacked: int, opened: int | None) -> None:
+    """A current-schema beat with the tower's `critical_opened` counter (`None` omits it: an older tower)."""
+    data: dict = {"schema_version": HEARTBEAT_SCHEMA_VERSION, "ts": ts, "unacked_critical": unacked}
+    if opened is not None:
+        data["critical_opened"] = opened
+    path.write_text(json.dumps(data))
+
+
+async def _run_beats(monitor: EscalationMonitor, hb: Path, beats: list[tuple[float, int, int | None]]) -> None:
+    for offset, unacked, opened in beats:
+        write_counted_beat(hb, ts=TOWER_TS + offset, unacked=unacked, opened=opened)
+        await monitor.check(now=TOWER_TS + offset)
+
+
+async def test_a_second_swaps_page_that_overlaps_an_escalated_one_escalates_too(tmp_path: Path) -> None:
+    """Swap A escalates; swap B's CRITICAL opens before A is ACKed, then A is ACKed. The count reads 1, 1,
+    2, 1, ... and never returns to zero, so B, un-ACKed for an hour, used to get no escalation at all."""
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    await _run_beats(monitor, hb, [(0, 1, 1), (900, 1, 1), (1000, 2, 2), (1100, 1, 2), (1800, 1, 2)])
+    assert len(channel.pages) == 1  # B has been un-ACKed for 800 s: not yet
+    await _run_beats(monitor, hb, [(1900, 1, 2)])
+    assert len(channel.pages) == 2
+    assert "opened after the last escalation" in channel.pages[1].message
+    assert "900s" in channel.pages[1].message
+    # And once only: B's escalation is edge-triggered like the first.
+    await _run_beats(monitor, hb, [(2800, 1, 2), (3700, 1, 2), (9000, 1, 2)])
+    assert len(channel.pages) == 2
+
+
+async def test_an_ack_and_a_new_page_between_two_checks_still_escalates(tmp_path: Path) -> None:
+    """A is ACKed and B opens between two checks: the count the monitor reads stays 1 throughout. Only the
+    tower's opened counter shows that the page now outstanding is a different one."""
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    await _run_beats(monitor, hb, [(0, 1, 1), (900, 1, 1), (960, 1, 2), (1860, 1, 2)])
+    assert len(channel.pages) == 2
+
+
+async def test_a_tower_without_the_counter_falls_back_to_a_rising_count(tmp_path: Path) -> None:
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    await _run_beats(monitor, hb, [(0, 1, None), (900, 1, None), (1000, 2, None), (1100, 1, None)])
+    # The count fell back to the escalated 1, so the rise's wait is dropped (it cannot tell A from B).
+    assert monitor.state.rearm_since_ts is None
+    await _run_beats(monitor, hb, [(1200, 2, None), (2099, 2, None)])
+    assert len(channel.pages) == 1
+    await _run_beats(monitor, hb, [(2100, 2, None)])
+    assert len(channel.pages) == 2
+
+
+async def test_one_long_episode_with_an_unchanged_counter_escalates_once(tmp_path: Path) -> None:
+    """Honest path: the same page, un-ACKed for hours, with the counter where it was, is one escalation."""
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    await _run_beats(monitor, hb, [(0, 2, 2), (900, 2, 2), (5000, 2, 2), (20000, 1, 2), (40000, 1, 2)])
+    assert len(channel.pages) == 1
+
+
+async def test_a_tower_restart_that_resets_the_counter_counts_as_new(tmp_path: Path) -> None:
+    """The restarted tower lost its ACKs and re-opens what is still live: its counter starts again from 0."""
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    await _run_beats(monitor, hb, [(0, 1, 5), (900, 1, 5), (1000, 1, 1), (1900, 1, 1)])
+    assert len(channel.pages) == 2
+
+
+async def test_a_restarted_tower_whose_counter_climbs_back_still_escalates_a_new_page(tmp_path: Path) -> None:
+    """Release panel M1. B escalates at counter 2, count 1. The tower restarts: B re-opens (counter 1) and
+    a new page C opens (counter 2, count 2) before the monitor's next check. The counter is back at the
+    escalated value, so only the count shows C; it must escalate once C has been un-ACKed for the
+    threshold."""
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    await _run_beats(monitor, hb, [(0, 1, 1), (900, 1, 1), (1000, 2, 2), (1100, 1, 2), (1900, 1, 2)])
+    assert len(channel.pages) == 2
+    assert (monitor.state.escalated_opened, monitor.state.escalated_count) == (2, 1)
+    # The monitor's next check already sees both opens: counter 2 again, count 2.
+    await _run_beats(monitor, hb, [(2000, 2, 2), (2899, 2, 2)])
+    assert len(channel.pages) == 2
+    await _run_beats(monitor, hb, [(2900, 2, 2)])
+    assert len(channel.pages) == 3
+    assert "opened after the last escalation" in channel.pages[2].message
+
+
+async def test_a_state_file_from_before_the_counter_keys_re_arms_on_a_later_rise(tmp_path: Path) -> None:
+    """Release panel lane 6 L2. A 0.28.0 monitor wrote `fired` with no record of what it covered. The
+    upgraded monitor takes its first beat as the baseline, so a later rise escalates, and an unchanged
+    episode still escalates only once."""
+    hb = tmp_path / "hb.json"
+    state_path = default_state_path(hb)
+    state_path.write_text(
+        json.dumps({"first_unacked_ts": TOWER_TS, "last_escalated_ts": TOWER_TS + 900, "fired": True})
+    )
+    os.chmod(state_path, 0o600)
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    assert (monitor.state.fired, monitor.state.escalated_count) == (True, None)
+    await _run_beats(monitor, hb, [(1000, 1, 3), (5000, 1, 3)])
+    assert channel.pages == []
+    assert (monitor.state.escalated_opened, monitor.state.escalated_count) == (3, 1)
+    await _run_beats(monitor, hb, [(6000, 2, 4), (6900, 2, 4)])
+    assert len(channel.pages) == 1
+
+
+async def test_the_rearm_wait_survives_a_monitor_restart(tmp_path: Path) -> None:
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    await _run_beats(monitor, hb, [(0, 1, 1), (900, 1, 1), (1000, 2, 2)])
+    restarted = make_monitor(hb, channel, escalate_after_s=900.0)
+    assert restarted.state.escalated_opened == 1
+    assert restarted.state.rearm_since_ts == TOWER_TS + 1000
+    await _run_beats(restarted, hb, [(1900, 2, 2)])
+    assert len(channel.pages) == 2
+
+
+async def test_recovery_clears_the_rearm_state(tmp_path: Path) -> None:
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    await _run_beats(monitor, hb, [(0, 1, 1), (900, 1, 1), (1000, 2, 2), (1100, 0, 2)])
+    st = monitor.state
+    assert (st.fired, st.escalated_opened, st.escalated_count, st.rearm_since_ts) == (False, None, None, None)
+
+
+def test_read_beat_takes_the_opened_counter_only_as_a_non_negative_int(tmp_path: Path) -> None:
+    hb = tmp_path / "hb.json"
+    for raw, expected in ((3, 3), (0, 0), (-1, None), (True, None), ("3", None), (1.5, None)):
+        hb.write_text(json.dumps({"schema_version": HEARTBEAT_SCHEMA_VERSION, "ts": 1.0, "critical_opened": raw}))
+        assert read_beat(hb).opened == expected
+    with pytest.raises(ValidationError):
+        EscalationState(escalated_opened=-1)
+
+
+async def test_two_overlapping_swaps_end_to_end_through_the_real_producer(tmp_path: Path) -> None:
+    """DedupAlerter -> FileHeartbeat -> EscalationMonitor: swap B's page, opened while swap A's escalated
+    page is still un-ACKed, escalates once B has been un-ACKed past the threshold."""
+    hb = tmp_path / "hb.json"
+    alerter = DedupAlerter(channel=RecordingChannel())
+    tower_clock = {"ts": TOWER_TS}
+    beat = FileHeartbeat(
+        hb,
+        clock=lambda: tower_clock["ts"],
+        unacked_critical=alerter.unacked_critical_count,
+        critical_opened=alerter.critical_opened_count,
+    )
+    escalation_channel = RecordingChannel()
+    monitor = make_monitor(hb, escalation_channel, escalate_after_s=300.0)
+    claim = Decision(Intent.PAGE_CLAIM, reason="claim race", situation="claim_race")
+
+    async def tick(advance: float, *swaps: str) -> None:
+        tower_clock["ts"] += advance
+        for swap_id in swaps:
+            await alerter.handle(swap_id, claim)
+        beat(1, [])
+        await monitor.check(now=tower_clock["ts"])
+
+    await tick(0, "swap-a")
+    await tick(300, "swap-a")
+    assert len(escalation_channel.pages) == 1
+    await tick(30, "swap-a", "swap-b")
+    assert json.loads(hb.read_text())["unacked_critical"] == 2
+    assert alerter.ack("swap-a", "page_claim:claim_race") is True
+    await tick(30, "swap-a", "swap-b")
+    assert json.loads(hb.read_text())["unacked_critical"] == 1
+    await tick(240, "swap-a", "swap-b")
+    assert len(escalation_channel.pages) == 1  # B un-ACKed for 270 s of the tower's clock
+    await tick(30, "swap-a", "swap-b")
+    assert len(escalation_channel.pages) == 2
+
+
+async def test_the_opened_counter_counts_opens_not_repages(tmp_path: Path) -> None:
+    alerter = DedupAlerter(channel=RecordingChannel(), situation_hold_ticks=1)
+    claim = Decision(Intent.PAGE_CLAIM, reason="claim race", situation="claim_race")
+    for _ in range(5):  # one situation re-paged every tick
+        await alerter.handle("swap-a", claim)
+    assert alerter.critical_opened_count() == 1
+    await alerter.handle("swap-a", Decision(Intent.PAGE_SQUEEZED, reason="squeeze", situation="claim_race"))
+    assert alerter.critical_opened_count() == 2
+    for _ in range(3):  # quiet ticks close both situations
+        alerter.resolve("swap-a")
+    await alerter.handle("swap-a", claim)  # the same danger coming back is a new open
+    assert alerter.critical_opened_count() == 3
+    await alerter.handle("swap-b", Decision(Intent.PAGE_REFUND, reason="refund", situation="btc_refund_due"))
+    assert alerter.critical_opened_count() == 3  # a WARN is not CRITICAL
+    await alerter.handle(
+        "swap-b", Decision(Intent.PAGE_REFUND, reason="refund", situation="btc_refund_due", urgent=True)
+    )
+    assert alerter.critical_opened_count() == 4  # ...until it turns urgent
+
+
+async def test_an_undelivered_critical_counts_once_when_it_opens(tmp_path: Path) -> None:
+    channel = RecordingChannel()
+    alerter = DedupAlerter(channel=channel)
+    claim = Decision(Intent.PAGE_CLAIM, reason="claim race", situation="claim_race")
+    channel.fail_next = 2
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            await alerter.handle("swap-a", claim)
+    await alerter.handle("swap-a", claim)  # delivered at last: the same open situation
+    assert alerter.critical_opened_count() == 1
+
+
+@pytest.mark.parametrize("raw_ts", ["NaN", "Infinity"])
+async def test_a_non_finite_beat_ts_reads_as_no_timestamp(tmp_path: Path, raw_ts: str) -> None:
+    hb = tmp_path / "hb.json"
+    hb.write_text(f'{{"schema_version": {HEARTBEAT_SCHEMA_VERSION}, "ts": {raw_ts}, "unacked_critical": 1}}')
+    assert read_beat(hb).ts is None
+    channel = RecordingChannel()
+    verdict = await make_monitor(hb, channel).check(now=TOWER_TS)
+    assert verdict.fresh is False
+    assert "absent or unreadable" in channel.pages[0].message
+
+
+@pytest.mark.parametrize("field", ["escalate_after_s", "max_silence_s", "re_escalate_every_s"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_monitor_refuses_a_non_finite_threshold(tmp_path: Path, field: str, bad: float) -> None:
+    kwargs = {"escalate_after_s": 900.0, "max_silence_s": 180.0, "re_escalate_every_s": 0.0, field: bad}
+    with pytest.raises(ValidationError):
+        EscalationMonitor(heartbeat_path=tmp_path / "hb.json", channel=RecordingChannel(), **kwargs)
+
+
+# ── release Mythos C-1, C-2 ──
+
+
+class _Tower:
+    """One tower process: a real `FileHeartbeat` (its own boot token) over a settable count and counter."""
+
+    def __init__(self, hb: Path) -> None:
+        self.ts = TOWER_TS
+        self.unacked = 0
+        self.opened = 0
+        self._beat = FileHeartbeat(
+            hb, clock=lambda: self.ts, unacked_critical=lambda: self.unacked, critical_opened=lambda: self.opened
+        )
+
+    async def beat(self, monitor: EscalationMonitor, offset: float, unacked: int, opened: int) -> None:
+        self.ts, self.unacked, self.opened = TOWER_TS + offset, unacked, opened
+        self._beat(1, [])
+        await monitor.check(now=self.ts)
+
+
+async def test_a_restarted_tower_whose_first_beat_repeats_the_escalated_pair_still_escalates(tmp_path: Path) -> None:
+    """Release Mythos C-1. A's CRITICAL escalates at (opened 1, count 1). The tower restarts; A resolved
+    while it was down, and B's claim race now pages: the new process's first beat is again (1, 1). The
+    pair alone cannot tell B from A, so B stayed un-ACKed for hours with no second-channel page. The
+    heartbeat's boot token shows the restart."""
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    first = _Tower(hb)
+    await first.beat(monitor, 0, 1, 1)
+    await first.beat(monitor, 900, 1, 1)
+    assert len(channel.pages) == 1
+    second = _Tower(hb)  # the restarted tower process
+    await second.beat(monitor, 1000, 1, 1)
+    await second.beat(monitor, 1899, 1, 1)
+    assert len(channel.pages) == 1  # B un-ACKed for 899 s: not yet
+    await second.beat(monitor, 1900, 1, 1)
+    assert len(channel.pages) == 2
+    # And once: B's escalation is edge-triggered like the first.
+    await second.beat(monitor, 9000, 1, 1)
+    assert len(channel.pages) == 2
+
+
+async def test_the_same_tower_repeating_the_escalated_pair_does_not_re_escalate(tmp_path: Path) -> None:
+    # The pair: without a restart, an unchanged (1, 1) for hours is the one episode already escalated.
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    tower = _Tower(hb)
+    for offset in (0, 900, 1000, 1900, 9000, 40000):
+        await tower.beat(monitor, offset, 1, 1)
+    assert len(channel.pages) == 1
+
+
+async def test_the_escalated_boot_survives_a_monitor_restart(tmp_path: Path) -> None:
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    first = _Tower(hb)
+    await first.beat(monitor, 0, 1, 1)
+    await first.beat(monitor, 900, 1, 1)
+    restarted_monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    assert restarted_monitor.state.escalated_boot == json.loads(hb.read_text())["boot"]
+    second = _Tower(hb)
+    await second.beat(restarted_monitor, 1000, 1, 1)
+    await second.beat(restarted_monitor, 1900, 1, 1)
+    assert len(channel.pages) == 2
+
+
+async def test_a_state_file_without_the_boot_key_takes_the_next_beat_as_its_baseline(tmp_path: Path) -> None:
+    # A monitor upgraded mid-episode: no escalated_boot recorded. The next beat's boot is the baseline,
+    # so the same tower does not re-escalate, and a later restart does.
+    hb = tmp_path / "hb.json"
+    state_path = default_state_path(hb)
+    state_path.write_text(
+        json.dumps(
+            {
+                "first_unacked_ts": TOWER_TS,
+                "last_escalated_ts": TOWER_TS + 900,
+                "fired": True,
+                "escalated_opened": 1,
+                "escalated_count": 1,
+            }
+        )
+    )
+    os.chmod(state_path, 0o600)
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    tower = _Tower(hb)
+    await tower.beat(monitor, 1000, 1, 1)
+    await tower.beat(monitor, 5000, 1, 1)
+    assert channel.pages == []
+    second = _Tower(hb)
+    await second.beat(monitor, 6000, 1, 1)
+    await second.beat(monitor, 6900, 1, 1)
+    assert len(channel.pages) == 1
+
+
+@pytest.mark.parametrize("boot", ["", "XYZ", "ab" * 40, 7, None])
+def test_a_malformed_boot_token_reads_as_none(tmp_path: Path, boot) -> None:
+    hb = tmp_path / "hb.json"
+    data = {"schema_version": HEARTBEAT_SCHEMA_VERSION, "ts": TOWER_TS, "unacked_critical": 1, "boot": boot}
+    hb.write_text(json.dumps(data))
+    assert read_beat(hb).boot is None
+
+
+async def test_the_recovery_page_does_not_claim_an_acknowledgement(tmp_path: Path) -> None:
+    """Release Mythos C-2: the count also returns to 0 when the situation closes or the tower restarts
+    with nothing live. The recovery page said every page was acknowledged when nobody had ACKed."""
+    hb = tmp_path / "hb.json"
+    channel = RecordingChannel()
+    monitor = make_monitor(hb, channel, escalate_after_s=900.0)
+    await _run_beats(monitor, hb, [(0, 1, 1), (900, 1, 1), (1000, 0, 1)])
+    assert len(channel.pages) == 2
+    text = channel.pages[1].message
+    assert "escalation cleared" in text
+    assert "are acknowledged" not in text and "does not mean anyone acknowledged" in text

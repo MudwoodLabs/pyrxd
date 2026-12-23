@@ -115,6 +115,13 @@ _FLOATING_RUNTIME_INPUTS: dict[str, dict[str, tuple[str, str]]] = {
 _REVIEWED_ACTIONS: dict[str, str] = {
     "actions/checkout": "node action; no input selects a tool or image version",
     "actions/cache": "node action; no input selects a tool or image version",
+    # Read 2026-12-10 at the SHAs ci.yml pins (cf430e03 = v7.0.2, 9000827c = v8.0.2), when the
+    # test job was split into shards (the upload) and a `test (<version>)` gate (the download).
+    "actions/upload-artifact": "node24 action; no input selects a tool or image version",
+    "actions/download-artifact": (
+        "node24 action; no input selects a tool or image version. `run-id` defaults to this run, "
+        "and `digest-mismatch` defaults to error"
+    ),
     "actions/setup-python": (
         "installs the Python that `python-version` names (every use sets it); the patch release "
         "comes from GitHub's toolcache/manifest, and `check-latest` defaults to false. A "
@@ -206,6 +213,22 @@ def test_the_pinned_image_label_matches_the_actions_version_comment() -> None:
     assert checked, "nothing was compared; this test checked nothing"
 
 
+def _jobs_behind(producers: list[tuple[Path, str]]) -> list[tuple[Path, str]]:
+    """The producing jobs and every job they `needs`, transitively. A required check can be a gate
+    over jobs that do the work (ci.yml's `test (<version>)` over `test-shard`), and an action in one
+    of those decides the check's verdict as much as one in the gate."""
+    seen: list[tuple[Path, str]] = []
+    todo = list(producers)
+    while todo:
+        path, job_id = todo.pop()
+        if (path, job_id) in seen:
+            continue
+        seen.append((path, job_id))
+        needs = _load_yaml(path)["jobs"][job_id].get("needs") or []
+        todo.extend((path, n) for n in ([needs] if isinstance(needs, str) else needs))
+    return seen
+
+
 def test_every_action_a_required_check_uses_has_been_reviewed() -> None:
     """The universe is DERIVED: every third-party action in a job that produces a required check
     (`_REQUIRED_CHECKS`, via the same job-name derivation the every-PR-base test uses). The
@@ -215,7 +238,7 @@ def test_every_action_a_required_check_uses_has_been_reviewed() -> None:
 
     used: dict[str, set[str]] = {}
     for check in _REQUIRED_CHECKS:
-        for path, job_id in _producers(check):
+        for path, job_id in _jobs_behind(_producers(check)):
             job = _load_yaml(path)["jobs"][job_id]
             refs = [str(job["uses"])] if "uses" in job else [str(s.get("uses", "")) for s in job.get("steps") or []]
             for name in filter(None, map(_third_party, refs)):

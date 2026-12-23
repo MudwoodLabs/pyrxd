@@ -670,6 +670,17 @@ class TestACommitMadeBy024CanStillBeRevealed:
                 TXID, 0, _old_commit_bytes(), PKH, "bob.rxd", allow_unregistrable_wave=True
             )
 
+    def test_the_escape_takes_the_bare_name_too(self) -> None:
+        """The docstring says ``"alice"`` means the same as ``"alice.rxd"``; the old shape
+        carries only ``alice.rxd``, so the bare name used to be refused."""
+        old = _old_commit_bytes()
+        bare = GlyphBuilder().prepare_wave_reveal(TXID, 0, old, PKH, "alice", allow_unregistrable_wave=True)
+        full = GlyphBuilder().prepare_wave_reveal(TXID, 0, old, PKH, "alice.rxd", allow_unregistrable_wave=True)
+        assert bare.scriptsig_suffix == full.scriptsig_suffix
+        for wrong in ("bob", "alic", "alice.xyz"):
+            with pytest.raises(ValidationError, match="not a name this CBOR carries"):
+                GlyphBuilder().prepare_wave_reveal(TXID, 0, old, PKH, wrong, allow_unregistrable_wave=True)
+
     def test_the_other_reveal_paths_take_the_escape_too(self) -> None:
         old = _old_commit_bytes()
         assert GlyphBuilder().prepare_mutable_reveal(TXID, 0, old, PKH, allow_unregistrable_wave=True)

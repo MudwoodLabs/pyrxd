@@ -85,6 +85,7 @@ from pyrxd.network.electrumx import ElectrumXClient
 from pyrxd.security.errors import NetworkError, PolicyRejection
 from pyrxd.security.types import Hex20
 from pyrxd.transaction.transaction import Transaction
+from tests._xdist_names import per_worker
 
 from test_watch_claim_executor import (  # isort: skip
     _claim_decision,
@@ -98,9 +99,9 @@ from test_watch_claim_executor import (  # isort: skip
 
 pytestmark = pytest.mark.integration
 
-_NETWORK = "claim-echo-mismatch-regtest-net"
-_CONTAINER = "claim-echo-mismatch-regtest"
-_ELECTRUMX = "claim-echo-mismatch-regtest-electrumx"
+_NETWORK = per_worker("claim-echo-mismatch-regtest-net")
+_CONTAINER = per_worker("claim-echo-mismatch-regtest")
+_ELECTRUMX = per_worker("claim-echo-mismatch-regtest-electrumx")
 _ELECTRUMX_IMAGE = "rxindexer-electrumx:regtest"
 #: The RPC port radiantd listens on in regtest (no ``-rpcport`` is passed).
 _RPC_PORT = 17443

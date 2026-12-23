@@ -1,7 +1,7 @@
 # Mint a Glyph FT
 
 **Goal:** issue your own fungible token on Radiant mainnet, from zero to a
-broadcastable reveal transaction, using pyrxd 0.8.0.
+broadcastable reveal transaction, using a current pyrxd.
 
 This tutorial walks the canonical two-transaction flow:
 
@@ -39,7 +39,7 @@ You will need:
 
 - a WIF private key for a Radiant address holding enough RXD to cover
   the commit, the reveal, the premine, and fees;
-- pyrxd 0.8.0 installed (`pip install "pyrxd>=0.8.0"`);
+- a current pyrxd installed (`pip install -U pyrxd`);
 - an ElectrumX endpoint (the example defaults to a public
   radiant4people node).
 
@@ -133,9 +133,9 @@ singleton shape.
 Save `commit_result.cbor_bytes` somewhere durable before broadcasting
 the commit. The reveal scriptSig has to push the *exact* same CBOR
 bytes you committed to — regenerating from the metadata is fine for a
-deterministic build, but the example script writes `cbor_hex` plus
-`commit_txid` to `/tmp/ft_deploy_resume.json` so a crashed reveal can
-be resumed without recomputing.
+deterministic build, but the example persists the pending mint with
+`JsonFilePendingStore` before broadcasting the commit, so a crashed
+reveal can be resumed without recomputing.
 ```
 
 ## Step 4: broadcast the commit tx
@@ -145,13 +145,13 @@ outputs:
 
 - `vout[0]` — `commit_result.commit_script` with a value large enough
   to cover the reveal's fee **and** the premine output. The reference
-  example targets ≈ `(REVEAL_SIZE × MIN_FEE_RATE × 1.2) + PREMINE_AMOUNT
-  + 200_000` photons for comfortable headroom.
+  example sizes it with `pyrxd.glyph.fees.estimate_reveal_fee_for_metadata`
+  and `commit_value_for_reveal`.
 - `vout[1]` — change back to your address as plain P2PKH.
 
 Construction details (P2PKH unlock template, fee model,
 `Transaction.sign()`) match the demo and are not specific to FT —
-see `build_commit_tx` in
+see `GlyphMinter.commit_ft` as called in
 [`examples/ft_deploy_premine.py`](https://github.com/MudwoodLabs/pyrxd/tree/main/examples/ft_deploy_premine.py).
 
 ```{note}
@@ -163,8 +163,9 @@ safe; broadcasting requires explicit opt-in.
 ```
 
 After broadcasting, wait for the commit to confirm before building the
-reveal. The reference example sleeps 90 seconds; production code
-should poll the node or wait for a block.
+reveal. The reference example (via `GlyphMinter`) polls for confirmation
+before revealing; production code should likewise poll the node or wait
+for a block.
 
 ## Step 5: build the reveal
 
@@ -212,8 +213,8 @@ Two practical points the reference example handles for you:
 
 - **scriptSig layout.** The reveal-input scriptSig is the normal
   P2PKH `<sig> <pubkey>` push pair followed by
-  `scriptsig_suffix`. The example wraps this in
-  `ft_reveal_unlock_template`.
+  `scriptsig_suffix`. `GlyphMinter.reveal_ft`
+  builds this scriptSig for you (`src/pyrxd/glyph/mint.py`).
 - **Two-pass fee.** Because the FT output's value equals `premine_amount`
   exactly (1 photon = 1 FT unit), there is no change output to absorb
   fee imprecision. The example signs a trial tx, measures its byte

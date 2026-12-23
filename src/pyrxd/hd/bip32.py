@@ -21,6 +21,9 @@ from ..keys import PrivateKey, PublicKey
 from ..security.errors import ValidationError
 from .bip39 import seed_from_mnemonic
 
+#: BIP32's lower bound on the master seed: 128 bits. The upper bound is ``BIP32_SEED_BYTE_LENGTH``.
+BIP32_MIN_SEED_BYTE_LENGTH: int = 16
+
 
 class Xkey:
     """
@@ -216,7 +219,9 @@ class Xprv(Xkey):
         """
         if isinstance(seed, str):
             seed = bytes.fromhex(seed)
-        if len(seed) != BIP32_SEED_BYTE_LENGTH:
+        # BIP32: "Generate a seed byte sequence S of a chosen length (between 128 and 512 bits)".
+        # A BIP39 seed is always 64 bytes, but BIP32's own test vectors use 16- and 32-byte seeds.
+        if not BIP32_MIN_SEED_BYTE_LENGTH <= len(seed) <= BIP32_SEED_BYTE_LENGTH:
             raise ValidationError("invalid seed byte length")
 
         payload: bytes = NETWORK_XPRV_PREFIX_DICT.get(network)
@@ -244,7 +249,8 @@ def step_to_index(step: str | int) -> int:
         index: int = (0x80000000 if hardened else 0) + int(step[:-1] if hardened else step)
     else:
         index = step
-    if not (0 <= index < 0xFFFFFFFF):
+    # A BIP32 child index is any uint32: 0xFFFFFFFF is the hardened index 2147483647'.
+    if not (0 <= index <= 0xFFFFFFFF):
         raise ValidationError("step out of range")
     return index
 
@@ -361,14 +367,18 @@ def bip32_derive_xkeys_from_xkey(
     if start_idx < 0 or end_idx < 0 or start_idx >= end_idx:
         raise ValueError("Invalid index range: start must be non-negative and less than end")
 
-    # Parse the base path and reconstruct with change value
-    base_path = path.rstrip("/")  # Remove trailing slashes if any
-    if base_path.startswith("m/"):
-        # For absolute paths
+    # Parse the base path and reconstruct with change value. Every level of *path* is kept: a
+    # relative "./0'" used to be replaced by "." wholesale, so the keys came from xkey/<change>/i
+    # instead of xkey/0'/<change>/i, with no error. A bare "m" or "." (the default is "m/") still
+    # means "derive from xkey itself", as before; a path with no "m" or "." root is refused
+    # rather than silently treated as one.
+    base_path = path.strip(" ").rstrip("/")  # Remove trailing slashes if any
+    if base_path in ("m", ".", ""):
+        derived_path = f"./{change}"
+    elif base_path.startswith(("m/", "./")):
         derived_path = f"{base_path}/{change}"
     else:
-        # For relative paths
-        derived_path = f"./{change}"
+        raise ValidationError("path must start with 'm' or '.'")
 
     # First derive to the change level
     change_level = ckd(xkey, derived_path)

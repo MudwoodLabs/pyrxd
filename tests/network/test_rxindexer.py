@@ -157,6 +157,53 @@ class TestIndexerStats:
             s.total_names = 3  # type: ignore[misc]
 
 
+class TestIndexerStatsRefusesWhatIsNotACount:
+    """`int(data.get(...))` raised a bare TypeError for `null` and ValueError for `"x"`, past a
+    caller catching `RxinDexerError`; and it truncated `1.9` to 1 and read `true` as 1."""
+
+    @pytest.mark.parametrize("field", ["total_names", "tip_height"])
+    @pytest.mark.parametrize("bad", [None, "x", "12", 1.9, True, -1, float("inf"), [], {}])
+    def test_a_non_count_is_refused_as_an_indexer_error(self, field, bad) -> None:
+        with pytest.raises(RxinDexerError, match=field):
+            IndexerStats.from_response({field: bad})
+
+    def test_whole_counts_still_parse(self) -> None:
+        s = IndexerStats.from_response({"total_names": 1234, "tip_height": 500_000.0, "enabled": True})
+        assert (s.total_names, s.tip_height) == (1234, 500_000)
+        assert type(s.tip_height) is int
+
+    async def test_wave_stats_surfaces_the_refusal(self) -> None:
+        client = FakeElectrumXClient({"wave.stats": {"total_names": None}})
+        with pytest.raises(RxinDexerError, match="total_names"):
+            await RxinDexerClient(client).wave_stats()
+
+
+class TestSubdomainsAreNeverPrintedDicts:
+    """RXinDexer's `wave.get_subdomains` (pinned upstream, `electrumx/server/wave_index.py`,
+    `get_subdomains`, vendored under `tests/vendor/rxindexer/`) answers a list of
+    `{"char": <one character>, "ref": <branch or claim ref>}` prefix-tree branches, not names.
+    `str(s)` turned each into the text `"{'char': 'a', 'ref': '...'}"` and returned it as a
+    subdomain name. The branches do not name a subdomain (a multi-character label's first branch
+    points at an intermediate node), so there is no name to return: refuse rather than invent."""
+
+    async def test_the_upstream_branch_shape_is_refused_not_stringified(self) -> None:
+        client = FakeElectrumXClient({"wave.get_subdomains": [{"char": "a", "ref": "ab" * 32 + "_0"}]})
+        with pytest.raises(RxinDexerError, match="char"):
+            await RxinDexerClient(client).wave_get_subdomains("parent")
+
+    @pytest.mark.parametrize("item", [1, None, ["a.parent.rxd"], b"a.parent.rxd"])
+    async def test_an_entry_that_is_not_a_name_is_refused(self, item) -> None:
+        client = FakeElectrumXClient({"wave.get_subdomains": ["a.parent.rxd", item]})
+        with pytest.raises(RxinDexerError, match="unexpected shape"):
+            await RxinDexerClient(client).wave_get_subdomains("parent.rxd")
+
+    async def test_names_and_an_empty_answer_still_pass(self) -> None:
+        names = FakeElectrumXClient({"wave.get_subdomains": ["a.parent.rxd"]})
+        assert await RxinDexerClient(names).wave_get_subdomains("parent.rxd") == ["a.parent.rxd"]
+        empty = FakeElectrumXClient({"wave.get_subdomains": []})
+        assert await RxinDexerClient(empty).wave_get_subdomains("parent.rxd") == []
+
+
 # ---------------------------------------------------------------------------
 # swap_get_orders
 # ---------------------------------------------------------------------------

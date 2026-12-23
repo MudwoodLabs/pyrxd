@@ -214,6 +214,7 @@ HANDOFF-*.md
 #                 repo: /security-panel is how a pre-release audit is run here, and
 #                 a skill only one machine has is a process nobody else can follow.
 #                 .claude/defensive-profile.md travels too: the review skills read it.
+#                 .claude/verification-funnel.md travels too: it documents the PR checks.
 #                 Written as `.claude/*` + a negation because git cannot re-include
 #                 a path whose parent directory is excluded.
 # .worktrees/   — git worktree checkouts (local-only by definition)
@@ -222,6 +223,7 @@ HANDOFF-*.md
 .claude/*
 !.claude/skills/
 !.claude/defensive-profile.md
+!.claude/verification-funnel.md
 .worktrees/
 logs/
 poetry.lock

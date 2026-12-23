@@ -24,7 +24,7 @@ from .client import AgentClient, agent_socket_path
 from .confirm import TtyConfirmer, format_spend_summary
 from .daemon import AgentDaemon
 from .discover import WatchOnlyScan, collect_watch_only_utxos
-from .errors import SignerDeclined, SignerError, SignerUnavailableError
+from .errors import SignerBusyError, SignerDeclined, SignerError, SignerUnavailableError
 from .protocol import ChangeClaim, ExternalOutput, InputToSign, SignedResult, SigningRequest, SpendSummary
 from .signer import AgentSigner
 from .watch_only import UnsignedSend, WatchOnlyTxBuilder, WatchOnlyUtxo
@@ -37,6 +37,7 @@ __all__ = [
     "ExternalOutput",
     "InputToSign",
     "SignedResult",
+    "SignerBusyError",
     "SignerDeclined",
     "SignerError",
     "SignerUnavailableError",
