@@ -69,7 +69,7 @@ _BASE_FILTER_EXEMPTIONS: dict[str, str] = {}
 #: and again 2026-09-25: the same six, each now bound to the GitHub Actions app (app_id 15368).
 #: 2026-10-07: `test (3.11)` and `test (3.10)` added (app_id 15368); eight in all.
 #: 2026-10-07, later: `counter-leg artifacts rebuild` added (app_id 15368); nine in all.
-#: 2026-12-23: removed with the 3.10 drop; eight in all.
+#: 2026-12-23: `test (3.10)` removed when Python 3.10 support was dropped; eight in all.
 #: The workflow that produces each one is NOT written here; it is derived from the workflows' job
 #: names, so a renamed job fails this file rather than silently leaving a check unguarded.
 _REQUIRED_CHECKS = (
