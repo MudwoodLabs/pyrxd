@@ -1,7 +1,7 @@
 # Verification funnel
 
 This file says which checks look at a change before the maintainer does, where each one runs, and which of
-them can block a merge. The short version: only the eight contexts in branch protection block anything. N1 to N4 and N13 run inside
+them can block a merge. The short version: only the nine contexts in branch protection block anything. N1 to N4 and N13 run inside
 the required `test` jobs, so they block like any other test. N5 to N12 are advisory. A red one is information on the PR, not a gate.
 
 The three layers go from cheap and mechanical to expensive and human. A change should reach the next layer
@@ -26,9 +26,9 @@ on empty input rather than passing on it.
 | N12 | Live branch protection equals `_REQUIRED_CHECKS` and the list in `scripts/post-public-flip.sh`. Needs an admin token | Agent-run: `scripts/funnel/protection_matches_pin.py` | No |
 | N13 | A test that passes having run no assertion fails the session, unless pinned in `tests/expected_assertionless.py`. Built in a sibling PR: see `tests/conftest.py` | The test run, inside the `test` jobs | Only as part of `test (3.11)`, `test (3.12)` |
 
-The eight required contexts today are `test (3.12)`, `test (3.11)`, `lint`,
-`Scan for leaked secrets`, `Analyze (Python)`, `scan-pr / osv-scan`, `leak-scan` and
-`counter-leg artifacts rebuild`. The authoritative list is `_REQUIRED_CHECKS` in
+The nine required contexts today are `test (3.12)`, `test (3.11)`, `lint`,
+`Scan for leaked secrets`, `Analyze (Python)`, `scan-pr / osv-scan`, `leak-scan`,
+`counter-leg artifacts rebuild` and `proof lines`. The authoritative list is `_REQUIRED_CHECKS` in
 `tests/test_ci_workflows_check_every_pr_base.py`.
 
 Making an advisory check required changes three things in one PR: branch protection, `_REQUIRED_CHECKS`, and
