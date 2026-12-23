@@ -1,0 +1,58 @@
+# Every PR description lists its running-app proof and its real-model proof:
+#
+#   Running-app proof: PASS (<where the evidence is>)
+#   Real-model proof: PASS (<where the evidence is>)
+#
+# or "not applicable (<reason>)" or "waived by the maintainer". Docs-only PRs and
+# Dependabot dependency updates are exempt. scripts/check_proof_lines.py has
+# the rules, and what the check cannot prove.
+#
+# This is meant to be a required status check. That is why there is no
+# paths, paths-ignore or branches filter: a required check that a filter skips
+# never reports, so the PR could not be merged, and a PR into another branch
+# would not be checked at all.
+#
+# `edited` is in the trigger types so fixing the PR body re-runs the check.
+# PR text reaches the script through env:, never ${{ }} inside run:.
+name: "Proof lines"
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proof-lines-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  proof-lines:
+    name: proof lines
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0  # need base...head diff
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Check the proof lines
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -o pipefail
+          python scripts/check_proof_lines.py --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --app-label 'Running-app proof' --docs-glob '*.md' --docs-glob 'docs/**.md' \
+            --docs-glob '**/README.md' --docs-glob 'docs/**.rst' \
+            --dependency-glob 'ci/*-pin.in' --dependency-glob 'ci/*-pin.txt' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
