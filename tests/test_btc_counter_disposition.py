@@ -214,8 +214,8 @@ async def test_a_spender_with_an_impossible_output_value_fails_that_source_only(
 
 
 async def test_deepest_is_the_maximum_any_source_answered():
-    """``deepest`` lets the coordinator tell "mined, depth below quorum" from "in no block" (review
-    of part 2, F2): one source with it mined is enough to make it the maximum."""
+    """One source with it mined is enough to make ``deepest`` the maximum, so it is one source's word:
+    the coordinator does not take it for a depth (0.30.0 release review, B-1)."""
     chain = FakeBtcChain()
     chain.submit(chain.refund_tx())
     chain.mine(1)
@@ -236,6 +236,35 @@ async def test_depth_below_the_quorum_of_answers_is_not_a_depth():
     sources[2].down = True
     d = await _read(chain, sources)
     assert d.kind is K.REFUND_PENDING and d.refunds_seen[0].confirmations is None
+
+
+@pytest.mark.parametrize("spend", ["refund", "claim"])
+async def test_a_missing_depth_is_explained_not_printed_as_none(spend):
+    """0.30.0 release review, B-1: the reason read "not yet buried (None of 3)"."""
+    chain = FakeBtcChain()
+    chain.submit(chain.refund_tx() if spend == "refund" else chain.claim_tx())
+    chain.mine(BURIAL)
+    up, down = _panel(chain, 2), [FakeBtcSource(chain, down=True) for _ in range(3)]
+    d = await _read(chain, [*up, *down], quorum=2)
+    assert d.kind is (K.REFUND_PENDING if spend == "refund" else K.CLAIM_SEEN)
+    assert "None" not in d.reason
+    assert "only 2 of 5 source(s) answered its depth, and a depth needs 3" in d.reason
+    # Honest twin: a majority answers below the burial depth, and the reason says how deep it is.
+    chain.reorg(BURIAL)
+    chain.mine(1)
+    d = await _read(chain, _panel(chain, 5), quorum=2)
+    assert f"1 of {BURIAL}" in d.reason and "only" not in d.reason
+
+
+async def test_a_deep_spend_no_majority_places_in_a_block_says_so():
+    """Deep enough but not terminal: the reason names the missing block, not "3 of 3"."""
+    chain = FakeBtcChain()
+    chain.submit(chain.refund_tx())
+    chain.mine(BURIAL)
+    sources = [*_panel(chain, 2), FakeBtcSource(chain, lie_block=(chain.head, "ee" * 32))]
+    d = await _read(chain, sources, quorum=2)
+    assert d.kind is K.REFUND_PENDING and d.refunds_seen[0].confirmations == BURIAL
+    assert "no block" in d.reason and str(BURIAL) in d.reason
 
 
 async def test_sources_that_place_the_spender_in_different_blocks_are_not_evidence():

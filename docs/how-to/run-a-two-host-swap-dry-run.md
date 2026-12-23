@@ -58,7 +58,8 @@ The envelope is `NegotiatedTerms.to_dict()` plus the maker's public payout confi
 exact fields:
 
 - `terms.hashlock` — **H = SHA256(p)** (the *only* secret-derived value; `p` is absent)
-- `terms.btc_sats` / `terms.radiant_amount` — the RXD amount (photons)
+- `terms.radiant_amount` — the RXD amount in photons, or an FT token count for an FT swap
+- `terms.btc_sats` — the BTC the taker locks
 - `terms.t_btc` / `terms.t_rxd` — the two refund timelocks (the margin invariant lives here)
 - `terms.asset_variant` (`"rxd"`), `terms.genesis_ref` (empty for plain RXD)
 - `terms.taker_dest_hash` / `terms.maker_dest_hash` — the covenant holder bindings
@@ -85,7 +86,7 @@ maker's advertised `covenant_spk_hex`.
 - A shared **io directory** (`--io`). On two real hosts this is a *per-host* directory; you
   copy the four files between them in the order below.
 - **One pyrxd version per swap record.** From 0.27 the record names the role that wrote it and is
-  versioned (schema 3): a coordinator run with the other `--role` refuses it, and an older pyrxd
+  versioned (schema 3 added the role; the current schema is 11, `SWAP_RECORD_SCHEMA_VERSION`): a coordinator run with the other `--role` refuses it, and an older pyrxd
   reading it would drop the fields it does not know when it re-persists. Do not drive one record
   from two versions, and upgrade the watchtower with the runners.
 
@@ -212,7 +213,7 @@ taker$ python scripts/eth_swap_two_host.py --role taker --phase claim \
 
 ## The safety checks you are actually exercising
 
-- **The taker independently verifies the margin.** Step 3 runs `assert_timelock_margin`
+- **The taker independently verifies the margin.** Step 3 runs `assert_t_rxd_fits_the_eth_deadline`
   against the envelope alone, with the taker's *own* policy — a hostile maker who sets a
   too-tight RXD refund (or too-loose ETH timeout) is rejected *before* the taker funds.
 - **The taker re-derives the covenant.** The taker never trusts the maker's advertised SPK;

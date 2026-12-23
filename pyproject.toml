@@ -6,7 +6,7 @@ build-backend = "poetry.core.masonry.api"
 
 [project]
 name = "pyrxd"
-version = "0.29.0"
+version = "0.30.0"
 description = "Python SDK for the Radiant (RXD) blockchain — transactions, HD wallets, Glyph tokens (NFT/FT/dMint), Gravity cross-chain atomic swaps, SPV, and ElectrumX."
 authors = [
     {name = "Mudwood Labs", email = "opensource@mudwoodlabs.com"}
@@ -493,6 +493,15 @@ dev = [
     # sets no upper cap, so floor at the highest patched version. Dev-scope only — gitpython is not a
     # pyrxd runtime dependency and never ships in the published package.
     "gitpython>=3.2.1",
+    # Transitive security floor (dev-only): pre-commit -> virtualenv pulls filelock, which had
+    # lock-file races and Windows soft-lock recovery bugs patched in 4.3.0 (GHSA-fmp2-7mgr-gp5h,
+    # GHSA-jcf5-mpj4-xfg8 and others; the full list is in ci/poetry-pin.in). filelock 4.2.0+
+    # requires Python >= 3.11, so the floor applies from 3.11 only. Dev-scope only: filelock is
+    # not a pyrxd runtime dependency and never ships in the published package.
+    "filelock>=4.3.0; python_version >= '3.11'",
+    # No patched filelock installs on 3.10. Without this unfloored entry Poetry has no filelock
+    # candidate for 3.10 and the lock fails to resolve.
+    "filelock; python_version < '3.11'",
 ]
 test = [
     "bandit[toml]>=1.9.4,<2.0.0",

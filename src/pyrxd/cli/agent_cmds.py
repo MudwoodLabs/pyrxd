@@ -118,7 +118,7 @@ def _confirm_timeout(idle_timeout: float) -> float:
 )
 @click.option(
     "--auto-confirm-under",
-    type=int,
+    type=click.IntRange(min=0),
     default=0,
     show_default=True,
     metavar="PHOTONS",
