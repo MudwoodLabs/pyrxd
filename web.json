@@ -242,16 +242,25 @@
       "/pyrxd/concepts/glossary.html": 1,
       "/pyrxd/how-to/troubleshoot-common-errors.html": 1,
       "/pyrxd/htlc-handshake-wire-format.html": 1,
+      "/pyrxd/plans/2026-05-11-ship-parallel-miner-plan.html": 1,
+      "/pyrxd/reference/counter-chain-support.html": 1,
       "/pyrxd/reference/glyph-token-protocol-spec.html": 1,
       "/pyrxd/reference/index.html": 1,
       "/pyrxd/reference/mutation-survivors/coordinator.html": 1,
+      "/pyrxd/reference/mutation-survivors/fee.html": 1,
       "/pyrxd/reference/mutation-survivors/glyph.html": 1,
       "/pyrxd/reference/mutation-survivors/index.html": 1,
       "/pyrxd/reference/mutation-survivors/mint.html": 1,
+      "/pyrxd/reference/mutation-survivors/network.html": 1,
       "/pyrxd/reference/mutation-survivors/swap.html": 1,
       "/pyrxd/reference/mutation-survivors/wallet.html": 1,
+      "/pyrxd/solutions/design-decisions/spv-swap-deprecated-primitive-retained.html": 1,
       "/pyrxd/solutions/design-decisions/usdc-corridor-is-issuer-trusted-not-trustless.html": 1,
+      "/pyrxd/swap-order-wire-format.html": 1,
       "/pyrxd/threat-model.html": 1
+    },
+    "2026-12-23": {
+      "/pyrxd/how-to/receive-and-check-balance.html": 1
     }
   },
   "visits": {
@@ -497,16 +506,25 @@
       "/pyrxd/concepts/glossary.html": 1,
       "/pyrxd/how-to/troubleshoot-common-errors.html": 1,
       "/pyrxd/htlc-handshake-wire-format.html": 1,
+      "/pyrxd/plans/2026-05-11-ship-parallel-miner-plan.html": 1,
+      "/pyrxd/reference/counter-chain-support.html": 1,
       "/pyrxd/reference/glyph-token-protocol-spec.html": 1,
       "/pyrxd/reference/index.html": 1,
       "/pyrxd/reference/mutation-survivors/coordinator.html": 1,
+      "/pyrxd/reference/mutation-survivors/fee.html": 1,
       "/pyrxd/reference/mutation-survivors/glyph.html": 1,
       "/pyrxd/reference/mutation-survivors/index.html": 1,
       "/pyrxd/reference/mutation-survivors/mint.html": 1,
+      "/pyrxd/reference/mutation-survivors/network.html": 1,
       "/pyrxd/reference/mutation-survivors/swap.html": 1,
       "/pyrxd/reference/mutation-survivors/wallet.html": 1,
+      "/pyrxd/solutions/design-decisions/spv-swap-deprecated-primitive-retained.html": 1,
       "/pyrxd/solutions/design-decisions/usdc-corridor-is-issuer-trusted-not-trustless.html": 1,
+      "/pyrxd/swap-order-wire-format.html": 1,
       "/pyrxd/threat-model.html": 1
+    },
+    "2026-12-23": {
+      "/pyrxd/how-to/receive-and-check-balance.html": 1
     }
   }
 }
