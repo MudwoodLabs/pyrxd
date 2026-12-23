@@ -15,7 +15,7 @@ on empty input rather than passing on it.
 
 | ID | What it enforces | Where it runs | Required? |
 |---|---|---|---|
-| N1 to N4 | Guard tests over the source tree and workflows. Built in sibling PRs: see `tests/test_*` and their docstrings for what each guards | The `test` jobs in `ci.yml` (part of `task ci`) | Only as part of `test (3.10)`, `test (3.11)`, `test (3.12)` |
+| N1 to N4 | Guard tests over the source tree and workflows. Built in sibling PRs: see `tests/test_*` and their docstrings for what each guards | The `test` jobs in `ci.yml` (part of `task ci`) | Only as part of `test (3.11)`, `test (3.12)` |
 | N5 | The PR body declares `Review tier: <0\|1\|2>` at least as high as the diff computes from the Tier 2 table in `.claude/defensive-profile.md`, plus a `Mythos:` line for tier 2. Also fails if the table is empty or lists a path that no longer exists | `funnel.yml`, job `pr-checks` (`scripts/funnel/review_tier.py`) | No |
 | N6 | A PR titled `fix...` ships a test that fails on the base commit and passes on head. A collection error on base does not count | `funnel.yml`, job `fails-on-base` (`scripts/funnel/fails_on_base.py`) | No |
 | N7 | A PR that changes `src/` updates `CHANGELOG.md`, or only refreshes the checkpoint data file, or has `Changelog: none — <reason>` in the body | `funnel.yml`, job `pr-checks` (`scripts/funnel/changelog_or_reason.py`) | No |
@@ -24,11 +24,11 @@ on empty input rather than passing on it.
 | N10 | After a merge, the tree on main equals the tree of the PR head, and every required context passed on that head | `funnel.yml`, job `merged-tree`, on push to main (`scripts/funnel/merged_tree_equals_tested.py`) | No |
 | N11 | No scheduled workflow has failed its last three completed scheduled runs | Agent-run: `scripts/funnel/scheduled_lanes.py` with `gh` | No |
 | N12 | Live branch protection equals `_REQUIRED_CHECKS` and the list in `scripts/post-public-flip.sh`. Needs an admin token | Agent-run: `scripts/funnel/protection_matches_pin.py` | No |
-| N13 | A test that passes having run no assertion fails the session, unless pinned in `tests/expected_assertionless.py`. Built in a sibling PR: see `tests/conftest.py` | The test run, inside the `test` jobs | Only as part of `test (3.10)`, `test (3.11)`, `test (3.12)` |
+| N13 | A test that passes having run no assertion fails the session, unless pinned in `tests/expected_assertionless.py`. Built in a sibling PR: see `tests/conftest.py` | The test run, inside the `test` jobs | Only as part of `test (3.11)`, `test (3.12)` |
 
-The nine required contexts today are `test (3.12)`, `test (3.11)`, `test (3.10)`, `lint`,
-`Scan for leaked secrets`, `Analyze (Python)`, `scan-pr / osv-scan`, `leak-scan` and
-`counter-leg artifacts rebuild`. The authoritative list is `_REQUIRED_CHECKS` in
+The nine required contexts today are `test (3.12)`, `test (3.11)`, `lint`,
+`Scan for leaked secrets`, `Analyze (Python)`, `scan-pr / osv-scan`, `leak-scan`,
+`counter-leg artifacts rebuild` and `proof lines`. The authoritative list is `_REQUIRED_CHECKS` in
 `tests/test_ci_workflows_check_every_pr_base.py`.
 
 Making an advisory check required changes three things in one PR: branch protection, `_REQUIRED_CHECKS`, and
