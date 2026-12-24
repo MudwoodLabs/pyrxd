@@ -275,8 +275,9 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
       modifier letter such as ``ᵀ``) is flagged on its own, and at least one flagged word was judged;
     * with ``prose=True`` (running text), ONE flagged word of one or two letters
       that fails only the alphabet test and is a whole whitespace-separated
-      token is excused when every neighbouring token holds a word of the same
-      script that passes it, so the ``"о"`` in ``"мир о любви"`` does not make
+      token is excused when every neighbouring token is itself one word of the
+      same script that passes it (punctuation attached to a neighbour, as in
+      ``"мир, о любви"``, makes it mimicry), so the ``"о"`` in ``"мир о любви"`` does not make
       the sentence mimicry. Only one such word is excused per text:
       ``"ВТС"``, ``"ВТ-С"``, ``"ВТ - С"``, ``"ВТ ⊂"``, ``"Т О К Е Н"`` and honest
       ``"мир о любви и с ней"`` are mimicry; a two-letter look-alike at the end

@@ -927,8 +927,8 @@ code rather than assumed:
    mimicry. The description is read as prose: one word of one or two
    letters standing alone between spaces, such as "о" in "мир о любви",
    does not make it mimicry when the words beside it show the same
-   alphabet; a
-   second such word does. Loosening the check so honest names are not
+   alphabet and carry no punctuation; a second such word does, and so
+   does punctuation beside it ("мир, о любви"). Loosening the check so honest names are not
    flagged at all was tried and dropped (#727): every looser rule let some
    spoof through with no warning.
 
