@@ -760,6 +760,16 @@ async def read_btc_funding_conflict(
             named.setdefault(spender_txid, []).append(key)
         if len(readers) - unanswered < vouch:
             unread_inputs.append(where)
+            if named:
+                reasons.append(
+                    f"{where}: "
+                    + ", ".join(f"tx {k} is named by {len(set(v))} source(s)" for k, v in sorted(named.items()))
+                    + f", and fewer than {vouch} source(s) answered"
+                )
+            elif unspent:
+                reasons.append(f"{where}: {', '.join(unspent)} hold(s) it unspent, and fewer than {vouch} answered")
+            else:
+                reasons.append(f"{where}: fewer than {vouch} source(s) answered")
             continue
         if proof is not None:
             continue  # read only for the refusals above
@@ -843,7 +853,6 @@ async def read_btc_funding_conflict(
     if proof is not None:
         return proof
     if unread_inputs:
-        reasons.extend(f"{where}: fewer than {vouch} source(s) answered" for where in unread_inputs)
         open_inputs += len(unread_inputs)  # a retry may prove the conflict at one of them
     return answer(
         False,
