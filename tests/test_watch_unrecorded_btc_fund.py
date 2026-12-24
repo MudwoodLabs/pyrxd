@@ -739,8 +739,8 @@ async def test_a_buried_spender_one_source_names_keeps_the_double_spend_branch(t
     assert d.situation.endswith(SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX) is late, d.situation
 
 
-def _one_source_names(w: _Tower, other: str, confs: int):
-    """Outspend reads where source 0 names *other* as the HTLC's spender, and every source reads it
+def _one_source_names(w: _Tower, other: str, confs: int, liar: int = 0):
+    """Outspend reads where source *liar* names *other* as the HTLC's spender, and every source reads it
     *confs* deep (a real transaction, unrelated to the swap)."""
     for s in w.sources:
         real = s.confirmations
@@ -751,10 +751,10 @@ def _one_source_names(w: _Tower, other: str, confs: int):
         s.confirmations = confirmations
     fns = [_outspend(s) for s in w.sources]
 
-    async def liar(_txid, _vout):
+    async def names_it(_txid, _vout):
         return True, other
 
-    fns[0] = liar
+    fns[liar] = names_it
     return fns
 
 
@@ -1189,6 +1189,59 @@ async def test_an_ack_of_an_unassessable_claim_page_holds_for_one_repage_bound(t
     assert later.decision.situation != d.situation, later.decision.situation
     assert len(w.channel.sent) == 2 and w.channel.sent[-1].severity is Severity.CRITICAL
     assert w.alerter.unacked_critical_count() == 1
+
+
+async def _assert_an_ack_holds_for_one_repage_bound(w: _Tower) -> tuple[str, str]:
+    """Tick, ACK the CRITICAL it sends, tick just inside one repage bound (nothing new goes out) and just
+    past it (a new CRITICAL goes out under another situation). Returns both situations."""
+    now = [1000.0]
+    rec = w.reconciler(clock=lambda: now[0])
+    bound = reconcile_error_repage_s(_policy(), 6)
+    (first,) = await rec.tick()
+    d = first.decision
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL], (d.situation, d.reason)
+    assert w.alerter.ack(SWAP, f"{d.intent.value}:{d.situation}") is True
+
+    now[0] += bound - 1.0  # inside the bound: the ACK holds
+    await rec.tick()
+    assert len(w.channel.sent) == 1 and w.alerter.unacked_critical_count() == 0
+
+    now[0] += 2.0  # past the bound: the same lie pages again
+    (later,) = await rec.tick()
+    assert later.decision.intent is d.intent, later.decision.reason
+    assert later.decision.situation != d.situation, later.decision.situation
+    assert len(w.channel.sent) == 2 and w.channel.sent[-1].severity is Severity.CRITICAL
+    assert w.alerter.unacked_critical_count() == 1
+    return d.situation, later.decision.situation
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_an_ack_of_a_too_late_unassessable_claim_page_holds_for_one_repage_bound(tmp_path, liar):
+    """The fund is unconfirmed and too late to refund, and one source names a spender no source knows.
+    An ACK of that page holds inside one repage bound; past it the page goes out again under a new
+    situation (re-review of the final round of #1058, 1 and 3)."""
+    w = _quorum_tower(tmp_path, depth=0)
+    _names_an_unknown_spender(w, liar)
+    _age_to(w, _first_paging_depth(0) + 2)
+    first, later = await _assert_an_ack_holds_for_one_repage_bound(w)
+    unassessable = SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE_UNASSESSABLE
+    assert first == unassessable + SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX, first
+    assert later.startswith(first), later
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_an_ack_of_an_assessable_claim_page_holds_for_one_repage_bound(tmp_path, liar):
+    """The fund is confirmed, there is time left, and one source names a real unrelated transaction every
+    source reads buried. An ACK of the claim page holds inside one repage bound; past it the page goes
+    out again under a new situation (re-review of the final round of #1058, 1 and 3)."""
+    w = _quorum_tower(tmp_path, depth=1)
+    w.build_observer(_one_source_names(w, os.urandom(32).hex(), 100, liar))
+    _age_to(w, T_RXD + 1 - 60)
+    d = await w.decide()
+    assert d.intent is Intent.PAGE_CLAIM, d.reason
+    first, later = await _assert_an_ack_holds_for_one_repage_bound(w)
+    assert first == SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE, first
+    assert later.startswith(first), later
 
 
 @pytest.mark.parametrize("liar", [0, 2])
