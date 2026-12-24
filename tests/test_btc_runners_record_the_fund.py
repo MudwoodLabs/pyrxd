@@ -27,7 +27,7 @@ import pytest
 from pyrxd.btc_wallet import taproot as bt
 from pyrxd.btc_wallet.keys import generate_keypair
 from pyrxd.btc_wallet.payment import BtcUtxo, build_payment_tx
-from pyrxd.gravity.record_sink import JsonFileRecordSink
+from pyrxd.gravity.record_sink import JsonFileRecordSink, swap_record_path
 from pyrxd.gravity.swap_state import SwapRecord, SwapState
 from tests import test_two_host_recovery_phases as H
 
@@ -100,7 +100,7 @@ def _taker_fund_harness(btc_mod, tmp_path, monkeypatch):
 
     async def _resume(self, terms, *, sink, now_unix_s):
         called.append("resume_interrupted_fund")
-        assert sink.path == Path(args.local_out + ".swaprec.json")
+        assert sink.path == swap_record_path(args.local_out, terms.hashlock)
         return self.record.with_counter_lock(locked).with_state(SwapState.BTC_LOCKED)
 
     monkeypatch.setattr(btc_mod.SwapCoordinator, "taker_funds_btc", _forward)
@@ -112,7 +112,7 @@ def test_the_two_host_taker_resumes_this_swaps_interrupted_fund_from_the_record(
     btc_mod = H._load("btc_swap_two_host")
     args, terms, called = _taker_fund_harness(btc_mod, tmp_path, monkeypatch)
     pending = SwapRecord(state=SwapState.NEGOTIATED, terms=terms, pending_btc_funding_tx=_signed_funding_tx_hex(terms))
-    asyncio.run(JsonFileRecordSink(args.local_out + ".swaprec.json")(pending))
+    asyncio.run(JsonFileRecordSink(swap_record_path(args.local_out, terms.hashlock))(pending))
     asyncio.run(btc_mod.taker_phase_fund(args))
     assert called == ["resume_interrupted_fund"]
 
@@ -126,8 +126,9 @@ def test_the_two_host_taker_funds_forward_when_there_is_no_interrupted_fund(tmp_
 
 def test_the_two_host_coordinator_writes_the_record_beside_the_run_keys(tmp_path):
     btc_mod = H._load("btc_swap_two_host")
-    sink = btc_mod._record_sink(str(tmp_path / "run.json"))
-    assert sink.path == Path(str(tmp_path / "run.json") + ".swaprec.json")
+    hashlock = b"\x5a" * 32
+    sink = btc_mod._record_sink(str(tmp_path / "run.json"), hashlock)
+    assert sink.path == Path(str(tmp_path / "run.json") + f".{hashlock.hex()}.swaprec.json")
 
 
 class TestDustResumeReadsTheTxidFromTheRecord:
@@ -143,8 +144,8 @@ class TestDustResumeReadsTheTxidFromTheRecord:
         terms = self._terms(tmp_path, monkeypatch)
         keys = str(tmp_path / "keys.json")
         rec = SwapRecord(state=SwapState.NEGOTIATED, terms=terms, pending_btc_funding_tx=_signed_funding_tx_hex(terms))
-        asyncio.run(JsonFileRecordSink(keys + ".swaprec.json")(rec))
-        assert self._mod()._funding_txid_from_record(keys) == rec.pending_btc_funding_txid
+        asyncio.run(JsonFileRecordSink(swap_record_path(keys, terms.hashlock))(rec))
+        assert self._mod()._funding_txid_from_record(keys, terms.hashlock) == rec.pending_btc_funding_txid
 
     def test_a_completed_fund(self, tmp_path, monkeypatch):
         terms = self._terms(tmp_path, monkeypatch)
@@ -162,9 +163,9 @@ class TestDustResumeReadsTheTxidFromTheRecord:
             ),
             state=SwapState.BTC_LOCKED,
         )
-        asyncio.run(JsonFileRecordSink(keys + ".swaprec.json")(rec))
-        assert self._mod()._funding_txid_from_record(keys) == "aa" * 32
+        asyncio.run(JsonFileRecordSink(swap_record_path(keys, terms.hashlock))(rec))
+        assert self._mod()._funding_txid_from_record(keys, terms.hashlock) == "aa" * 32
 
     def test_no_record_is_refused_not_guessed(self, tmp_path):
         with pytest.raises(SystemExit, match="no swap record"):
-            self._mod()._funding_txid_from_record(str(tmp_path / "keys.json"))
+            self._mod()._funding_txid_from_record(str(tmp_path / "keys.json"), b"\x5a" * 32)

@@ -1725,9 +1725,7 @@ def _coordinator(args, *, terms, eth_leg, rxd_leg, keys_out, record=None, phase=
 
 
 def _record_sink(keys_out, hashlock: bytes) -> JsonFileRecordSink:
-    """This swap's record file beside the run's local state and seen-store, keyed by its hashlock
-    (``swap_record_sink``, #504 item 3); a record an older pyrxd saved at ``<keys_out>.swaprec.json``
-    is still read."""
+    """This swap's record beside the run's local state, keyed by H (``swap_record_sink``, #504)."""
     return swap_record_sink(keys_out, hashlock)
 
 

@@ -38,7 +38,9 @@ class JsonFileRecordSink:
     addresses, amounts and counterparties.
     """
 
-    def __init__(self, path: str | Path, *, legacy_path: str | Path | None = None, hashlock: bytes | None = None) -> None:
+    def __init__(
+        self, path: str | Path, *, legacy_path: str | Path | None = None, hashlock: bytes | None = None
+    ) -> None:
         self._path = Path(path).expanduser()
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if (legacy_path is None) != (hashlock is None):

@@ -1463,11 +1463,7 @@ async def run_sepolia_dust(args: argparse.Namespace) -> None:
         )
         # On a resume the swap may be past NEGOTIATED; the preflight then builds on the persisted
         # record, so an in-flight swap is not refused the negotiation-time checks it already passed.
-        persisted = (
-            swap_record_sink(args.keys_out, pre_terms.hashlock).load_record()
-            if args.resume
-            else None
-        )
+        persisted = swap_record_sink(args.keys_out, pre_terms.hashlock).load_record() if args.resume else None
         # On a resume the covenant may already be funded (and deep): read its depth, so the
         # coordinator does not project the whole wait for a funding that already exists.
         funding_confs = (
