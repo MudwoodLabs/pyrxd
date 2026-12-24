@@ -38,13 +38,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--keys-out`, the record sinks of pyrxd 0.24 to 0.30 refuse to load the marker there or write over
   it ("is a list, not an object") rather than read "no record"; 0.23 and earlier write without
   reading first and would overwrite it. That refusal protects a runner only where it reads the record
-  before acting: every runner does from 0.27 on, and before 0.27 only `eth_swap_run.py --resume`
-  does. To run a swap on 0.30 again, the old path must be absent or hold the marker: copy the swap's
+  before acting. From 0.27 on every runner reads it before funding the counter leg, but a fresh run
+  may already have locked the asset by then (it then waits for its `t_rxd` refund); before 0.27 only
+  `eth_swap_run.py --resume` reads it first. To run a swap on 0.30 again, the old path must be absent or hold the marker: copy the swap's
   current `<--keys-out>.<H>.swaprec.json` to `<--keys-out>.swaprec.json` (the record format is
   unchanged) and move the `<H>` file aside. Never restore the `.migrated-<H>` copy instead: it
   predates everything this version recorded. If the old path holds another swap's record, a swap
   from that `--keys-out` cannot be taken back to 0.30 by copying files; finish it on this version.
-  An abandon note written after such a rollback is not carried back.
+  An abandon note written after such a rollback is carried back by the next write only if no note
+  already exists beside the `<H>` record.
 
   An old-path file that cannot be read, or whose hashlock is not 32 bytes of hex, refuses every read
   and write of every swap run from that `--keys-out` until it is inspected, because whose record it
