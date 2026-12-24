@@ -128,12 +128,20 @@ server reported shows no block number, as `pyrxd verify` reports none.
 The pages link at most 4,032 headers past the newest checkpoint. The CLI
 uses the same cap, but after `pyrxd headers sync` it counts the 4,032 from
 the newest header in its local cache of verified headers, which keeps an
-installed release verifying new marks between releases; the pages have no
-such cache yet (#826). They require one confirmation (the block itself) and try to
+installed release verifying new marks between releases. The pages have no
+such cache and are not getting one (#826): they deploy from `main`, so each
+checkpoint refresh extends their reach. They require one confirmation (the block itself) and try to
 prove up to six, or as many as the server reports if that is fewer, so a
 server whose tip is short still verifies to the depth it can prove; a
 block at or below a checkpoint is proved as deep as the newest
-checkpoint. The server's confirmation count is shown beside the proved
+checkpoint. Pyodide's `hashlib` has no SHA-512/256, so pyrxd's own
+Python computes every header's hash, on the page's one thread. The page
+has it do that 64 headers at a time as each range arrives
+(`remember_block_hashes` in `glue.py`), so the browser can draw and
+answer clicks in between, and the verification then looks those hashes
+up. That function takes headers, never hashes, and a header it was not
+given is hashed during the verification, so this changes when the work
+happens and not the answer. The server's confirmation count is shown beside the proved
 depth, labelled as the server's.
 
 It is not a second implementation of anything. Both pages read the one
