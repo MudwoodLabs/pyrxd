@@ -1195,9 +1195,9 @@ def _with_verified_block(
         client_a, label_a, _client_b, _label_b = _inspect._endpoint_pair(ctx)
         # The anchor may have come from another endpoint of the same source, the pinned one being
         # unreachable: ask that one for the proof.
-        for client, label in _inspect._same_source_fallbacks(ctx, label_a):
+        for make, label in _inspect._same_source_fallbacks(ctx, label_a):
             if label == anchor.get("source"):
-                return client, label
+                return make(), label
         return client_a, label_a
 
     try:
@@ -1279,8 +1279,9 @@ def _anchor_of(ctx: CliContext, payload: dict, *, min_confirmations: int, prefer
         # another's. A server that answered, with anything, ends it.
         client_a, label_a, _client_b, _label_b = _inspect._endpoint_pair(ctx)
         failures: list[tuple[str, NetworkError]] = []
-        for client, label in [(client_a, label_a), *_inspect._same_source_fallbacks(ctx, label_a)]:
+        for make, label in [(lambda: client_a, label_a), *_inspect._same_source_fallbacks(ctx, label_a)]:
             asked.append(label)
+            client = make()
             try:
                 async with client:  # type: ignore[attr-defined]
                     anchor = await resolve_anchor_from(
@@ -1332,7 +1333,7 @@ def _anchor_of(ctx: CliContext, payload: dict, *, min_confirmations: int, prefer
         raise NetworkBoundaryError(
             "could not establish which block the mark is in",
             cause=str(redact_endpoints_in(str(exc), _inspect._endpoint_urls(ctx))),
-            fix=f"check that {' or '.join(map(redacted_url, tried))} is reachable; without a block there is no mark claim to check",
+            fix=f"check that {' or '.join(redacted_url(u) for u in tried)} is reachable; without a block there is no mark claim to check",
         ) from exc
 
 

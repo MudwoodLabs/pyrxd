@@ -98,6 +98,7 @@ from ..security.errors import (
     RpcMethodNotFound,
     ServerInconsistencyError,
     TlsPinMismatchError,
+    TransportError,
     ValidationError,
 )
 from .redaction import redact_endpoint_secrets
@@ -623,13 +624,17 @@ def group_by_source(urls: Iterable[str]) -> list[tuple[SourceKey, list[str]]]:
 #: next URL of one source until it says something more convenient is not failover.
 _UNREACHABLE = (NetworkError, OSError, TimeoutError)
 
+#: :class:`NetworkError` subclasses that say the server was NOT heard from. They fail over, as their
+#: base class does; listed so that every public subclass is classified one way or the other.
+_SILENCE: tuple[type[NetworkError], ...] = (TransportError,)
+
 #: :class:`NetworkError` subclasses that are ANSWERS, not silence, and so are raised as-is by a
 #: same-source failover even though :data:`_UNREACHABLE` would otherwise catch them as their base
 #: class. A pin mismatch says this URL is not the server that was pinned; an inconsistency, a depth
 #: below the requirement, a fee or policy refusal and "method not found" are each what the server
 #: said. Moving on to the next URL until one says something friendlier would turn a substituted
 #: server, or a stale one, into a silent success. Every public ``NetworkError`` subclass in
-#: :mod:`pyrxd.security.errors` must be listed here (a test enumerates them), so a new verdict
+#: :mod:`pyrxd.security.errors` must be listed here or in ``_SILENCE`` (a test enumerates them), so a new verdict
 #: type cannot fall through to failover unnoticed.
 _ANSWERS: tuple[type[NetworkError], ...] = (
     TlsPinMismatchError,

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import logging
 import textwrap
 from collections.abc import Callable, Mapping, Sequence
@@ -1223,13 +1224,13 @@ def _pinned_client(profile: NetworkProfile, endpoint: Endpoint) -> FailoverElect
     )
 
 
-def _same_source_fallbacks(ctx: CliContext, url: str) -> list[tuple[object, str]]:
-    """``(client, label)`` for every OTHER configured endpoint of *url*'s source, in config order.
+def _same_source_fallbacks(ctx: CliContext, url: str) -> list[tuple[Callable[[], object], str]]:
+    """``(make_client, label)`` for every OTHER configured endpoint of *url*'s source, in config order.
 
     What a read pinned to *url* may try when *url* cannot be heard from
     (:func:`_is_transport_failure`). Each client is pinned to its own URL, and all have the same
     ``Endpoint.source`` as *url*, so trying one changes the label but not who is being counted.
-    Empty with a ``client_factory``, with no usable configuration, when *url* is not a configured
+    No client is built until one is asked for. Empty with a ``client_factory``, with no usable configuration, when *url* is not a configured
     endpoint, and when its source has no other.
     """
     config = getattr(ctx, "config", None)
@@ -1240,7 +1241,9 @@ def _same_source_fallbacks(ctx: CliContext, url: str) -> list[tuple[object, str]
     if pinned is None:
         return []
     return [
-        (_pinned_client(profile, e), e.url) for e in profile.endpoints if e.url != url and e.source == pinned.source
+        (functools.partial(_pinned_client, profile, e), e.url)
+        for e in profile.endpoints
+        if e.url != url and e.source == pinned.source
     ]
 
 
@@ -1437,8 +1440,9 @@ async def _name_at_mark(
             fallbacks = _same_source_fallbacks(ctx, label)
             if not fallbacks:
                 return client, label
-            for index, (candidate, url) in enumerate([(client, label), *fallbacks]):
-                if index:
+            for make, url in [(lambda: client, label), *fallbacks]:
+                candidate = make()
+                if candidate is not client:
                     await stack.enter_async_context(candidate)  # type: ignore[arg-type]
                 try:
                     await candidate.get_tip_height()  # type: ignore[attr-defined]

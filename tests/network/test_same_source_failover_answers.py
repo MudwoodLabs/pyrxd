@@ -28,6 +28,7 @@ from pyrxd.security.errors import (
     RpcMethodNotFound,
     ServerInconsistencyError,
     TlsPinMismatchError,
+    TransportError,
     ValidationError,
 )
 
@@ -84,7 +85,7 @@ async def test_an_answer_from_the_first_url_is_not_failed_over(answer):
 
 @pytest.mark.parametrize(
     "silence",
-    [NetworkError("connection refused"), OSError("unreachable"), TimeoutError()],
+    [NetworkError("connection refused"), TransportError("connection lost"), OSError("unreachable"), TimeoutError()],
     ids=lambda e: type(e).__name__,
 )
 async def test_silence_from_the_first_url_still_fails_over(silence):
@@ -95,11 +96,14 @@ async def test_silence_from_the_first_url_still_fails_over(silence):
 
 
 def test_every_public_network_error_subclass_is_classified_as_an_answer():
-    """Derived from the type: a new verdict class added to security.errors must be classified."""
-    unclassified = [
-        cls.__name__ for cls in _public_network_error_subclasses() if not issubclass(cls, source_identity._ANSWERS)
+    """Derived from the type: a new verdict class added to security.errors must be classified, as an
+    answer or as silence, and not both."""
+    misclassified = [
+        cls.__name__
+        for cls in _public_network_error_subclasses()
+        if issubclass(cls, source_identity._ANSWERS) == issubclass(cls, source_identity._SILENCE)
     ]
-    assert unclassified == []
+    assert misclassified == []
 
 
 # ── NetworkProfile duplicates ────────────────────────────────────────────────
