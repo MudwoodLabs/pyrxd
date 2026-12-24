@@ -19,8 +19,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`pyrxd.btc_wallet.disposition.read_btc_funding_conflict`). Any source that names the funding
   transaction as a spender, or reports it mined, or names a spender that pays the HTLC, keeps the
   refusal, at whichever input it reads that; an input any source holds unspent proves nothing, and an
-  input fewer than a quorum of sources answered for holds the proof back. When the reads that failed could still complete
-  the proof, it raises a retryable `NetworkError`. It cannot see BTC sent to the HTLC by a transaction
+  input fewer than a quorum of sources answered for holds the proof back. When the reads that failed might still complete
+  the proof, it raises a retryable `NetworkError` (it can also do so where they could not: the safe
+  side). A Bitcoin Core reader cannot read the spender of an input more than 2,016 blocks old. It cannot see BTC sent to the HTLC by a transaction
   with other inputs.
 
 ### Fixed
@@ -34,7 +35,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   warn. A refund page that falls due while it is too late is marked urgent. The rule has no margin, and the covenant's age comes from a
   quorum and a majority of the RXD sources
   (`MultiSourceRxdChainSource.covenant_confirmations_by_quorum`), so one source over-reporting cannot
-  raise it. A single-source RXD tower, and a tick whose quorum read fails, page nothing here. The page
+  raise it. A tower started with one RXD URL, and a tick whose quorum read fails, page nothing here. A
+  spender one BTC source serves and no quorum knows pages as an unassessable claim with the
+  double-spend check, not as a reconcile error. The page
   is never autonomous.
 
 ## [0.30.0] — 2026-12-23

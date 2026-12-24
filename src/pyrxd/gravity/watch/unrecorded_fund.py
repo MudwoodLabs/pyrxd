@@ -31,8 +31,8 @@ The tower now treats such a record as an UNRECORDED lock:
   double-spend only if they show neither the spender nor the fund confirmed (with the fund confirmed,
   to record the lock and follow the swap). Each advice has its own situation. Any
   other page of those rules stands, and a refund page is made urgent. The covenant's depth is read
-  only from an RXD source with ``covenant_confirmations_by_quorum``, and a failed read pages nothing (F3 above), so a single-source
-  tower keeps the pre-#982 silence (combined Mythos pass, 1.1);
+  only from an RXD source with ``covenant_confirmations_by_quorum``, and a failed read pages nothing (F3 above), so a tower started
+  with one RXD URL keeps the pre-#982 silence (combined Mythos pass, 1.1);
 * a fund that went quiet (BTC confirmed at least ``G`` deep on some source, nothing else due) pages
   ``PAGE_RESUME_FUND`` once, at WARN.
 

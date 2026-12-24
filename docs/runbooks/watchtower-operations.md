@@ -558,10 +558,15 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
     passes. Once that double-spend is buried, end the record with `abandon_unfunded` (#983): it
     accepts a record holding the funding bytes when a quorum of the BTC leg's sources shows one
     funding input spent, at least 6 and at least `btc_claim_reorg_depth` deep, by a transaction that
-    does not pay the HTLC. Until then it refuses (a `NetworkError` when the reads that failed could
-    still complete the proof: retry), and the page repeats;
+    does not pay the HTLC, and no source reports the funding mined, names it as a spender, or holds
+    that input unspent. Until then it refuses (a `NetworkError` when the reads that failed might still
+    complete the proof: retry; it can also say so when they could not), and the page repeats. A
+    Bitcoin Core reader cannot find a spender more than 2,016 blocks below its tip, so a funding input
+    older than that never reads on it, and the retry never clears: prove the conflict on Esplora
+    sources instead;
   - if a source reports the fund mined but no quorum depth was read, the page says so: check its
-    depth on sources you trust before choosing between the two steps here;
+    depth on sources you trust before choosing between the two steps here. This variant shares the
+    `unrecorded_fund_too_late` situation, so an ACK of either covers the other;
   - `unrecorded_fund_too_late_confirmed`: a quorum sees the fund confirmed. Run `resume_interrupted_fund` to record the
     lock (a confirmed fund is recorded, not re-sent), then `taker_refund_btc` once `t_btc` has passed.
     The maker can claim first;
@@ -575,15 +580,23 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
 
   A tick whose BTC depth reads fail for a confirmed fund pages under `unrecorded_fund_too_late` (or
   `unrecorded_fund_too_late_spent` with a spender named), so an ACK of the confirmed page does not
-  cover it. Its text says no quorum depth was read when some source reports the fund mined, and "no
-  source reports it" when every depth read failed. In the same way, a claim page with the `.too_late`
+  cover it. Its text says no quorum depth was read when some source reports the fund mined. When every
+  depth read failed it reads like the unconfirmed page ("no source reports it", "no quorum of BTC
+  sources sees it confirmed"), with nothing saying the reads failed: if you know the fund confirmed,
+  check it before double-spending (a double-spend of a confirmed fund's input cannot confirm, so it
+  only costs time). In the same way, a claim page with the `.too_late`
   step and the plain claim page alternate when the RXD covenant-depth read or the BTC depth read fails
   on some ticks: each change of situation pages again, and a tick whose covenant-depth read failed
   pages without the check-then-double-spend step (follow the last page that carried it). This is
   accepted noise: the alternative is a failed read that silences the page.
 
+  A spender that one source serves and no quorum of sources knows (its depth cannot be read) pages
+  as an unassessable claim race with the same check-then-double-spend step, not as a reconcile error.
+
   Limits: the page needs the default multi-source RXD reader (`MultiSourceRxdChainSource`). A
-  single-source tower, and a tick whose quorum depth read fails, page nothing here (a failure must not
+  tower started with one RXD URL (the CLI then uses that source alone), and a tick whose quorum depth
+  read fails, page nothing here; a `MultiSourceRxdChainSource` built over one source with quorum 1
+  lets that one source decide the page (a failure must not
   page a healthy fund every tick). With two RXD sources, one that lags or does not see the covenant
   holds the page off too; three distinct operators tolerate one. On those, check by hand any `negotiated` record that holds
   funding bytes and whose covenant is ageing. Before engagement the outspend sources are

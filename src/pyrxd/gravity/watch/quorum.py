@@ -336,7 +336,7 @@ class ChainObserver(Observer):
         view = unrecorded_lock_view(record, locator)
         tip = await self._rxd.tip_height()
         deepest = await self._deepest_funding_confirmations(locator.funding_outpoint.txid)
-        fields = await self._observe_btc(view, None)
+        fields = await self._observe_btc(view, None, unrecorded=True)
         spend_seen = bool(fields["maker_has_claimed_btc"] or fields.get("btc_spenders_named", False))
         engaged = unrecorded_fund_engaged(
             record,
@@ -424,9 +424,14 @@ class ChainObserver(Observer):
                 asset_locked = ChainHeight(candidate)
         return tip, asset_locked
 
-    async def _observe_btc(self, record: SwapRecord, asset_locked: ChainHeight | None) -> dict[str, Any]:
+    async def _observe_btc(
+        self, record: SwapRecord, asset_locked: ChainHeight | None, *, unrecorded: bool = False
+    ) -> dict[str, Any]:
         """The BTC counter-leg fields of :class:`Observations` for *record* (its claim, the claim's
-        depth, the funding depth when a refund is in view, and the spender classification)."""
+        depth, the funding depth when a refund is in view, and the spender classification). For an
+        *unrecorded* fund, a claim whose depth no quorum can read leaves the depth unread instead of
+        raising: one source serving a spender no other source knows must not turn the #982 page into a
+        reconcile error (Mythos review of #1058, F2); decide() pages such a claim as unassessable."""
         if self._btc is None:
             raise ValidationError("ChainObserver has no BtcClaimSource for a BTC swap")
         maker_claimed = False
@@ -450,7 +455,12 @@ class ChainObserver(Observer):
                     spend.get("btc_disposition") is BtcDispositionKind.REFUNDED and not spend.get("btc_single_source")
                 )
             ):
-                btc_confs = await self._btc.confirmations(claim_txid)
+                try:
+                    btc_confs = await self._btc.confirmations(claim_txid)
+                except NetworkError as exc:
+                    if not unrecorded:
+                        raise
+                    logger.info("claim depth unread for an unrecorded BTC fund (%s)", exc)
             # BTC-refund maturity: read the FUNDING outpoint depth ONLY when heading toward a BTC refund
             # (avoids a per-tick quorum round-trip for every swap on every tick). decide() gates the
             # autonomous refund on funding >= t_btc; a None here keeps decide() fail-closed. At
