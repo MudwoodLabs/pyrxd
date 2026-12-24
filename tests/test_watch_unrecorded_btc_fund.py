@@ -10,8 +10,9 @@ record's own bytes pay, as a lock, and pages:
   ``resume_interrupted_fund``, with no autonomy and situation tags of their own;
 * a fund that went quiet (``PAGE_RESUME_FUND``, WARN, once) when some source sees it ``G`` deep;
 * nothing for a healthy fund in flight, and no covenant read until the BTC side gives a reason. A
-  fund not yet engaged stays silent near t_rxd too: a known gap (combined Mythos pass, 1.1), pinned
-  below and tracked for a design of its own.
+  fund not yet engaged pages CRITICAL once one confirming now could no longer be refunded before t_rxd
+  (#982), read from the covenant's depth as a quorum of RXD sources vouches for it; a source without
+  that read keeps the old silence (combined Mythos pass, 1.1).
 
 The chain is ``tests._fake_btc_chain`` with a real funding transaction paying a real Taproot HTLC
 built from the terms' keys. Reads go through the production ``MultiSourceBtcFundingReader`` (quorum 2
@@ -37,6 +38,7 @@ from pyrxd.gravity.watch.decide import (
     SITUATION_CLAIM_RACE,
     SITUATION_UNRECORDED_FUND_PREFIX,
     SITUATION_UNRECORDED_FUND_STOPPED,
+    SITUATION_UNRECORDED_FUND_TOO_LATE,
     Intent,
     Observations,
     decide,
@@ -54,7 +56,7 @@ from pyrxd.gravity.watch.unrecorded_fund import (
 from pyrxd.network.bitcoin import MultiSourceBtcFundingReader
 from pyrxd.security.errors import NetworkError, ValidationError
 from pyrxd.security.units import ChainHeight, Confirmations
-from tests._fake_btc_chain import AMOUNT_SATS, REFUND_SPK, FakeBtcChain, FakeBtcSource, _xonly
+from tests._fake_btc_chain import AMOUNT_SATS, REFUND_SPK, T_BTC_BLOCKS, FakeBtcChain, FakeBtcSource, _xonly
 from tests.test_swap_coordinator import _terms
 from tests.test_watch_btc_spender_classification import BURIAL, COV_CONFS, T_RXD, TIP, _outspend, _policy
 
@@ -468,17 +470,193 @@ async def test_one_source_claiming_an_unseen_fund_near_t_rxd_pages_critical_and_
 
 
 @pytest.mark.parametrize("seen", [True, False], ids=["in-mempool", "seen-by-no-source"])
-async def test_known_gap_a_fund_not_yet_engaged_near_t_rxd_is_watched(tmp_path, seen):
-    """Pinned known gap (combined Mythos pass, 1.1): a fund not yet engaged (unconfirmed, or seen by no
-    source) is watched in silence near t_rxd, though bytes that confirm then let the maker refund the
-    covenant and still claim the BTC. Two attempts to page it were wrong (too late; the tower's margin
-    is not the runner's), so it waits for a design. When that lands, this test changes."""
+async def test_a_source_without_the_quorum_read_keeps_a_fund_not_yet_engaged_silent(tmp_path, seen):
+    """Before #982 every tower watched a fund not yet engaged in silence near t_rxd (combined Mythos pass,
+    1.1). The page now needs the covenant's depth from a quorum of RXD sources; a source without that
+    read (one source, or a reader that cannot vouch) keeps the old silence, and reads no covenant."""
     w = _Tower(tmp_path, depth=0)
     w.chain.funding_seen = seen
     w.near_t_rxd()
     (res,) = await w.reconciler().tick()
     assert res.decision.intent is Intent.WATCH and w.channel.sent == []
     assert w.rxd.covenant_reads == 0
+
+
+# --------------------------------------------------------------------------- too late to refund (#982)
+
+
+class _QuorumRxd(_Rxd):
+    """A Radiant source that also answers the covenant's depth by quorum (``None``: too few see it)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.vouched: int | None = COV_CONFS
+        self.vouched_fails = False
+        self.vouched_reads = 0
+
+    async def covenant_confirmations_by_quorum(self, outpoint: str) -> Confirmations | None:
+        self.vouched_reads += 1
+        if self.vouched_fails:
+            raise NetworkError("covenant depth below quorum")
+        return None if self.vouched is None else Confirmations(self.vouched)
+
+
+def _quorum_tower(tmp_path, **kw) -> _Tower:
+    w = _Tower(tmp_path, **kw)
+    w.rxd = _QuorumRxd()
+    w.build_observer()
+    return w
+
+
+def _age_to(w: _Tower, confs: int) -> None:
+    w.rxd.tip = LOCKED_AT + confs - 1
+    w.rxd.cov_confs = confs
+    w.rxd.vouched = confs
+
+
+def _first_paging_depth() -> int:
+    """The covenant depth from which a fund of this module's terms confirming now could no longer be
+    refunded before t_rxd, by the rule itself (t_btc, burial and the 2:1 block intervals of ``_policy``)."""
+    needed = -(-(1 + T_BTC_BLOCKS + BURIAL) * 600 // 300) + 6
+    return T_RXD + 1 - needed + 1
+
+
+@pytest.mark.parametrize("seen", [True, False], ids=["in-mempool", "seen-by-no-source"])
+async def test_a_fund_not_yet_engaged_that_could_no_longer_be_refunded_pages_critical(tmp_path, seen):
+    w = _quorum_tower(tmp_path, depth=0)
+    w.chain.funding_seen = seen
+    w.near_t_rxd()
+    w.rxd.vouched = w.rxd.cov_confs
+    w.presign()
+    (res,) = await w.reconciler(executor=w.executor()).tick()
+    d = res.decision
+    assert d.intent is Intent.PAGE_SQUEEZED, d.reason
+    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE
+    assert "double-spend its funding input" in d.recommended_action and "abandon_unfunded" in d.recommended_action
+    assert d.autonomous_btc_refund is False and d.autonomous_asset_claim is False and res.executed is None
+    assert d.deadline_rxd_height == ChainHeight(T_RXD_OPENS)
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
+    assert w.rxd.covenant_reads == 0, "the max-depth covenant read stays off before engagement (F3)"
+
+
+async def test_the_page_starts_at_the_depth_the_rule_names_and_not_before(tmp_path):
+    first = _first_paging_depth()
+    assert 1 < first < T_RXD, first
+    w = _quorum_tower(tmp_path, depth=0)
+    _age_to(w, first - 1)
+    assert (await w.decide()).intent is Intent.WATCH
+    _age_to(w, first)
+    assert (await w.decide()).situation == SITUATION_UNRECORDED_FUND_TOO_LATE
+
+
+async def test_HONEST_a_healthy_fund_a_runner_admitted_pages_nothing_while_it_confirms(tmp_path):
+    """A runner on ``MarginPolicy.estimated()`` admits a fund only while ``assert_timelock_margin`` passes
+    at the covenant's age. Funded at the last such age and still unconfirmed some blocks later, the fund
+    pages nothing: the rule has no margin, so it starts later than any runner's gate (#982)."""
+    from pyrxd.gravity.swap_coordinator import MarginPolicy
+    from pyrxd.gravity.watch.unrecorded_fund import unrecorded_fund_too_late
+
+    runner = MarginPolicy.estimated()
+    for t_btc, t_rxd in ((10, 200), (144, 400), (6, 144), (72, 288)):
+        terms = dataclasses.replace(
+            _terms(), t_btc=t.Timelock(t_btc, t.TimeUnit.BLOCKS), t_rxd=t.Timelock(t_rxd, t.TimeUnit.BLOCKS)
+        )
+        admitted = []
+        for age in range(t_rxd):
+            try:
+                assert_timelock_margin(terms.t_btc, terms.t_rxd, runner, elapsed_blocks=age)
+            except ValidationError:
+                continue
+            admitted.append(age)
+        assert admitted, (t_btc, t_rxd)
+        last = max(admitted)
+        for later in range(last, last + 20):  # ~100 min of RXD blocks for the fund to confirm
+            assert (
+                unrecorded_fund_too_late(terms, covenant_confirmations=later + 1, policy=runner, safety_window_blocks=6)
+                is None
+            ), (t_btc, t_rxd, later)
+
+
+async def test_a_failed_quorum_read_pages_nothing(tmp_path):
+    """F3 (Mythos review of #891): an RXD source below quorum must not page a healthy fund every tick.
+    The quorum read failing is silent, as before #982."""
+    w = _quorum_tower(tmp_path, depth=0)
+    w.near_t_rxd()
+    w.rxd.vouched_fails = True
+    for _ in range(3):
+        (res,) = await w.reconciler().tick()
+        assert res.decision.intent is Intent.WATCH
+    assert w.channel.sent == [] and w.rxd.vouched_reads == 3
+
+
+async def test_a_young_covenant_pages_nothing(tmp_path):
+    w = _quorum_tower(tmp_path, depth=0)
+    for _ in range(3):
+        (res,) = await w.reconciler().tick()
+        assert res.decision.intent is Intent.WATCH, res.decision.reason
+    assert w.channel.sent == [] and w.rxd.vouched_reads == 3
+
+
+async def test_an_engaged_fund_reads_no_quorum_depth(tmp_path):
+    """Once engaged, the BTC_LOCKED rules decide on the covenant's own read; the quorum read is for a
+    fund not yet engaged only."""
+    w = _quorum_tower(tmp_path, depth=G)
+    obs = await w.observe()
+    assert obs.btc_unrecorded_fund_covenant_confs is None and w.rxd.vouched_reads == 0
+
+
+class _RxdOne:
+    """One RXD source for the production quorum reader."""
+
+    def __init__(self, cov: int | None, *, tip: int = TIP) -> None:
+        from tests._source_hosts import distinct_host
+
+        self.source_key = distinct_host()
+        self.cov, self.tip = cov, tip
+
+    async def tip_height(self) -> ChainHeight:
+        return ChainHeight(self.tip)
+
+    async def covenant_confirmations(self, outpoint: str) -> Confirmations | None:
+        return None if self.cov is None else Confirmations(self.cov)
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_one_rxd_source_over_reporting_the_covenant_depth_cannot_raise_the_page(tmp_path, liar):
+    """The page reads the covenant's age from a quorum, not the deepest source: one source that reports
+    the covenant near t_rxd, at index 0 or 2, moves nothing while the others see it young."""
+    from pyrxd.gravity.watch.adapters import MultiSourceRxdChainSource
+
+    sources = [_RxdOne(COV_CONFS) for _ in range(3)]
+    sources[liar] = _RxdOne(T_RXD)
+    rxd = MultiSourceRxdChainSource(sources, quorum=2)
+    assert await rxd.covenant_confirmations(_COVENANT) == T_RXD  # the claim gate's MAX read is unchanged
+    assert await rxd.covenant_confirmations_by_quorum(_COVENANT) == COV_CONFS
+    w = _Tower(tmp_path, depth=0)
+    w.rxd = rxd
+    w.build_observer()
+    (res,) = await w.reconciler().tick()
+    assert res.decision.intent is Intent.WATCH and w.channel.sent == []
+
+
+async def test_HONEST_two_rxd_sources_that_agree_the_covenant_is_old_raise_the_page(tmp_path):
+    from pyrxd.gravity.watch.adapters import MultiSourceRxdChainSource
+
+    old = T_RXD - 2
+    rxd = MultiSourceRxdChainSource([_RxdOne(old), _RxdOne(old), _RxdOne(COV_CONFS)], quorum=2)
+    assert await rxd.covenant_confirmations_by_quorum(_COVENANT) == old
+    w = _Tower(tmp_path, depth=0)
+    w.rxd = rxd
+    w.build_observer()
+    (res,) = await w.reconciler().tick()
+    assert res.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, res.decision.reason
+
+
+async def test_the_quorum_read_needs_a_majority_of_sources_to_see_the_covenant():
+    from pyrxd.gravity.watch.adapters import MultiSourceRxdChainSource
+
+    rxd = MultiSourceRxdChainSource([_RxdOne(T_RXD), _RxdOne(None), _RxdOne(None)], quorum=2)
+    assert await rxd.covenant_confirmations_by_quorum(_COVENANT) is None
 
 
 async def test_the_deepest_source_survives_the_others_failing(tmp_path):

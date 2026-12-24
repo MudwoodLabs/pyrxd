@@ -45,7 +45,12 @@ from pyrxd.gravity.swap_coordinator import (
     taker_refund_window_open,
 )
 from pyrxd.gravity.swap_state import NegotiatedTerms, RecordRole, SwapRecord, SwapState, is_terminal
-from pyrxd.gravity.watch.unrecorded_fund import is_unrecorded_btc_fund, unrecorded_fund_engaged, unrecorded_lock_view
+from pyrxd.gravity.watch.unrecorded_fund import (
+    is_unrecorded_btc_fund,
+    unrecorded_fund_engaged,
+    unrecorded_fund_too_late,
+    unrecorded_lock_view,
+)
 from pyrxd.security.errors import ValidationError
 from pyrxd.security.units import BlockSpan, ChainHeight, Confirmations, PhotonValue, Seconds
 
@@ -188,6 +193,10 @@ class Observations:
     btc_unrecorded_fund: bool = False
     btc_unrecorded_fund_deepest: Confirmations | None = None
     btc_unrecorded_fund_grace_blocks: int | None = None
+    #: The covenant's depth, as a quorum and a majority of the RXD sources vouch for it, read for an
+    #: unrecorded fund that has not engaged (#982). ``None``: not read (a source without the quorum
+    #: read, a failed read, or a fund already engaged), or the covenant is not seen by enough sources.
+    btc_unrecorded_fund_covenant_confs: Confirmations | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.maker_has_claimed_btc, bool):
@@ -276,6 +285,13 @@ class Observations:
             raise ValidationError("Observations.btc_unrecorded_fund_deepest must be a non-negative int or None")
         if grace is not None and (not isinstance(grace, int) or isinstance(grace, bool) or grace < 1):
             raise ValidationError("Observations.btc_unrecorded_fund_grace_blocks must be a positive int or None")
+        vouched = self.btc_unrecorded_fund_covenant_confs
+        if vouched is not None and (
+            not isinstance(vouched, int) or isinstance(vouched, bool) or vouched < 1 or not self.btc_unrecorded_fund
+        ):
+            raise ValidationError(
+                "Observations.btc_unrecorded_fund_covenant_confs must be a positive int, and needs btc_unrecorded_fund"
+            )
         if self.btc_unrecorded_fund != (grace is not None) or (deepest is not None and not self.btc_unrecorded_fund):
             raise ValidationError(
                 "Observations.btc_unrecorded_fund_grace_blocks is set exactly when btc_unrecorded_fund, and "
@@ -749,6 +765,9 @@ SITUATION_LEGACY_BTC_UNSPENT = "legacy_btc_unspent"
 SITUATION_BTC_REFUND_NEVER_LOCKED = "btc_refund_never_locked"
 #: The PAGE_RESUME_FUND situation: an unrecorded BTC fund some source sees at the grace depth (#842).
 SITUATION_UNRECORDED_FUND_STOPPED = "unrecorded_fund_stopped"
+#: An unrecorded BTC fund that has not engaged, and that could no longer be refunded before t_rxd if it
+#: confirmed now (#982).
+SITUATION_UNRECORDED_FUND_TOO_LATE = "unrecorded_fund_too_late"
 #: The prefix on every situation of a page decided over an unrecorded fund's BTC_LOCKED view (#842), so
 #: an ACK given before ``resume_interrupted_fund`` never carries over to the recorded swap's page.
 SITUATION_UNRECORDED_FUND_PREFIX = "unrecorded_fund."
@@ -1536,6 +1555,34 @@ def _decide_unrecorded_btc_fund(
         grace_blocks=grace,
     ):
         seen = "no source reports it" if deepest is None else f"the deepest source reports {deepest} conf"
+        too_late = unrecorded_fund_too_late(
+            record.terms,
+            covenant_confirmations=obs.btc_unrecorded_fund_covenant_confs,
+            policy=policy,
+            safety_window_blocks=safety_window_blocks,
+        )
+        if too_late is not None:
+            left, needed = too_late
+            covenant = int(obs.btc_unrecorded_fund_covenant_confs or 0)
+            return Decision(
+                Intent.PAGE_SQUEEZED,
+                reason=(
+                    f"{record.state.value} with an unrecorded BTC fund {txid}: {seen}, and nothing spends it. The "
+                    f"covenant is {covenant} conf deep (vouched for by a quorum of RXD sources), so t_rxd opens in "
+                    f"{left} RXD block(s); a fund confirming now matures its refund in {needed} (confirmation, "
+                    "t_btc and burial in RXD blocks, plus the safety window). If these bytes confirm, the maker "
+                    "can refund the covenant at t_rxd and still claim the BTC. Not autonomous."
+                ),
+                recommended_action=(
+                    "if the fund is not confirmed, double-spend its funding input to your own wallet and do not "
+                    f"run {_STEP_RESUME_FUND} (it re-sends the bytes); once that spend is buried, end the record "
+                    "with abandon_unfunded. If it is confirmed, check its depth on sources you trust and refund "
+                    "the BTC once t_btc has passed"
+                ),
+                deadline_rxd_height=ChainHeight(int(obs.now_rxd_height) + left),
+                low_corroboration=corr,
+                situation=SITUATION_UNRECORDED_FUND_TOO_LATE,
+            )
         return Decision(
             Intent.WATCH,
             reason=f"{record.state.value} with an unrecorded BTC fund {txid}: {seen}; nothing spends it",

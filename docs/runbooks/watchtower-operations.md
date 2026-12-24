@@ -527,22 +527,32 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
   CRITICAL refund page saying the refund's maturity could not be read; check the fund's depth on
   sources you trust before acting.
 
-  **Known gap: a fund that has not engaged is never paged, even past t_rxd.** That covers a fund still
-  unconfirmed, one no source has seen, and one confirmed but not yet `min(G, t_btc)` deep on any
-  source. "No source has seen it" does not mean no BTC moved: the
-  signed bytes may sit in a mempool no source reads, or be re-sent by anyone who saw them, and bytes
-  that confirm near or after t_rxd let the maker refund the covenant and still claim the BTC. Until
-  the tower pages this, check by hand any `negotiated` record that holds funding bytes and whose
-  covenant is ageing: if the fund is unconfirmed or was never sent and a fund confirming now could no
-  longer be refunded before t_rxd, double-spend its funding input to your own wallet and do not run
-  `resume_interrupted_fund`, which re-sends the bytes whenever its margin gate passes (here it should
-  refuse; do not rely on that). After the double-spend the record cannot leave `negotiated`: there
-  is no exit for it yet. Before engagement the outspend sources are
+  **A fund that has not engaged pages when it would be too late to refund (#982).** That covers a
+  fund still unconfirmed, one no source has seen, and one confirmed but not yet `min(G, t_btc)` deep
+  on any source. "No source has seen it" does not mean no BTC moved: the signed bytes may sit in a
+  mempool no source reads, or be re-sent by anyone who saw them, and bytes that confirm near or after
+  t_rxd let the maker refund the covenant and still claim the BTC. The tower pages `PAGE_SQUEEZED`
+  (CRITICAL, situation `unrecorded_fund_too_late`) once a fund confirming now could no longer have its
+  refund mature and buried before t_rxd, less the safety window: one BTC block to confirm, `t_btc`,
+  and the BTC reorg depth, converted to RXD blocks at the policy's block intervals. The rule has no
+  margin, so a fund a runner's margin gate admitted does not page while it confirms. The covenant's age
+  comes from a quorum and a majority of the RXD sources, so one source over-reporting its depth cannot
+  raise the page. When it pages: if the fund is unconfirmed or was never sent, double-spend its
+  funding input to your own wallet and do not run `resume_interrupted_fund`, which re-sends the bytes
+  whenever its margin gate passes. Once that double-spend is buried, end the record with
+  `abandon_unfunded` (#983): it accepts a record holding the funding bytes when a quorum of the BTC
+  leg's sources shows one funding input spent, `btc_claim_reorg_depth` deep, by a transaction that
+  does not pay the HTLC. Until then it refuses, and the page repeats.
+
+  Limits: the page needs the default multi-source RXD reader (`MultiSourceRxdChainSource`). A
+  single-source tower, and a tick whose quorum depth read fails, page nothing here (a failure must not
+  page a healthy fund every tick), so on those, check by hand any `negotiated` record that holds
+  funding bytes and whose covenant is ageing. Before engagement the outspend sources are
   still read every tick, and when every one of them fails the tick is a reconcile error, which pages
   CRITICAL as it does for a recorded lock (public Esplora servers answer an unknown txid's outspend
   with `{"spent":false}`, not an error, so this needs the sources themselves to fail).
-  `abandon_unfunded` refuses a record that holds the funding bytes, so such a record is left at
-  `negotiated` until a resume re-sends them.
+  `abandon_unfunded` cannot see BTC sent to the HTLC by a transaction with other inputs: check the
+  HTLC address before running it if anything else may have funded it.
 - The heartbeat JSON carries `schema_version` (currently `1`). The escalation monitor refuses a version
   it does not know, so **upgrade the tower before the monitor**, not the other way round.
 - **What the escalation channel sends, and what each one means:**

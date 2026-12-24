@@ -18,9 +18,14 @@ The tower now treats such a record as an UNRECORDED lock:
   is seen, or some source reports the funding at least ``min(G, t_btc)`` deep. Before that the record
   is watched: the BTC reads still run every tick, but the covenant is not read and nothing pages, so a
   healthy fund pages nothing (Mythos review of #891, F3). The exception is a tick whose outspend
-  sources all fail: that is a reconcile error, as for a recorded lock. The silence holds past t_rxd
-  too, a known gap (combined Mythos pass, 1.1) for a fund not yet engaged when the maker can refund the
-  covenant and claim;
+  sources all fail: that is a reconcile error, as for a recorded lock;
+* a fund not yet engaged that could no longer be refunded before t_rxd if it confirmed now
+  (:func:`unrecorded_fund_too_late`, a rule with no margin, over the covenant's depth as a quorum of RXD
+  sources vouches for it) pages ``PAGE_SQUEEZED`` (CRITICAL, #982): the maker could refund the covenant
+  at t_rxd and still claim the BTC. The page says to double-spend the funding input and then end the
+  record with ``abandon_unfunded`` (#983). That depth is read only from an RXD source with
+  ``covenant_confirmations_by_quorum``, and a failed read pages nothing (F3 above), so a single-source
+  tower keeps the pre-#982 silence (combined Mythos pass, 1.1);
 * a fund that went quiet (BTC confirmed at least ``G`` deep on some source, nothing else due) pages
   ``PAGE_RESUME_FUND`` once, at WARN.
 
@@ -39,11 +44,12 @@ and a false page is the cheap mistake. It cannot arm a broadcast.
 from __future__ import annotations
 
 import dataclasses
+import math
 
 from pyrxd.btc_wallet import taproot as t
 from pyrxd.btc_wallet.htlc_leg import htlc_for_terms, recorded_htlc_funding_tx
 from pyrxd.btc_wallet.taproot import TimeUnit
-from pyrxd.gravity.swap_state import RecordRole, SwapRecord, SwapState
+from pyrxd.gravity.swap_state import NegotiatedTerms, RecordRole, SwapRecord, SwapState
 from pyrxd.security.errors import ValidationError
 
 __all__ = [
@@ -51,6 +57,7 @@ __all__ = [
     "is_unrecorded_btc_fund",
     "unrecorded_btc_fund_locator",
     "unrecorded_fund_engaged",
+    "unrecorded_fund_too_late",
     "unrecorded_lock_view",
 ]
 
@@ -108,3 +115,35 @@ def unrecorded_fund_engaged(
     if record.terms.t_btc.unit is TimeUnit.BLOCKS:
         threshold = min(threshold, record.terms.t_btc.value)
     return deepest_confirmations >= max(1, threshold)
+
+
+def unrecorded_fund_too_late(
+    terms: NegotiatedTerms, *, covenant_confirmations: int | None, policy, safety_window_blocks: int
+) -> tuple[int, int] | None:
+    """``(blocks left, blocks needed)`` when a fund of *terms* confirming now could no longer be refunded
+    before t_rxd opens, less the safety window; ``None`` when it still could, or the covenant depth is
+    unread (#982).
+
+    A physical rule, with no margin: the fund needs one BTC block to confirm, ``t_btc`` more for its
+    refund to mature (a relative lock, from the fund's own block) and the BTC reorg depth
+    (``btc_claim_reorg_depth``) for that refund to be buried, converted to RXD blocks at the policy's
+    two block intervals (rounded up), plus *safety_window_blocks*. The tower's ``margin`` is never
+    read: it is not the fund runner's, and a larger one pages healthy swaps (#982). A runner whose
+    margin gate admitted the fund leaves more room than this, so a healthy fund in flight does not
+    page. RXD blocks left is ``t_rxd - covenant_confirmations + 1``, the covenant read from a quorum
+    of RXD sources (the observer's), never from the deepest one alone."""
+    if covenant_confirmations is None:
+        return None
+    from pyrxd.gravity.swap_coordinator import _reserve_to_blocks
+
+    btc_interval, rxd_interval = float(policy.block_interval_s), float(policy.rxd_block_interval_s)
+    t_btc = terms.t_btc
+    t_btc_blocks = int(t_btc.value) if t_btc.unit is TimeUnit.BLOCKS else math.ceil(int(t_btc.value) / btc_interval)
+    burial = _reserve_to_blocks(policy.btc_claim_reorg_depth, btc_interval)
+    btc_blocks = 1 + t_btc_blocks + burial
+    needed = math.ceil(btc_blocks * btc_interval / rxd_interval) + int(safety_window_blocks)
+    # floor-is-deliberate: t_rxd is pinned to BLOCKS, so the conversion is the identity; a floor gives
+    # fewer blocks left, the side that pages sooner.
+    t_rxd_blocks = int(terms.t_rxd.normalize_to(TimeUnit.BLOCKS, block_interval_s=rxd_interval).value)
+    left = t_rxd_blocks - int(covenant_confirmations) + 1
+    return (left, needed) if left < needed else None

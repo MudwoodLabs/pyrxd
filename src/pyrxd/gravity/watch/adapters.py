@@ -359,6 +359,23 @@ class MultiSourceRxdChainSource:
             f"< quorum={self._quorum}; fail-closed (refusing to conclude 'not locked')."
         )
 
+    async def covenant_confirmations_by_quorum(self, outpoint: str) -> Confirmations | None:
+        """The covenant's depth that ``max(quorum, n // 2 + 1)`` of the ``n`` sources vouch for
+        (:func:`~pyrxd.network.quorum_depth.depth_vouched_by_quorum` over the sources that see it), or
+        ``None`` when fewer see it. Unlike :meth:`covenant_confirmations` (the MAX, for the claim gate),
+        one source that over-reports cannot raise this: it decides a page that tells the operator to
+        abandon a fund (#982), where an older covenant is the side that pages."""
+        from pyrxd.network.quorum_depth import depth_vouched_by_quorum
+
+        results = await asyncio.gather(
+            *(self._live_and_covenant(s, outpoint) for s in self._sources), return_exceptions=True
+        )
+        present = [int(r[1]) for r in results if not isinstance(r, BaseException) and r[1] is not None]
+        vouch = max(self._quorum, len(self._sources) // 2 + 1)
+        if len(present) < vouch:
+            return None
+        return Confirmations(depth_vouched_by_quorum(present, vouch))
+
     async def close(self) -> None:
         await asyncio.gather(*(s.close() for s in self._sources if hasattr(s, "close")), return_exceptions=True)
 

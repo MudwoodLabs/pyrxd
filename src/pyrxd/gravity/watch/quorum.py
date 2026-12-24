@@ -22,6 +22,7 @@ the daemon shell so the brain stays unit-testable with fakes.
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -58,6 +59,8 @@ __all__ = [
     "EthClaimStatus",
     "RxdChainSource",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -339,8 +342,11 @@ class ChainObserver(Observer):
             grace_blocks=self._unrecorded_grace,
         )
         asset_locked: ChainHeight | None = None
+        vouched: Confirmations | None = None
         if engaged:
             tip, asset_locked = await self._asset_lock(view, tip)
+        else:
+            vouched = await self._covenant_confirmations_by_quorum(view)
         return Observations(
             now_rxd_height=tip,
             asset_locked_at_height=asset_locked,
@@ -348,8 +354,29 @@ class ChainObserver(Observer):
             btc_unrecorded_fund=True,
             btc_unrecorded_fund_deepest=deepest,
             btc_unrecorded_fund_grace_blocks=self._unrecorded_grace,
+            btc_unrecorded_fund_covenant_confs=vouched,
             **fields,
         )
+
+    async def _covenant_confirmations_by_quorum(self, record: SwapRecord) -> Confirmations | None:
+        """The covenant's depth as a quorum of RXD sources vouches for it, for an unrecorded fund that has
+        not engaged (#982), or ``None``. Read only through the source's optional
+        ``covenant_confirmations_by_quorum`` (:class:`~pyrxd.gravity.watch.adapters.MultiSourceRxdChainSource`):
+        a single source, or one without it, reads nothing here. A failed read is ``None`` and pages
+        nothing: before engagement an RXD source below quorum must not page a healthy fund every tick
+        (Mythos review of #891, F3), so this read can raise a page, never an error."""
+        outpoint = record.radiant_covenant_outpoint
+        read = getattr(self._rxd, "covenant_confirmations_by_quorum", None)
+        if outpoint is None or not callable(read):
+            return None
+        try:
+            got = await read(outpoint)
+        except Exception as exc:  # below quorum, or a transport error: silent, as before #982
+            logger.info("covenant depth by quorum unread for an unrecorded BTC fund (%s)", exc)
+            return None
+        if got is None or isinstance(got, bool) or not isinstance(got, int) or got < 1:
+            return None
+        return Confirmations(int(got))
 
     async def _deepest_funding_confirmations(self, funding_txid: str) -> Confirmations | None:
         """The deepest depth any one BTC source reports for *funding_txid* (``None`` when none answers);
