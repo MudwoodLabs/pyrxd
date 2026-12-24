@@ -39,17 +39,20 @@ The check looks for *mimicry*, not for foreign script:
   to different Latin letters (``ª``, ``ŉ``) is still flagged.
 * ASCII digits and punctuation in legitimate names (``WBTC1``,
   ``TKN.123``): never flagged.
-* Flagged: bidi reordering controls; styled Latin (NFKC folds); a string
-  that TR39 reduces wholly to Latin (``"ВТС"`` for BTC); a word that mixes
-  a look-alike letter with another script (``"casіno"``); specialty Latin
-  homoglyphs (``"ɑpple"``).
+* Flagged: bidi reordering controls; styled Latin (NFKC folds); text that
+  reads as Latin, the whole string or a word that is the only one of its
+  script (``"ВТС"`` for BTC, ``"ВТС λ"``); a word that mixes a look-alike
+  letter with another script (``"casіno"``); specialty Latin homoglyphs
+  (``"ɑpple"``).
 * Honest words in Cyrillic, Greek, Hebrew, Arabic and other scripts are not
-  flagged, unless the whole string happens to read as Latin (``"его"``
-  reads as "ero"). The inspect tool's ``_suspicious_reason`` in ``glue.py``
-  gives a softer "non-Latin script — verify by txid" advisory.
-* Known, accepted limit: a look-alike word next to a word that does not
-  reduce to ASCII is not flagged when a space or punctuation separates them
-  (``"ВТС λ"``).
+  flagged for their script, but a short name that reads as Latin is
+  (``"его"`` reads as "ero", ``"СССР"``). The browser inspect page also
+  gives a softer "non-Latin script — verify by txid" advisory
+  (``_suspicious_reason`` in ``docs/inspect_static/inspect/glue.py``); the
+  CLI has no such advisory.
+* Known, accepted limit: a look-alike word beside an honest word of the
+  same script is not flagged (``"ВТС (биткоин)"``), so that the short words
+  of honest prose (``"Это его токен"``) are not flagged either.
 """
 
 from __future__ import annotations
@@ -69,9 +72,16 @@ __all__ = ["looks_confusable_with_latin", "skeleton"]
 # isolate set (U+2066–2069).
 _BIDI_FORMAT_CONTROLS = frozenset(range(0x202A, 0x202F)) | frozenset(range(0x2066, 0x206A))
 
-# The Hangul fillers: category Lo but rendered as nothing. TR39 removes
-# default-ignorable characters before comparing skeletons.
-_INVISIBLE_LETTERS = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0})
+# Letters that render as nothing: the Hangul fillers, and the Egyptian
+# hieroglyph blanks (U+13441-13442, assigned in Unicode 15). TR39 removes
+# default-ignorable characters before comparing skeletons. A test derives the
+# set from character names, so a new blank letter fails it.
+_INVISIBLE_LETTERS = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0, 0x13441, 0x13442})
+
+# TR39 reduces Cyrillic к and Greek κ to U+0138 LATIN SMALL LETTER KRA, which
+# renders as a small k. Read it as k, or every lowercase Cyrillic word with
+# к ("саке" for "cake", "окх" for "okx") escapes the whole-string rule.
+_READS_AS_ASCII = {"\u0138": "k"}
 
 _EAST_ASIAN_NAME_PREFIXES = frozenset(
     {"CJK", "HIRAGANA", "KATAKANA", "KATAKANA-HIRAGANA", "HANGUL", "BOPOMOFO", "IDEOGRAPHIC", "HALFWIDTH"}
@@ -93,16 +103,18 @@ def looks_confusable_with_latin(s: str) -> bool:
     2. **NFKC compatibility fold.** A non-ASCII character folds to Latin
        letters: Mathematical Bold ``"𝐔𝐒𝐃𝐂"``, fullwidth, circled, Roman
        numerals, ligatures.
-    3. **Whole-string collision** (TR39 whole-script confusable). After NFD,
-       with combining marks and the invisible Hangul fillers dropped, every
-       Letter is common Latin or a look-alike whose skeleton is ASCII, and at
-       least one is such a look-alike: ``"ВТС"`` reads as "BTC", ``"ΤΟΚΕΝ"``,
-       ``"Pay Ра1"``, ``"ВТС straße"``, ``"ВТСё"``.
+    3. **Reads as Latin** (TR39 whole-script confusable). After NFD, with
+       combining marks and invisible letters dropped, every Letter is common
+       Latin or reduces under TR39 to ASCII, and at least one reduces to an
+       ASCII letter: ``"ВТС"`` reads as "BTC", ``"ΤΟΚΕΝ"``, ``"Pay Ра1"``,
+       ``"ВТС straße"``, ``"ВТСё"``, ``"ԜЕВЗ"`` ("WEB3"). Checked on the
+       whole string, and on each word that is the only word of its script in
+       the string (``"ВТС λ"``, a Lisu "USDC" beside Chinese text).
     4. **Mixed script within a word** (TR39 mixed-script). A word holds a
        look-alike letter and letters from more than one script:
-       ``"casіno"``, ``"USDС"``, ``"ВNВ"``, ``"Сafé"``. A word is a run of
-       letters, marks, numbers and format characters, so an invisible
-       format character does not split it.
+       ``"casіno"``, ``"USDС"``, ``"ВNВ"``, ``"Сafé"``. Words are split only
+       at spaces, punctuation, symbols and control characters, so an
+       invisible format or unassigned character does not split one.
     5. **Specialty Latin homoglyph.** An all-Latin word holds a look-alike
        letter: ``"ɑpple"`` (IPA alpha).
 
@@ -110,9 +122,10 @@ def looks_confusable_with_latin(s: str) -> bool:
     ``"中文"``, ``"москва"``, ``"σοφία"``, ``"שלום"``, ``"مرحبا"``, and
     ``"USD-Доллар"`` (two words; "Доллар" reads as no Latin string).
 
-    Known, accepted limit: a look-alike word next to an honest non-Latin
-    word across a space, such as ``"ВТС λ"``, is not flagged. It renders as
-    "BTC λ", which is not identical to any all-Latin string.
+    Known, accepted limit: a look-alike word beside an honest word of the
+    same script, such as ``"ВТС (биткоин)"``, is not flagged. Flagging it
+    would flag the short words of honest prose (``"его"`` in
+    ``"Это его токен"``).
 
     A True result is a warning signal, not proof of an attack; False is not
     proof that two names cannot be confused.
@@ -148,7 +161,8 @@ def looks_confusable_with_latin(s: str) -> bool:
     if _collides_with_latin(s):
         return True
 
-    for word in _words(s):
+    words = _words(s)
+    for word in words:
         if not any(_is_lookalike_letter(ch) for ch in word):
             continue
         scripts = {_script(ch) for ch in word if unicodedata.category(ch).startswith("L")}
@@ -157,6 +171,14 @@ def looks_confusable_with_latin(s: str) -> bool:
             return True
         if scripts == {"LATIN"}:
             return True
+        # A word that reads as Latin and is the only word of its script in the
+        # string: "\u0412\u0422\u0421 \u03bb", "USDC (\u7a33\u5b9a\u5e01)" in Lisu. Honest prose has
+        # other words of the same script ("\u042d\u0442\u043e \u0435\u0433\u043e \u0442\u043e\u043a\u0435\u043d"), so its short words
+        # that read as Latin ("\u0435\u0433\u043e") are not flagged.
+        if len(scripts) == 1 and _collides_with_latin(word):
+            other = [w for w in words if w is not word]
+            if not any(_script(ch) in scripts for w in other for ch in w if unicodedata.category(ch).startswith("L")):
+                return True
 
     return False
 
@@ -181,30 +203,35 @@ def _is_lookalike_letter(ch: str) -> bool:
 
 
 def _collides_with_latin(s: str) -> bool:
-    """True if *s* reads as an all-Latin string: after NFD, every Letter is either
-    common Latin or a look-alike whose skeleton is ASCII, and at least one is such a
-    look-alike. Combining marks and the invisible Hangul fillers are skipped.
+    """True if *s* reads as an all-Latin string: after NFD, every Letter is common
+    Latin, or reduces under TR39 to ASCII, and at least one is a look-alike whose
+    reduction holds an ASCII letter. Combining marks and invisible letters are skipped.
 
     Judged per character on the original letters, so a common-Latin letter that TR39
-    does not reduce (``ß``) does not hide a look-alike next to it (``"ВТС straße"``),
-    while a look-alike whose skeleton is not ASCII (Greek κ → ĸ) does not count
-    (``"κακο"`` is not flagged)."""
+    does not reduce (``ß``) does not hide a look-alike next to it (``"ВТС straße"``). A
+    letter that reduces to an ASCII digit or mark (Cyrillic З → 3, U+02BC → ') is
+    neutral, as an ASCII digit is (``"ԜЕВЗ"`` reads as "WEB3"). U+0138 kra counts as k.
+    """
     lookalikes = 0
     for c in unicodedata.normalize("NFD", s):
         if unicodedata.category(c).startswith("M") or ord(c) in _INVISIBLE_LETTERS:
             continue
         if not unicodedata.category(c).startswith("L") or _is_common_latin_letter(c):
             continue
-        if _is_lookalike_letter(c) and all(x.isascii() for x in skeleton(c) if unicodedata.category(x).startswith("L")):
+        reduced = "".join(_READS_AS_ASCII.get(x, x) for x in skeleton(c))
+        if reduced == c or not reduced.isascii():
+            return False
+        if any(x.isalpha() for x in reduced):
             lookalikes += 1
-            continue
-        return False
     return lookalikes > 0
 
 
 def _words(s: str) -> list[str]:
-    """Maximal runs of letters, marks, numbers and format characters."""
-    kept = (ch if unicodedata.category(ch)[0] in "LMN" or unicodedata.category(ch) == "Cf" else " " for ch in s)
+    """The string split at spaces, punctuation, symbols and control characters."""
+    # Only visible separators split: spaces, punctuation, symbols and controls. A
+    # format or unassigned character (U+200B, U+2065) is invisible, so it stays inside
+    # the word and cannot cut a mixed-script word in two.
+    kept = (" " if unicodedata.category(ch)[0] in "ZPS" or unicodedata.category(ch) == "Cc" else ch for ch in s)
     return "".join(kept).split()
 
 
@@ -220,9 +247,13 @@ def _script(ch: str) -> str | None:
     if 0x02B9 <= ord(ch) <= 0x02DF:
         return None
     try:
-        first = unicodedata.name(ch).split(" ")[0]
+        name = unicodedata.name(ch)
     except ValueError:
         return "?"
+    if name.startswith("MODIFIER LETTER "):
+        # Shared modifier letters outside U+02B9-02DF too, such as U+02EE.
+        return None
+    first = name.split(" ")[0]
     return "EAST ASIAN" if first in _EAST_ASIAN_NAME_PREFIXES else first
 
 

@@ -1404,8 +1404,8 @@ def _classify_self_replicating(script: bytes, base: dict) -> dict:
 def _confusable_warnings(metadata) -> dict[str, str]:
     """Fields whose text mimics Latin characters, per the TR39 skeleton check.
 
-    Flagged: a word mixing a look-alike letter with another script, a string that
-    TR39 reduces wholly to Latin, styled or specialty Latin, and bidi controls (see
+    Flagged: a word mixing a look-alike letter with another script, text that reads
+    as Latin, styled or specialty Latin, and bidi controls (see
     ``looks_confusable_with_latin``). Cyrillic, Greek, Hebrew, Arabic or CJK
     text is not flagged for its script alone.
 
