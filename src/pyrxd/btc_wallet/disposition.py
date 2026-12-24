@@ -677,6 +677,7 @@ async def read_btc_funding_conflict(
     htlc_spk = bytes(htlc_scriptpubkey)
     keys = tuple(_key(r) for r in readers)
     single = len(readers) == 1 or quorum < 2
+    # floor-is-deliberate: n // 2 + 1 is the smallest strict majority of n, exactly (not a rounding).
     vouch = max(quorum, len(readers) // 2 + 1)
     failed: dict[str, str] = {}
 

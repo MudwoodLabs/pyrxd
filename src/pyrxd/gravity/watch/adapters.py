@@ -371,6 +371,7 @@ class MultiSourceRxdChainSource:
             *(self._live_and_covenant(s, outpoint) for s in self._sources), return_exceptions=True
         )
         present = [int(r[1]) for r in results if not isinstance(r, BaseException) and r[1] is not None]
+        # floor-is-deliberate: n // 2 + 1 is the smallest strict majority of n, exactly (not a rounding).
         vouch = max(self._quorum, len(self._sources) // 2 + 1)
         if len(present) < vouch:
             return None
