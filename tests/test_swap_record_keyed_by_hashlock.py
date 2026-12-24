@@ -16,6 +16,7 @@ old record as the prior (a reveal recorded there is not rewound).
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import threading
@@ -29,6 +30,7 @@ from pyrxd.security.errors import NetworkError, ValidationError
 
 H_A = b"\x33" * 32
 H_B = b"\x44" * 32
+H_C = b"\xab" * 32  # hex with letters, so its upper case differs
 
 
 def _rec(hashlock: bytes, *, nonce: int = 41, state: SwapState = SwapState.NEGOTIATED) -> SwapRecord:
@@ -227,7 +229,9 @@ def test_a_move_interrupted_after_the_copy_reads_as_one_record_and_finishes(tmp_
     assert sink.load_record().pending_push_nonce == 56
 
 
-def test_a_first_writer_racing_another_does_not_put_the_old_bytes_over_the_newer_record(tmp_path: Path, monkeypatch) -> None:
+def test_a_first_writer_racing_another_does_not_put_the_old_bytes_over_the_newer_record(
+    tmp_path: Path, monkeypatch
+) -> None:
     """B has read the old record; before it copies, A moves it and records the reveal. B must not
     replace A's record with the old bytes."""
     beside = tmp_path / "run.json"
@@ -252,30 +256,104 @@ def test_a_first_writer_racing_another_does_not_put_the_old_bytes_over_the_newer
 
 
 def test_a_reader_during_a_move_never_finds_no_record(tmp_path: Path, monkeypatch) -> None:
-    """A reader that found no new file, then no old one, while a move ran in between, read "nothing was
-    funded". The old path is read first and never goes missing, so the reader gets a record or a refusal."""
+    """A move that runs between a reader's two reads (old path, new path, in whichever order the reader
+    takes them) must not leave the reader with "no record": it reads the record the move produced."""
     import pyrxd.gravity.record_sink as rs
 
     beside = tmp_path / "run.json"
     _write_legacy(beside, _rec(H_A, nonce=55))
     reader, writer = swap_record_sink(beside, H_A), swap_record_sink(beside, H_A)
-    real_load = rs._load_record_file
-    moved = []
+    real_read = rs._read_json_bytes
+    moving: list[bool] = []
 
-    def a_move_runs_between_the_two_reads(path):
-        if not moved and Path(path) == reader.path:
-            moved.append(True)
+    def a_move_runs_after_the_readers_first_read(path):
+        out = real_read(path)
+        if not moving and Path(path) in (reader.path, _legacy(beside)):
+            moving.append(True)
             asyncio.run(writer(_rec(H_A, state=SwapState.SECRET_REVEALED)))
-        return real_load(path)
+        return out
 
-    monkeypatch.setattr(rs, "_load_record_file", a_move_runs_between_the_two_reads)
-    try:
-        got = reader.load()
-    except ValidationError as exc:
-        assert "two different records" in str(exc)
-    else:
-        assert got is not None
-    assert moved
+    monkeypatch.setattr(rs, "_read_json_bytes", a_move_runs_after_the_readers_first_read)
+    got = reader.load()
+    assert moving
+    assert got is not None and got["state"] == SwapState.SECRET_REVEALED.value
+
+
+def test_a_fresh_swap_leaves_a_marker_an_older_pyrxd_refuses(tmp_path: Path) -> None:
+    """A swap started on this pyrxd has no old-path record to move, and 0.30 reads only the old path:
+    without the marker it would read "no record" for a swap that is under way."""
+    beside = tmp_path / "run.json"
+    sink = swap_record_sink(beside, H_A)
+    asyncio.run(sink(_rec(H_A, state=SwapState.SECRET_REVEALED)))
+    with pytest.raises(ValidationError, match="not an object"):
+        JsonFileRecordSink(_legacy(beside)).load_record()
+    asyncio.run(swap_record_sink(beside, H_B)(_rec(H_B)))  # a second swap beside it is unaffected
+    assert sink.load_record().state is SwapState.SECRET_REVEALED
+    assert swap_record_sink(beside, H_B).load_record().terms.hashlock == H_B
+
+
+def test_a_marker_naming_this_swap_with_its_record_gone_refuses(tmp_path: Path) -> None:
+    beside = tmp_path / "run.json"
+    _write_legacy(beside, _rec(H_A, state=SwapState.SECRET_REVEALED))
+    sink = swap_record_sink(beside, H_A)
+    asyncio.run(sink(_rec(H_A, state=SwapState.SECRET_REVEALED)))
+    sink.path.unlink()  # a partial restore
+    with pytest.raises(ValidationError, match="there is no file there"):
+        sink.load_record()
+    with pytest.raises(ValidationError, match="there is no file there"):
+        asyncio.run(sink(_rec(H_A)))
+    assert not sink.path.exists()
+
+
+def test_an_old_path_write_during_the_move_is_not_replaced_by_the_marker(tmp_path: Path, monkeypatch) -> None:
+    """An older pyrxd writing the same swap between the move's read and its marker: its write stays."""
+    beside = tmp_path / "run.json"
+    _write_legacy(beside, _rec(H_A, nonce=55))
+    sink = swap_record_sink(beside, H_A)
+    real_create = JsonFileRecordSink._atomic_create
+    late = {}
+
+    def an_old_runner_writes_meanwhile(target, payload, *, what):
+        real_create(target, payload, what=what)
+        if "kept copy" in what and not late:
+            raw = _rec(H_A, state=SwapState.SECRET_REVEALED).to_dict()
+            late["bytes"] = json.dumps(raw).encode()
+            _legacy(beside).write_bytes(late["bytes"])
+
+    monkeypatch.setattr(JsonFileRecordSink, "_atomic_create", staticmethod(an_old_runner_writes_meanwhile))
+    with pytest.raises(ValidationError, match="changed while"):
+        asyncio.run(sink(_rec(H_A, nonce=56)))
+    assert _legacy(beside).read_bytes() == late["bytes"], "the older run's write is not replaced"
+
+
+@pytest.mark.parametrize("err", [errno.EPERM, errno.EOPNOTSUPP])
+def test_a_filesystem_without_hard_links_still_moves_the_record(tmp_path: Path, monkeypatch, err: int) -> None:
+    beside = tmp_path / "run.json"
+    original = _write_legacy(beside, _rec(H_A, nonce=55))
+
+    def no_links(src, dst, *a, **k):
+        raise OSError(err, "hard links not supported")
+
+    monkeypatch.setattr(os, "link", no_links)
+    sink = swap_record_sink(beside, H_A)
+    asyncio.run(sink(_rec(H_A, nonce=56)))
+    assert sink.load_record().pending_push_nonce == 56
+    assert _kept(beside).read_bytes() == original
+    assert json.loads(_legacy(beside).read_text())[0] == MOVED_RECORD_MARKER
+
+
+def test_another_link_error_is_a_classified_error_and_changes_nothing(tmp_path: Path, monkeypatch) -> None:
+    beside = tmp_path / "run.json"
+    original = _write_legacy(beside, _rec(H_A, nonce=55))
+
+    def io_error(src, dst, *a, **k):
+        raise OSError(errno.EIO, "disk error")
+
+    monkeypatch.setattr(os, "link", io_error)
+    with pytest.raises(NetworkError, match="could not persist"):
+        asyncio.run(swap_record_sink(beside, H_A)(_rec(H_A, nonce=56)))
+    assert _legacy(beside).read_bytes() == original
+    assert not swap_record_path(beside, H_A).exists()
 
 
 def test_an_unreadable_old_path_record_fails_closed(tmp_path: Path) -> None:
@@ -302,13 +380,14 @@ def test_an_old_path_hashlock_that_is_not_plain_hex_fails_closed(tmp_path: Path,
 
 def test_an_upper_case_old_path_hashlock_moves_and_later_writes_still_land(tmp_path: Path) -> None:
     beside = tmp_path / "run.json"
-    raw = _rec(H_A, nonce=55).to_dict()
-    raw["terms"]["hashlock"] = H_A.hex().upper()
+    raw = _rec(H_C, nonce=55).to_dict()
+    raw["terms"]["hashlock"] = H_C.hex().upper()
+    assert raw["terms"]["hashlock"] != H_C.hex(), "the fixture must differ by case"
     _legacy(beside).write_text(json.dumps(raw))
-    sink = swap_record_sink(beside, H_A)
+    sink = swap_record_sink(beside, H_C)
     assert sink.load_record().pending_push_nonce == 55
-    asyncio.run(sink(_rec(H_A, nonce=56)))
-    asyncio.run(sink(_rec(H_A, nonce=57)))
+    asyncio.run(sink(_rec(H_C, nonce=56)))
+    asyncio.run(sink(_rec(H_C, nonce=57)))
     assert sink.load_record().pending_push_nonce == 57
 
 

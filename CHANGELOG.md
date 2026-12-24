@@ -26,21 +26,28 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   record of a different swap is parsed for its hashlock and otherwise left alone: never written or
   moved. The first write moves this swap's record in four steps, each of which reads back as the
   same record: the old bytes are copied to the new name (created exclusively, so two first writers
-  cannot put old bytes over a newer record), its abandon note is copied beside it, the old bytes
-  are kept as `<--keys-out>.swaprec.json.migrated-<H>` (`-2`, `-3` and so on if that name is
-  taken), and the old file is replaced by a marker, a JSON list naming the new file. Nothing is
-  deleted. If both files hold a record for one swap and they differ, every read and write refuses
-  and names both rather than pick one.
+  cannot put old bytes over a newer record), its abandon note is copied beside it, the old bytes are
+  kept as `<--keys-out>.swaprec.json.migrated-<H>` (`-2`, `-3` and so on if that name is taken), and
+  the old file is replaced by a marker, a JSON list naming the new file, unless it changed since it
+  was read, which refuses. A swap with nothing at the old path leaves the marker there on its first
+  write. If both files hold a record for one swap and they differ, every read and write refuses and
+  names both rather than pick one; a marker that names a swap whose new file is missing refuses too.
 
-  Running pyrxd 0.30 or earlier on a swap after this has moved its record: 0.30 reads only the old
-  path, finds the marker, and refuses ("is a list, not an object") instead of acting as if no record
-  existed. To go back, put the kept `.migrated-<H>` copy back at the old path and move the new file
-  aside. An old-path file that cannot be read, or whose hashlock is not 32 bytes of hex, refuses
-  every read and write of every swap run from that `--keys-out` until it is inspected, because
-  whose record it is cannot be told. A watchtower whose `--records-dir` holds the old file directly
-  keys that swap by the file name, so after the move it sees a new swap id; the documented layout
-  (a separate records directory) is not affected. The fund lock (`FileFundLock`) is unchanged and
-  still keyed by `--keys-out`.
+  **pyrxd 0.30 and earlier read only the old path.** After this version has written a swap from a
+  `--keys-out`, 0.30 finds the marker there and refuses ("is a list, not an object") rather than act
+  as if no record existed. To run a swap on 0.30 again, copy its current
+  `<--keys-out>.<H>.swaprec.json` to `<--keys-out>.swaprec.json` (the record format is unchanged) and
+  move the `<H>` file aside. Do not restore the `.migrated-<H>` copy: it predates everything this
+  version recorded. Do not run two pyrxd versions on one swap at the same time.
+
+  An old-path file that cannot be read, or whose hashlock is not 32 bytes of hex, refuses every read
+  and write of every swap run from that `--keys-out` until it is inspected, because whose record it
+  is cannot be told. On a filesystem without hard links the exclusive copies are written in place
+  with `O_EXCL`, so a crash mid-copy can leave a torn file, which every read then refuses. A
+  watchtower whose `--records-dir` is the runner's own directory keys a swap by its file name, so it
+  sees a moved swap under a new id, and it pages for the marker as an unreadable record; the
+  documented layout (a separate records directory) is not affected. The fund lock (`FileFundLock`)
+  is unchanged and still keyed by `--keys-out`.
 
 ## [0.30.0] — 2026-12-23
 
