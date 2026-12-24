@@ -1119,3 +1119,71 @@ def test_the_resume_gate_refuses_a_re_send_wherever_the_tower_says_t_rxd_is_near
         with pytest.raises(ValidationError):
             assert_timelock_margin(terms.t_btc, terms.t_rxd, policy, elapsed_blocks=age)
     assert window_open_ages, "the window never opened: the pin checked nothing"
+
+
+# --------------------------------------------------------------------------- guards a mutation review found unpinned
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_a_spender_no_source_knows_does_not_turn_the_too_late_page_into_an_error(tmp_path, liar):
+    """One outspend source, at index 0 or 2, names a txid no source knows, so its depth read raises
+    NetworkError. The fund is unconfirmed and too late: the tick still pages it, asking for a check of the
+    spender, and is not a reconcile error (Mythos review of #1058, F2). Honest twin for a spender every
+    source knows: ``test_a_buried_claim_keeps_its_claim_page_even_when_too_late``."""
+    w = _quorum_tower(tmp_path, depth=0)
+    fns = [_outspend(s) for s in w.sources]
+    unknown = os.urandom(32).hex()
+
+    async def names_it(_txid, _vout):
+        return True, unknown
+
+    fns[liar] = names_it
+    w.build_observer(fns)
+    _age_to(w, _first_paging_depth(0) + 2)
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert not d.situation.startswith("reconcile_error"), d.reason
+    assert d.situation.endswith(SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX), (d.situation, d.reason)
+    assert (d.recommended_action or "").startswith("First check the spender"), d.recommended_action
+
+
+@pytest.mark.parametrize("fund_depth", [1, 2, G, T_BTC_BLOCKS - 1])
+async def test_a_confirmed_fund_is_credited_exactly_its_depth(tmp_path, fund_depth):
+    """A fund a quorum sees d deep (0 < d < t_btc) is credited d blocks, no more and no fewer: it pages at
+    the depth the rule names for d and not one block before (Mythos review of #1058, U11)."""
+    assert 0 < fund_depth < T_BTC_BLOCKS
+    w = _quorum_tower(tmp_path, depth=fund_depth)
+    first = _first_paging_depth(fund_depth)
+    _age_to(w, first - 1)
+    assert (await w.decide()).situation != SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED
+    _age_to(w, first)
+    assert (await w.decide()).situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED
+
+
+def _first_page_is_at(terms, policy, *, left: int, needed: int) -> None:
+    """The rule pages from the covenant depth that leaves *left* RXD blocks, and not one block before."""
+    from pyrxd.gravity.watch.unrecorded_fund import unrecorded_fund_too_late
+
+    confs = terms.t_rxd.value - left + 1
+    kw = {"policy": policy, "safety_window_blocks": 6}
+    assert unrecorded_fund_too_late(terms, covenant_confirmations=confs - 1, **kw) is None
+    assert unrecorded_fund_too_late(terms, covenant_confirmations=confs, **kw) == (left, needed)
+
+
+def test_a_t_btc_in_seconds_is_converted_to_blocks_rounding_up():
+    """6001 s is 11 BTC blocks at 600 s (up, not 10), so needed = (11 + 6) * 2 + 6 = 40 RXD blocks
+    (Mythos review of #1058, U07 and U08)."""
+    terms = dataclasses.replace(
+        _terms(), t_btc=t.Timelock(6001, t.TimeUnit.SECONDS), t_rxd=t.Timelock(200, t.TimeUnit.BLOCKS)
+    )
+    _first_page_is_at(terms, _policy(), left=39, needed=40)
+
+
+def test_a_reorg_depth_in_seconds_is_converted_to_blocks_rounding_up():
+    """3601 s is 7 BTC blocks at 600 s (up, not 6), so needed = (10 + 7) * 2 + 6 = 40 RXD blocks
+    (Mythos review of #1058, U09)."""
+    terms = dataclasses.replace(
+        _terms(), t_btc=t.Timelock(10, t.TimeUnit.BLOCKS), t_rxd=t.Timelock(200, t.TimeUnit.BLOCKS)
+    )
+    policy = dataclasses.replace(_policy(), btc_claim_reorg_depth=t.Timelock(3601, t.TimeUnit.SECONDS))
+    _first_page_is_at(terms, policy, left=39, needed=40)

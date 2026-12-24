@@ -561,9 +561,9 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
     does not pay the HTLC, and no source reports the funding mined, names it as a spender, or holds
     that input unspent. Until then it refuses (a `NetworkError` when the reads that failed might still
     complete the proof: retry; it can also say so when they could not), and the page repeats. A
-    Bitcoin Core reader cannot find a spender more than 2,016 blocks below its tip, so a funding input
-    older than that never reads on it, and the retry never clears: prove the conflict on Esplora
-    sources instead;
+    Bitcoin Core reader searches at most 2,016 blocks for a spender, from the block that created the
+    input to its tip, so a funding input created longer ago than that never reads on it, and the retry
+    never clears: prove the conflict on Esplora sources instead;
   - if a source reports the fund mined but no quorum depth was read, the page says so: check its
     depth on sources you trust before choosing between the two steps here. This variant shares the
     `unrecorded_fund_too_late` situation, so an ACK of either covers the other;

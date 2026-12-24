@@ -547,3 +547,140 @@ async def test_through_the_shipped_leg_and_quorum_reader(tmp_path):
         claim_to_scriptpubkey=b"\x00\x14" + b"\x44" * 20,
     )
     await _refused(coord2, sink2, match="names the funding transaction")
+
+
+# --------------------------------------------------------------------------- guards a mutation review found unpinned
+
+
+async def _read(sources, funding, htlc, *, quorum=2, burial=BURIAL):
+    return await read_btc_funding_conflict(
+        sources, funding, htlc_scriptpubkey=htlc.scriptpubkey, burial_blocks=burial, quorum=quorum
+    )
+
+
+def _with_reorg_depth(coord, blocks: int) -> None:
+    coord.config = dataclasses.replace(
+        coord.config,
+        margin_policy=dataclasses.replace(
+            coord.config.margin_policy, btc_claim_reorg_depth=t.Timelock(blocks, t.TimeUnit.BLOCKS)
+        ),
+    )
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_one_source_reporting_the_conflict_deep_does_not_bury_it(tmp_path, liar):
+    """The conflict's depth is the vouch-th deepest answer: one source that reports it 100 deep, at index
+    0 or last, while the others see it 1 deep, does not bury it (Mythos review of #1058, D19)."""
+    terms, _h, funding, chain, _kp, _u = _world(conflict_height=HEAD)  # 1 deep
+    sources = [_Source(chain) for _ in range(3)]
+    sources[liar] = _Source(chain, depth=100)
+    coord, sink = await _coord(tmp_path, terms, funding, sources)
+    await _refused(coord, sink, match=f"depth 1 of {BURIAL}")
+
+
+@pytest.mark.parametrize("depth,accepted", [(8, False), (12, True)])
+async def test_a_policy_reorg_depth_above_six_is_the_burial(tmp_path, depth, accepted):
+    """``btc_claim_reorg_depth`` above the floor of six is honoured: at 12, a conflict 8 deep is refused and
+    one 12 deep ends the record (Mythos review of #1058, S11)."""
+    terms, _h, funding, chain, _kp, _u = _world(conflict_height=HEAD - depth + 1)
+    coord, sink = await _coord(tmp_path, terms, funding, [_Source(chain) for _ in range(3)])
+    _with_reorg_depth(coord, 12)
+    if accepted:
+        assert (await coord.abandon_unfunded()).state is SwapState.ABORTED
+    else:
+        await _refused(coord, sink, match=f"depth {depth} of 12")
+
+
+class _FundingOneDeep(_Source):
+    def __init__(self, chain: _Chain, funding_txid: str) -> None:
+        super().__init__(chain)
+        self.funding_txid = funding_txid
+
+    async def confirmations(self, txid: str) -> int:
+        if txid == self.funding_txid:
+            return 1
+        return await super().confirmations(txid)
+
+
+@pytest.mark.parametrize("index", [0, 2])
+async def test_one_source_seeing_the_funding_one_deep_keeps_the_refusal(tmp_path, index):
+    """A funding transaction one source reports exactly 1 deep is mined, whatever buried conflict the
+    others show (Mythos review of #1058, D01). Honest twin:
+    ``test_a_funding_whose_input_is_spent_deep_by_another_tx_is_abandoned``."""
+    terms, _h, funding, chain, _kp, _u = _world()
+    sources = [_Source(chain) for _ in range(3)]
+    sources[index] = _FundingOneDeep(chain, t.btc_txid_from_raw(funding))
+    coord, sink = await _coord(tmp_path, terms, funding, sources)
+    await _refused(coord, sink, match="reports the funding transaction .* 1 deep")
+
+
+@pytest.mark.parametrize("depth,proven", [(BURIAL, True), (BURIAL - 1, False)])
+async def test_a_conflict_exactly_the_burial_deep_is_enough(depth, proven):
+    """``burial_blocks`` deep proves it; one block less does not (Mythos review of #1058, D14)."""
+    _t, htlc, funding, chain, _kp, _u = _world(conflict_height=HEAD - depth + 1)
+    got = await _read([_Source(chain) for _ in range(3)], funding, htlc)
+    assert got.proven is proven, got.reason
+
+
+class _NoBlock(_Source):
+    """Answers depths; its block read fails, or says "in no block"."""
+
+    def __init__(self, chain: _Chain, *, fails: bool) -> None:
+        super().__init__(chain)
+        self.fails = fails
+
+    async def tx_block(self, txid: str):
+        if self.fails:
+            raise NetworkError("tx block: 503")
+        return None
+
+
+@pytest.mark.parametrize("fails", [True, False], ids=["block-read-fails", "says-no-block"])
+async def test_one_source_placing_the_conflict_in_a_block_is_not_enough(tmp_path, fails):
+    """The conflict's block must be placed by as many sources as vouch for its depth, not by one (Mythos
+    review of #1058, D18). Honest twin: ``test_a_funding_whose_input_is_spent_deep_by_another_tx_is_abandoned``."""
+    terms, _h, funding, chain, _kp, _u = _world()
+    sources = [_Source(chain), _NoBlock(chain, fails=fails), _NoBlock(chain, fails=fails)]
+    coord, sink = await _coord(tmp_path, terms, funding, sources)
+    await _refused(coord, sink, exc=NetworkError if fails else ValidationError, match="in no block")
+
+
+@pytest.mark.parametrize("answering,proven", [(1, False), (2, True)])
+async def test_quorum_one_of_three_still_needs_a_majority(answering, proven):
+    """vouch is max(quorum, n//2+1): at quorum 1 of 3 one answering source proves nothing, two do
+    (Mythos review of #1058, D03)."""
+    _t, htlc, funding, chain, _kp, _u = _world()
+    sources = [_Source(chain, down=i >= answering) for i in range(3)]
+    got = await _read(sources, funding, htlc, quorum=1)
+    assert got.proven is proven, got.reason
+
+
+@pytest.mark.parametrize("answering,proven", [(2, False), (3, True)])
+async def test_quorum_three_of_three_needs_all_three(answering, proven):
+    """vouch is max(quorum, n//2+1): at quorum 3 of 3 a majority is not enough (Mythos review of #1058, D04)."""
+    _t, htlc, funding, chain, _kp, _u = _world()
+    sources = [_Source(chain, down=i >= answering) for i in range(3)]
+    got = await _read(sources, funding, htlc, quorum=3)
+    assert got.proven is proven, got.reason
+
+
+async def test_a_served_spender_that_does_not_spend_the_input_proves_nothing(tmp_path):
+    """Two sources serve a buried transaction that spends some other output: it is not a conflict, and the
+    failure says so (Mythos review of #1058, D07). Honest twin:
+    ``test_a_funding_whose_input_is_spent_deep_by_another_tx_is_abandoned``."""
+    terms, _h, funding, chain, kp, utxo = _world(conflict_height=False)
+    elsewhere = BtcUtxo(txid=os.urandom(32).hex(), vout=0, value=utxo.value)
+    unrelated = _spend(elsewhere, kp, to_hash=os.urandom(32), amount=terms.btc_sats)
+    chain.add(unrelated, height=HEAD - 50)
+    sources = [_Source(chain, forge=unrelated), _Source(chain, forge=unrelated), _Source(chain, down=True)]
+    coord, sink = await _coord(tmp_path, terms, funding, sources)
+    await _refused(coord, sink, exc=NetworkError, match="does not spend")
+
+
+@pytest.mark.parametrize("quorum", [0, 4])
+async def test_a_quorum_outside_the_sources_is_refused(quorum):
+    """A quorum outside 1..n is refused (Mythos review of #1058, D33). Honest twins: quorum 1 and 3 of 3,
+    ``test_quorum_one_of_three_still_needs_a_majority`` and ``test_quorum_three_of_three_needs_all_three``."""
+    _t, htlc, funding, chain, _kp, _u = _world()
+    with pytest.raises(ValidationError, match="quorum must be an int in 1..3"):
+        await _read([_Source(chain) for _ in range(3)], funding, htlc, quorum=quorum)
