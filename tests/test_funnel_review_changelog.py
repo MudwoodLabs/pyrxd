@@ -45,10 +45,16 @@ def _root(tmp_path: Path, *, create: bool = True, profile: str = PROFILE) -> Pat
     return tmp_path
 
 
-def _run_tier(root: Path, changed: list[str], body: str, monkeypatch, capsys, tmp_path: Path) -> tuple[int, str]:
+def _run_tier(
+    root: Path, changed: list[str], body: str, monkeypatch, capsys, tmp_path: Path, author: str | None = None
+) -> tuple[int, str]:
     listing = tmp_path / "changed.txt"
     listing.write_text("\n".join(changed) + ("\n" if changed else ""), encoding="utf-8")
     monkeypatch.setenv("PR_BODY", body)
+    if author is None:
+        monkeypatch.delenv("PR_AUTHOR", raising=False)
+    else:
+        monkeypatch.setenv("PR_AUTHOR", author)
     rc = rt.main([str(listing), "--root", str(root)])
     return rc, last_line(capsys)
 
@@ -132,6 +138,41 @@ def test_n5_never_passes_on_empty_or_rotted_input(monkeypatch, capsys, tmp_path)
     rotted = _root(tmp_path / "rot", create=False)
     rc, line = _run_tier(rotted, ["src/pyrxd/keys.py"], "Review tier: 2\nMythos: x", monkeypatch, capsys, tmp_path)
     assert rc == 1 and "do not exist" in line and "src/pyrxd/keys.py" in line
+
+
+def test_n5_dependabot_tier0_needs_no_review_tier_line_and_says_why(monkeypatch, capsys, tmp_path) -> None:
+    root = _root(tmp_path / "r")
+    listing = tmp_path / "changed.txt"
+    listing.write_text("pyproject.toml\n.github/workflows/ci.yml\n", encoding="utf-8")
+    monkeypatch.setenv("PR_BODY", "Bumps something from 1 to 2.")
+    monkeypatch.setenv("PR_AUTHOR", "dependabot[bot]")
+    assert rt.main([str(listing), "--root", str(root)]) == 0
+    out = capsys.readouterr().out.strip().splitlines()
+    assert out[-1] == "REVIEW-TIER: PASS"
+    assert out[-2].startswith("exempt: author is dependabot[bot] and computed tier is 0")
+
+
+@pytest.mark.parametrize(("changed", "tier"), [("src/pyrxd/other.py", 1), ("src/pyrxd/keys.py", 2)])
+def test_n5_dependabot_above_tier0_still_needs_the_line(changed, tier, monkeypatch, capsys, tmp_path) -> None:
+    root = _root(tmp_path / "r")
+    rc, line = _run_tier(root, [changed], "", monkeypatch, capsys, tmp_path, author="dependabot[bot]")
+    assert rc == 1 and f"computed tier {tier}" in line and "no `Review tier" in line
+
+
+@pytest.mark.parametrize(
+    "author",
+    [None, "", "a-human", "dependabot", "Dependabot[bot]", "dependabot[bot] ", "not-dependabot[bot]"],
+)
+def test_n5_nobody_else_is_exempt_at_tier0(author, monkeypatch, capsys, tmp_path) -> None:
+    root = _root(tmp_path / "r")
+    rc, line = _run_tier(root, ["docs/x.md"], "", monkeypatch, capsys, tmp_path, author=author)
+    assert rc == 1 and "computed tier 0" in line and "no `Review tier" in line
+
+
+def test_n5_dependabot_tier0_with_a_line_still_passes(monkeypatch, capsys, tmp_path) -> None:
+    root = _root(tmp_path / "r")
+    rc, line = _run_tier(root, ["docs/x.md"], "Review tier: 0", monkeypatch, capsys, tmp_path, author="dependabot[bot]")
+    assert (rc, line) == (0, "REVIEW-TIER: PASS")
 
 
 # ---- N7 ------------------------------------------------------------------------------------------

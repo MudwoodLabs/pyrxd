@@ -58,6 +58,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: python3 scripts/funnel/review_tier.py "$RUNNER_TEMP/changed.txt"
       - name: N7 changelog or reason
         if: ${{ !cancelled() }}
