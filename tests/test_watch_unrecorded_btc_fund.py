@@ -686,8 +686,16 @@ async def test_one_source_naming_an_unrelated_spender_cannot_silence_the_page(tm
     w = _quorum_tower(tmp_path, depth=0)
     w.near_t_rxd()
     w.rxd.vouched = w.rxd.cov_confs
-    # A real mempool transaction: every source reads it 0 deep, so the lock rules watch for its burial.
-    obs = dataclasses.replace(await w.observe(), maker_has_claimed_btc=True, btc_claim_confirmations=Confirmations(0))
+    # A real mempool transaction: every source reads it 0 deep, so the lock rules watch for its burial. A
+    # spend seen engages the fund, so the observer reads the covenant's lock height too.
+    obs = dataclasses.replace(
+        await w.observe(),
+        maker_has_claimed_btc=True,
+        btc_claim_confirmations=Confirmations(0),
+        asset_locked_at_height=ChainHeight(LOCKED_AT),
+    )
+    inner = decide(record=unrecorded_lock_view(w.record()), observations=obs, policy=_policy(), safety_window_blocks=6)
+    assert inner.intent is Intent.WATCH, inner.reason  # the premise: the lock rules alone would only watch
     d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
     assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT, d.reason
 
