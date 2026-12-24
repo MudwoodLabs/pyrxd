@@ -29,7 +29,7 @@
                                   the files by their own URLs meant a second,
                                   unchecked download was what actually ran.
        style-src 'self'          — only our own CSS
-       connect-src 'self' https://cdn.jsdelivr.net wss://electrumx.radiant4people.com:50022
+       connect-src 'self' https://cdn.jsdelivr.net wss://electrumx2.radiant4people.com:50022
                                 — page-relative (the wheels and glue.py this page
                                   fetches live at /inspect/, same origin), the
                                   Pyodide CDN, and the one ElectrumX server we
@@ -52,7 +52,7 @@
     default-src 'none';
     script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' blob: https://cdn.jsdelivr.net;
     style-src 'self';
-    connect-src 'self' https://cdn.jsdelivr.net wss://electrumx.radiant4people.com:50022;
+    connect-src 'self' https://cdn.jsdelivr.net wss://electrumx2.radiant4people.com:50022;
     img-src 'self' data:;
     font-src 'self';
     base-uri 'none';
