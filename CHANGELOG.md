@@ -14,10 +14,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`abandon_unfunded` accepts a BTC record whose funding transaction can never confirm (#983).** It
   refused every NEGOTIATED record holding `pending_btc_funding_tx`, so a record whose funding input
   was double-spent had no exit. It now ends one when a quorum of the BTC leg's sources (one only on
-  regtest or testnet) shows a funding input spent, `btc_claim_reorg_depth` deep in a block they agree
-  on, by another transaction that does not pay the HTLC
-  (`pyrxd.btc_wallet.disposition.read_btc_funding_conflict`). Any source that holds the input
-  unspent, names the funding transaction as its spender, or reports it mined keeps the refusal. It
+  regtest or testnet) shows a funding input spent, at least 6 and at least `btc_claim_reorg_depth`
+  deep in a block they agree on, by another transaction that does not pay the HTLC
+  (`pyrxd.btc_wallet.disposition.read_btc_funding_conflict`). Any source that names the funding
+  transaction as a spender, or reports it mined, keeps the refusal, and an input any source holds
+  unspent proves nothing. A read the sources did not answer raises a retryable `NetworkError`. It
   cannot see BTC sent to the HTLC by a transaction with other inputs.
 
 ### Fixed
@@ -25,8 +26,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The watchtower pages an unrecorded BTC fund that has not engaged once it is too late to refund
   (#982).** Such a fund was watched in silence even past t_rxd. The tower now pages `PAGE_SQUEEZED`
   (CRITICAL, situation `unrecorded_fund_too_late`) once a fund confirming now could no longer have its
-  refund mature and buried before t_rxd, less the safety window. The rule has no margin, and the
-  covenant's age comes from a quorum and a majority of the RXD sources
+  refund mature and buried before t_rxd, less the safety window (crediting the fund's depth where a
+  quorum of BTC sources sees it confirmed). The rule has no margin, and the covenant's age comes from a
+  quorum and a majority of the RXD sources
   (`MultiSourceRxdChainSource.covenant_confirmations_by_quorum`), so one source over-reporting cannot
   raise it. A single-source RXD tower, and a tick whose quorum read fails, page nothing here. The page
   is never autonomous.

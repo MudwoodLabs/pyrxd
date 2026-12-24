@@ -1555,34 +1555,9 @@ def _decide_unrecorded_btc_fund(
         grace_blocks=grace,
     ):
         seen = "no source reports it" if deepest is None else f"the deepest source reports {deepest} conf"
-        too_late = unrecorded_fund_too_late(
-            record.terms,
-            covenant_confirmations=obs.btc_unrecorded_fund_covenant_confs,
-            policy=policy,
-            safety_window_blocks=safety_window_blocks,
-        )
-        if too_late is not None:
-            left, needed = too_late
-            covenant = int(obs.btc_unrecorded_fund_covenant_confs or 0)
-            return Decision(
-                Intent.PAGE_SQUEEZED,
-                reason=(
-                    f"{record.state.value} with an unrecorded BTC fund {txid}: {seen}, and nothing spends it. The "
-                    f"covenant is {covenant} conf deep (vouched for by a quorum of RXD sources), so t_rxd opens in "
-                    f"{left} RXD block(s); a fund confirming now matures its refund in {needed} (confirmation, "
-                    "t_btc and burial in RXD blocks, plus the safety window). If these bytes confirm, the maker "
-                    "can refund the covenant at t_rxd and still claim the BTC. Not autonomous."
-                ),
-                recommended_action=(
-                    "if the fund is not confirmed, double-spend its funding input to your own wallet and do not "
-                    f"run {_STEP_RESUME_FUND} (it re-sends the bytes); once that spend is buried, end the record "
-                    "with abandon_unfunded. If it is confirmed, check its depth on sources you trust and refund "
-                    "the BTC once t_btc has passed"
-                ),
-                deadline_rxd_height=ChainHeight(int(obs.now_rxd_height) + left),
-                low_corroboration=corr,
-                situation=SITUATION_UNRECORDED_FUND_TOO_LATE,
-            )
+        late = _unrecorded_fund_too_late_page(record, obs, policy, safety_window_blocks, seen=seen)
+        if late is not None:
+            return late
         return Decision(
             Intent.WATCH,
             reason=f"{record.state.value} with an unrecorded BTC fund {txid}: {seen}; nothing spends it",
@@ -1594,6 +1569,20 @@ def _decide_unrecorded_btc_fund(
         policy=policy,
         safety_window_blocks=safety_window_blocks,
     )
+    # Engaged on the deepest source's word, or on a spender, but not on a quorum's: one lying BTC source
+    # must not turn the too-late page into a WATCH or a resume WARN (review of #1058, finding 1). A
+    # claim or refund page of the BTC_LOCKED rules stands.
+    if inner.intent in (Intent.WATCH, Intent.PAGE_RESUME_FUND) and not unrecorded_fund_engaged(
+        record,
+        spend_seen=False,
+        deepest_confirmations=obs.btc_funding_confirmations,
+        grace_blocks=grace,
+    ):
+        late = _unrecorded_fund_too_late_page(
+            record, obs, policy, safety_window_blocks, seen=f"the deepest source reports {deepest} conf"
+        )
+        if late is not None:
+            return late
     lead = (
         f"the BTC fund {txid} pays this swap's HTLC but the record never took the lock (it is still "
         f"{record.state.value}): "
@@ -1629,6 +1618,58 @@ def _decide_unrecorded_btc_fund(
         autonomous_btc_refund=False,
         autonomous_asset_claim=False,
         situation=SITUATION_UNRECORDED_FUND_PREFIX + (inner.situation or inner.intent.value),
+    )
+
+
+def _unrecorded_fund_too_late_page(
+    record: SwapRecord, obs: Observations, policy: MarginPolicy, safety_window_blocks: int, *, seen: str
+) -> Decision | None:
+    """The #982 page for an unrecorded fund a quorum does not see engaged, or ``None`` while a fund
+    confirming now (or, when a quorum sees it ``d`` deep, that fund) could still be refunded before
+    t_rxd less the safety window (:func:`unrecorded_fund_too_late`)."""
+    covenant = obs.btc_unrecorded_fund_covenant_confs
+    depth = obs.btc_funding_confirmations
+    too_late = unrecorded_fund_too_late(
+        record.terms,
+        covenant_confirmations=covenant,
+        funding_confirmations=depth,
+        policy=policy,
+        safety_window_blocks=safety_window_blocks,
+    )
+    if too_late is None or covenant is None:
+        return None
+    left, needed = too_late
+    txid = record.pending_btc_funding_txid
+    when = f"t_rxd opens in {left} RXD block(s)" if left > 0 else f"t_rxd opened {-left} RXD block(s) ago"
+    confirmed = depth is not None and depth >= 1
+    fund = (
+        f"a quorum of BTC sources sees it {int(depth)} deep, so its refund is buried in {needed} RXD block(s)"
+        if confirmed
+        else "a fund confirming now has its refund buried in " + str(needed) + " RXD block(s)"
+    )
+    action = (
+        f"the fund is confirmed: run {_STEP_RESUME_FUND} to record the lock (a confirmed fund is recorded, "
+        "not re-sent), then taker_refund_btc once t_btc has passed; the maker can claim first"
+        if confirmed
+        else (
+            "if the fund is not confirmed, double-spend its funding input to your own wallet and do not run "
+            f"{_STEP_RESUME_FUND} (it re-sends the bytes); once that spend is buried, end the record with "
+            f"abandon_unfunded. If sources you trust see it confirmed, run {_STEP_RESUME_FUND} to record the "
+            "lock, then taker_refund_btc once t_btc has passed"
+        )
+    )
+    return Decision(
+        Intent.PAGE_SQUEEZED,
+        reason=(
+            f"{record.state.value} with an unrecorded BTC fund {txid}: {seen}. The covenant is {int(covenant)} conf "
+            f"deep (vouched for by a quorum of RXD sources), so {when}; {fund} (t_btc and burial in RXD blocks, "
+            "plus the safety window). If these bytes confirm, the maker can refund the covenant at t_rxd and "
+            "still claim the BTC. Not autonomous."
+        ),
+        recommended_action=action,
+        deadline_rxd_height=ChainHeight(max(0, int(obs.now_rxd_height) + left)),
+        low_corroboration=_corroboration(obs),
+        situation=SITUATION_UNRECORDED_FUND_TOO_LATE,
     )
 
 

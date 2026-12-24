@@ -533,20 +533,29 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
   mempool no source reads, or be re-sent by anyone who saw them, and bytes that confirm near or after
   t_rxd let the maker refund the covenant and still claim the BTC. The tower pages `PAGE_SQUEEZED`
   (CRITICAL, situation `unrecorded_fund_too_late`) once a fund confirming now could no longer have its
-  refund mature and buried before t_rxd, less the safety window: one BTC block to confirm, `t_btc`,
-  and the BTC reorg depth, converted to RXD blocks at the policy's block intervals. The rule has no
-  margin, so a fund a runner's margin gate admitted does not page while it confirms. The covenant's age
-  comes from a quorum and a majority of the RXD sources, so one source over-reporting its depth cannot
-  raise the page. When it pages: if the fund is unconfirmed or was never sent, double-spend its
-  funding input to your own wallet and do not run `resume_interrupted_fund`, which re-sends the bytes
-  whenever its margin gate passes. Once that double-spend is buried, end the record with
-  `abandon_unfunded` (#983): it accepts a record holding the funding bytes when a quorum of the BTC
-  leg's sources shows one funding input spent, `btc_claim_reorg_depth` deep, by a transaction that
-  does not pay the HTLC. Until then it refuses, and the page repeats.
+  refund mature and buried before t_rxd, less the safety window: `t_btc` plus the BTC reorg depth,
+  less the fund's depth where a quorum of BTC sources sees it confirmed, converted to RXD blocks at the
+  tower's block intervals. The rule has no margin. A fund a runner's margin gate admitted does not page
+  while it confirms when the tower runs the runner's block intervals and reorg depth and the runner's
+  margin exceeds that reorg depth plus the safety window (true of `MarginPolicy.estimated()`); a smaller
+  margin, or a tower on other intervals, can page one. The covenant's age comes from a quorum and a
+  majority of the RXD sources, so one source over-reporting its depth cannot raise the page, and one
+  BTC source over-reporting the fund's depth cannot take it away. When it pages:
+  - if the fund is unconfirmed or was never sent, double-spend its funding input to your own wallet
+    and do not run `resume_interrupted_fund`, which re-sends the bytes whenever its margin gate
+    passes. Once that double-spend is buried, end the record with `abandon_unfunded` (#983): it
+    accepts a record holding the funding bytes when a quorum of the BTC leg's sources shows one
+    funding input spent, at least 6 and at least `btc_claim_reorg_depth` deep, by a transaction that
+    does not pay the HTLC. Until then it refuses (a `NetworkError` when sources did not answer: retry),
+    and the page repeats;
+  - if a quorum sees the fund confirmed, the page says so: run `resume_interrupted_fund` to record the
+    lock (a confirmed fund is recorded, not re-sent), then `taker_refund_btc` once `t_btc` has passed.
+    The maker can claim first.
 
   Limits: the page needs the default multi-source RXD reader (`MultiSourceRxdChainSource`). A
   single-source tower, and a tick whose quorum depth read fails, page nothing here (a failure must not
-  page a healthy fund every tick), so on those, check by hand any `negotiated` record that holds
+  page a healthy fund every tick). With two RXD sources, one that lags or does not see the covenant
+  holds the page off too; three distinct operators tolerate one. On those, check by hand any `negotiated` record that holds
   funding bytes and whose covenant is ageing. Before engagement the outspend sources are
   still read every tick, and when every one of them fails the tick is a reconcile error, which pages
   CRITICAL as it does for a recorded lock (public Esplora servers answer an unknown txid's outspend

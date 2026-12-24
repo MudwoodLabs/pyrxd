@@ -345,7 +345,14 @@ class ChainObserver(Observer):
         vouched: Confirmations | None = None
         if engaged:
             tip, asset_locked = await self._asset_lock(view, tip)
-        else:
+        # Unless a quorum sees the fund engaged: the deepest source alone must not take the too-late
+        # page away (review of #1058, finding 1).
+        if not unrecorded_fund_engaged(
+            record,
+            spend_seen=False,
+            deepest_confirmations=fields.get("btc_funding_confirmations"),
+            grace_blocks=self._unrecorded_grace,
+        ):
             vouched = await self._covenant_confirmations_by_quorum(view)
         return Observations(
             now_rxd_height=tip,

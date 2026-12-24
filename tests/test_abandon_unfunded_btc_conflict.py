@@ -180,7 +180,7 @@ async def test_HONEST_a_funding_no_source_has_seen_is_refused(tmp_path):
     """Absence is not evidence: the bytes may sit in a mempool no source reads."""
     terms, _h, funding, chain, _kp, _u = _world(conflict_height=False)
     coord, sink = await _coord(tmp_path, terms, funding, [_Source(chain) for _ in range(3)])
-    await _refused(coord, sink, match="unspent, so the funding transaction can still confirm")
+    await _refused(coord, sink, match="can still confirm: .* hold\\(s\\) it unspent")
 
 
 async def test_HONEST_a_mined_funding_is_refused(tmp_path):
@@ -247,11 +247,11 @@ async def test_a_conflict_one_source_names_is_not_proven_by_the_others_depth(tmp
     terms, _h, funding, chain, _kp, _u = _world()
     sources = [_Source(chain), _Source(chain, no_spends=True), _Source(chain, no_spends=True)]
     coord, sink = await _coord(tmp_path, terms, funding, sources)
-    await _refused(coord, sink, match="named by 1 source")
+    await _refused(coord, sink, exc=NetworkError, match="named by 1 source")
 
 
-async def test_two_sources_naming_a_decoy_with_one_down_still_need_the_block(tmp_path):
-    """The quorum names the conflict but none places it in a block: not buried."""
+async def test_a_conflict_two_sources_call_deep_but_none_places_in_a_block_is_refused(tmp_path):
+    """The quorum names the conflict and reports it deep, but no source places it in a block: not buried."""
     terms, _h, funding, chain, _kp, _u = _world(conflict_height=None)
     sources = [_Source(chain, depth=100), _Source(chain, depth=100), _Source(chain)]
     coord, sink = await _coord(tmp_path, terms, funding, sources)
@@ -308,3 +308,129 @@ def test_the_shipped_readers_have_the_three_reads():
         for name in ("outpoint_spender", "confirmations", "tx_block"):
             assert callable(getattr(cls, name)), (cls, name)
     assert dataclasses.is_dataclass(SwapRecord)
+
+
+# --------------------------------------------------------------------------- review of #1058
+
+
+def _raw_tx(inputs: list[bytes], outputs: list[tuple[int, bytes]]) -> bytes:
+    """A legacy-serialised transaction spending *inputs* (36-byte prevouts) to *outputs*; unsigned,
+    which is all the conflict read parses."""
+    body = (2).to_bytes(4, "little") + bytes([len(inputs)])
+    for prevout in inputs:
+        body += prevout + b"\x00" + (0xFFFFFFFD).to_bytes(4, "little")
+    body += bytes([len(outputs)])
+    for value, spk in outputs:
+        body += value.to_bytes(8, "little") + bytes([len(spk)]) + spk
+    return body + (0).to_bytes(4, "little")
+
+
+@pytest.mark.parametrize("spent_first", [True, False], ids=["spent-input-first", "spent-input-second"])
+async def test_one_input_spent_by_another_tx_proves_it_whatever_the_input_order(tmp_path, spent_first):
+    """A transaction confirms with all of its inputs or not at all, so one input spent elsewhere is
+    enough, wherever it sits (review of #1058, finding 4)."""
+    terms = _terms()
+    htlc = htlc_for_terms(terms, network="bcrt")
+    a, b = (t.BtcOutpoint(txid=os.urandom(32).hex(), vout=0).prevout_bytes() for _ in range(2))
+    spent, unspent = (a, b) if spent_first else (b, a)
+    funding = _raw_tx([a, b], [(terms.btc_sats, htlc.scriptpubkey)])
+    chain = _Chain()
+    chain.add(_raw_tx([spent], [(5_000, b"\x00\x14" + b"\x66" * 20)]), height=HEAD - 20)
+    assert unspent not in chain.spender
+    coord, sink = await _coord(tmp_path, terms, funding, [_Source(chain) for _ in range(3)])
+    assert (await coord.abandon_unfunded()).state is SwapState.ABORTED
+    assert sink.load_record().state is SwapState.ABORTED
+
+
+async def test_every_source_down_is_a_retryable_network_error_naming_the_causes(tmp_path):
+    terms, _h, funding, chain, _kp, _u = _world()
+    coord, sink = await _coord(tmp_path, terms, funding, [_Source(chain, down=True) for _ in range(3)])
+    await _refused(coord, sink, exc=NetworkError, match="connection refused.*retry once the sources answer")
+
+
+async def test_a_conflict_buried_less_than_six_is_refused_whatever_the_policy_says(tmp_path):
+    """``btc_claim_reorg_depth`` may be 2; ending the record needs at least six (review of #1058, 7)."""
+    import dataclasses
+
+    terms, _h, funding, chain, _kp, _u = _world(conflict_height=HEAD - 3)  # 4 deep
+    coord, sink = await _coord(tmp_path, terms, funding, [_Source(chain) for _ in range(3)])
+    coord.config = dataclasses.replace(
+        coord.config,
+        margin_policy=dataclasses.replace(
+            coord.config.margin_policy, btc_claim_reorg_depth=t.Timelock(2, t.TimeUnit.BLOCKS)
+        ),
+    )
+    await _refused(coord, sink, match="depth 4 of 6")
+
+
+async def test_sources_naming_two_different_spenders_are_refused(tmp_path):
+    terms, _h, funding, chain, kp, utxo = _world()
+    other = _Chain()
+    other.add(_spend(utxo, kp, to_hash=os.urandom(32), amount=terms.btc_sats, fee=4_000), height=HEAD - 30)
+    sources = [_Source(chain), _Source(chain), _Source(other)]
+    coord, sink = await _coord(tmp_path, terms, funding, sources)
+    await _refused(coord, sink, match="2 different spenders")
+
+
+class _OtherBlock(_Source):
+    async def tx_block(self, txid: str):
+        h = self.chain.height.get(txid)
+        return None if h is None else (h, "ff" * 32)
+
+
+async def test_sources_placing_the_conflict_in_different_blocks_are_refused(tmp_path):
+    terms, _h, funding, chain, _kp, _u = _world()
+    sources = [_Source(chain), _Source(chain), _OtherBlock(chain)]
+    coord, sink = await _coord(tmp_path, terms, funding, sources)
+    await _refused(coord, sink, match="in no block")
+
+
+async def test_through_the_shipped_leg_and_quorum_reader(tmp_path):
+    """The production path: ``BitcoinTaprootLeg`` over ``MultiSourceBtcFundingReader``, whose ``panel()``
+    hands the conflict read each source and the quorum."""
+    from pyrxd.btc_wallet.htlc_leg import BitcoinTaprootLeg
+    from pyrxd.network.bitcoin import MultiSourceBtcFundingReader
+
+    terms, _h, funding, chain, kp, utxo = _world()
+
+    class _Broadcaster:
+        async def broadcast(self, raw_tx: bytes) -> str:
+            raise AssertionError("abandon_unfunded must broadcast nothing")
+
+    class _Readable(_Source):
+        async def read_output_amount_sats(self, txid, vout, *, min_confirmations):
+            raise NetworkError("not used")
+
+        async def txid_of(self, raw_tx):
+            return t.btc_txid_from_raw(bytes(raw_tx))
+
+    sources = [_Readable(chain) for _ in range(3)]
+    leg = BitcoinTaprootLeg(
+        network="bcrt",
+        taker_keypair=kp,
+        funding_utxo=utxo,
+        maker_claim_pubkey_xonly=terms.btc_claim_pubkey_xonly,
+        broadcaster=_Broadcaster(),
+        funding_reader=MultiSourceBtcFundingReader(sources, quorum=2),
+        refund_to_scriptpubkey=b"\x00\x14" + b"\x33" * 20,
+        claim_to_scriptpubkey=b"\x00\x14" + b"\x44" * 20,
+    )
+    coord, _sink = await _coord(tmp_path, terms, funding, sources)
+    coord.counter_leg = leg
+    assert (await coord.abandon_unfunded()).state is SwapState.ABORTED
+    # ... and its honest twin over the same leg: the funding in the sources' mempools is refused.
+    terms2, _h2, funding2, chain2, _kp2, _u2 = _world(conflict_height=False)
+    chain2.add(funding2, height=None)
+    (tmp_path / "2").mkdir()
+    coord2, sink2 = await _coord(tmp_path / "2", terms2, funding2, [])
+    coord2.counter_leg = BitcoinTaprootLeg(
+        network="bcrt",
+        taker_keypair=kp,
+        funding_utxo=utxo,
+        maker_claim_pubkey_xonly=terms2.btc_claim_pubkey_xonly,
+        broadcaster=_Broadcaster(),
+        funding_reader=MultiSourceBtcFundingReader([_Readable(chain2) for _ in range(3)], quorum=2),
+        refund_to_scriptpubkey=b"\x00\x14" + b"\x33" * 20,
+        claim_to_scriptpubkey=b"\x00\x14" + b"\x44" * 20,
+    )
+    await _refused(coord2, sink2, match="names the funding transaction")

@@ -624,6 +624,10 @@ class BtcFundingConflict:
     sources: tuple[str, ...] = ()
     failed: tuple[tuple[str, str], ...] = ()
     single_source: bool = False
+    #: On an answer that is not proven: some source failed a read, so a retry may prove it. ``False``
+    #: when the answer stands whatever the failed sources would say (the funding is mined or named, a
+    #: replacement pays the HTLC), and when no source failed.
+    retryable: bool = False
 
 
 def _outpoint_of(prevout: bytes) -> tuple[str, int]:
@@ -648,8 +652,8 @@ async def read_btc_funding_conflict(
 
     * no source reports the funding transaction at a depth of 1 or more, and no source names it as
       the spender of its own input (it is then mined or in that source's mempool);
-    * no source holds that input unspent (the funding can then still confirm), and no source names
-      another transaction as its spender: one spender, named by ``max(quorum, n // 2 + 1)`` of the
+    * for that input, no source holds it unspent and no source names another transaction as its
+      spender: one spender, named by ``max(quorum, n // 2 + 1)`` of the
       ``n`` sources (the depth rule of :func:`read_btc_counter_disposition`), so one source cannot
       nominate a decoy alone;
     * the spender is a transaction whose bytes hash to the txid it was served under, spends that
@@ -741,11 +745,9 @@ async def read_btc_funding_conflict(
                 )
             named.setdefault(spender_txid, []).append(key)
         if unspent:
-            return answer(
-                False,
-                f"{', '.join(unspent)} hold(s) the funding input {where} unspent, so the funding transaction "
-                "can still confirm",
-            )
+            # This input alone cannot prove the conflict; another input still may (review of #1058, 4).
+            reasons.append(f"{where}: {', '.join(unspent)} hold(s) it unspent")
+            continue
         if len(named) != 1:
             reasons.append(
                 f"{where}: "
@@ -787,4 +789,8 @@ async def read_btc_funding_conflict(
             confirmations=confirmations,
             block=block,
         )
-    return answer(False, "no input of the funding transaction is shown spent by another: " + "; ".join(reasons))
+    return answer(
+        False,
+        "no input of the funding transaction is shown spent by another, so it can still confirm: " + "; ".join(reasons),
+        retryable=bool(failed),
+    )

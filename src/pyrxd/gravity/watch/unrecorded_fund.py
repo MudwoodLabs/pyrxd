@@ -118,20 +118,27 @@ def unrecorded_fund_engaged(
 
 
 def unrecorded_fund_too_late(
-    terms: NegotiatedTerms, *, covenant_confirmations: int | None, policy, safety_window_blocks: int
+    terms: NegotiatedTerms,
+    *,
+    covenant_confirmations: int | None,
+    policy,
+    safety_window_blocks: int,
+    funding_confirmations: int | None = None,
 ) -> tuple[int, int] | None:
-    """``(blocks left, blocks needed)`` when a fund of *terms* confirming now could no longer be refunded
-    before t_rxd opens, less the safety window; ``None`` when it still could, or the covenant depth is
-    unread (#982).
+    """``(blocks left, blocks needed)`` when the unrecorded fund of *terms* could no longer have its
+    refund buried before t_rxd opens, less the safety window; ``None`` when it still could, or the
+    covenant depth is unread (#982).
 
-    A physical rule, with no margin: the fund needs one BTC block to confirm, ``t_btc`` more for its
-    refund to mature (a relative lock, from the fund's own block) and the BTC reorg depth
-    (``btc_claim_reorg_depth``) for that refund to be buried, converted to RXD blocks at the policy's
-    two block intervals (rounded up), plus *safety_window_blocks*. The tower's ``margin`` is never
-    read: it is not the fund runner's, and a larger one pages healthy swaps (#982). A runner whose
-    margin gate admitted the fund leaves more room than this, so a healthy fund in flight does not
-    page. RXD blocks left is ``t_rxd - covenant_confirmations + 1``, the covenant read from a quorum
-    of RXD sources (the observer's), never from the deepest one alone."""
+    A physical rule, with no margin. ``d`` is *funding_confirmations*, the depth a quorum of BTC sources
+    vouches for (``None`` or 0: not confirmed, so taken as confirming in the next block). The refund
+    may be mined in the block ``t_btc`` after the fund's (a relative lock) and must then be buried the
+    BTC reorg depth (``btc_claim_reorg_depth``), so it is buried ``max(0, t_btc + burial - d)`` BTC
+    blocks from now. That is converted to RXD blocks at the policy's two block intervals (rounded up),
+    plus *safety_window_blocks*. The tower's ``margin`` is never read: it is not the fund runner's, and
+    a larger one pages healthy swaps (#982). The intervals and the reorg depth are the tower's too,
+    so a runner on other values, or with a margin below the burial plus the safety window, can have a
+    fund it admitted paged here. RXD blocks left is ``t_rxd - covenant_confirmations + 1``, the covenant
+    read from a quorum of RXD sources (the observer's), never from the deepest one alone."""
     if covenant_confirmations is None:
         return None
     from pyrxd.gravity.swap_coordinator import _reserve_to_blocks
@@ -140,7 +147,8 @@ def unrecorded_fund_too_late(
     t_btc = terms.t_btc
     t_btc_blocks = int(t_btc.value) if t_btc.unit is TimeUnit.BLOCKS else math.ceil(int(t_btc.value) / btc_interval)
     burial = _reserve_to_blocks(policy.btc_claim_reorg_depth, btc_interval)
-    btc_blocks = 1 + t_btc_blocks + burial
+    depth = int(funding_confirmations or 0)
+    btc_blocks = max(0, t_btc_blocks + burial - depth)
     needed = math.ceil(btc_blocks * btc_interval / rxd_interval) + int(safety_window_blocks)
     # floor-is-deliberate: t_rxd is pinned to BLOCKS, so the conversion is the identity; a floor gives
     # fewer blocks left, the side that pages sooner.

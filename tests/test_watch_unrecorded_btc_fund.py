@@ -514,11 +514,12 @@ def _age_to(w: _Tower, confs: int) -> None:
     w.rxd.vouched = confs
 
 
-def _first_paging_depth() -> int:
-    """The covenant depth from which a fund of this module's terms confirming now could no longer be
-    refunded before t_rxd, by the rule itself (t_btc, burial and the 2:1 block intervals of ``_policy``)."""
-    needed = -(-(1 + T_BTC_BLOCKS + BURIAL) * 600 // 300) + 6
-    return T_RXD + 1 - needed + 1
+def _first_paging_depth(funding_depth: int = 0) -> int:
+    """The covenant depth from which a fund of this module's terms, *funding_depth* deep by a quorum (0:
+    confirming now), could no longer have its refund buried before t_rxd less the safety window, by the
+    rule itself: ``t_btc + burial - d`` BTC blocks at the 2:1 block intervals of ``_policy``, plus 6."""
+    needed = -(-(T_BTC_BLOCKS + BURIAL - funding_depth) * 600 // 300) + 6
+    return T_RXD + 2 - needed
 
 
 @pytest.mark.parametrize("seen", [True, False], ids=["in-mempool", "seen-by-no-source"])
@@ -552,7 +553,9 @@ async def test_the_page_starts_at_the_depth_the_rule_names_and_not_before(tmp_pa
 async def test_HONEST_a_healthy_fund_a_runner_admitted_pages_nothing_while_it_confirms(tmp_path):
     """A runner on ``MarginPolicy.estimated()`` admits a fund only while ``assert_timelock_margin`` passes
     at the covenant's age. Funded at the last such age and still unconfirmed some blocks later, the fund
-    pages nothing: the rule has no margin, so it starts later than any runner's gate (#982)."""
+    pages nothing when the tower runs the same policy: the rule has no margin, and this margin (36 BTC
+    blocks) exceeds the burial plus the safety window. A smaller margin, or a tower on other block
+    intervals, can page a fund it admitted (review of #1058, finding 2; said in the rule's docstring)."""
     from pyrxd.gravity.swap_coordinator import MarginPolicy
     from pyrxd.gravity.watch.unrecorded_fund import unrecorded_fund_too_late
 
@@ -575,6 +578,48 @@ async def test_HONEST_a_healthy_fund_a_runner_admitted_pages_nothing_while_it_co
                 unrecorded_fund_too_late(terms, covenant_confirmations=later + 1, policy=runner, safety_window_blocks=6)
                 is None
             ), (t_btc, t_rxd, later)
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_one_btc_source_over_reporting_the_fund_cannot_take_the_too_late_page_away(tmp_path, liar):
+    """Engagement rests on the deepest BTC source. One that reports the unconfirmed fund G deep engages
+    the lock rules, which alone would page only the resume WARN; a quorum sees no confirmation, so the
+    too-late page stands (review of #1058, finding 1), at index 0 and at a later index."""
+    w = _quorum_tower(tmp_path, depth=0)
+    w.sources[liar].lie_funding_depth = G
+    w.near_t_rxd()
+    w.rxd.vouched = w.rxd.cov_confs
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert "double-spend its funding input" in d.recommended_action
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
+
+
+async def test_a_fund_a_quorum_sees_confirmed_is_judged_from_its_own_block(tmp_path):
+    """A fund 2 deep needs 2 BTC blocks less than one confirming now: it does not page at the depth an
+    unconfirmed fund would, does at its own, and is told to record the lock, not to double-spend
+    (review of #1058, finding 3)."""
+    w = _quorum_tower(tmp_path, depth=2)
+    first = _first_paging_depth(2)
+    assert first > _first_paging_depth(0)
+    _age_to(w, _first_paging_depth(0))
+    assert (await w.decide()).intent is Intent.WATCH
+    _age_to(w, first)
+    d = await w.decide()
+    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert d.recommended_action.startswith(f"the fund is confirmed: run {RESUME} to record the lock")
+    assert "double-spend" not in d.recommended_action
+
+
+async def test_past_t_rxd_the_page_says_how_long_ago_and_its_deadline_is_a_height(tmp_path):
+    w = _quorum_tower(tmp_path, depth=0)
+    _age_to(w, T_RXD + 30)
+    w.rxd.tip = 5  # a stale tip on the one source answering it
+    d = await w.decide()
+    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE
+    assert "t_rxd opened 29 RXD block(s) ago" in d.reason, d.reason
+    assert d.deadline_rxd_height is not None and d.deadline_rxd_height >= 0
 
 
 async def test_a_failed_quorum_read_pages_nothing(tmp_path):
