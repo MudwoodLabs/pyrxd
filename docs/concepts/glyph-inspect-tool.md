@@ -136,13 +136,16 @@ server whose tip is short still verifies to the depth it can prove; a
 block at or below a checkpoint is proved as deep as the newest
 checkpoint. Pyodide's `hashlib` has no SHA-512/256, so pyrxd's own
 Python computes every header's hash, on the page's one thread. The page
-has it do that 64 headers at a time as each range arrives
-(`remember_block_hashes` in `glue.py`), so the browser can draw and
-answer clicks in between, and the verification then looks those hashes
-up. That function takes headers, never hashes, and a header it was not
-given is hashed during the verification, so this changes when the work
-happens and not the answer. The server's confirmation count is shown beside the proved
-depth, labelled as the server's.
+has it do that as each range arrives, eight headers per call
+(`remember_block_hashes` in `glue.py`), and gives the browser a turn to
+draw and answer clicks each time about 25 ms have gone into hashing. The
+verification then looks those hashes up. That function takes headers,
+never hashes, and a header it was not given is hashed during the
+verification, so the answer is the same. The work is not always the
+same: a reply the verification goes on to refuse has been hashed first,
+up to the function's cap (just over the 4,032 headers a proof can link).
+The server's confirmation count is shown beside the proved depth,
+labelled as the server's.
 
 It is not a second implementation of anything. Both pages read the one
 wheel, the one `glue.py` and the one manifest built by the docs CI

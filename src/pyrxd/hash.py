@@ -64,8 +64,8 @@ def double_sha256(payload: bytes) -> bytes:
     return sha256(sha256(payload))
 
 
-#: The memo :func:`remembered_block_hashes` has made active, or ``None``. A ``ContextVar`` so a memo
-#: active in one thread or asyncio task is not seen by another.
+#: The memo :func:`remembered_block_hashes` has made active, or ``None``. A ``ContextVar``, so who sees
+#: an active memo follows the context: see "Who else uses it" there.
 _block_hash_memo: ContextVar[dict[bytes, str] | None] = ContextVar("pyrxd_block_hash_memo", default=None)
 
 
@@ -77,6 +77,13 @@ def remembered_block_hashes(memo: dict[bytes, str]) -> Iterator[None]:
     Values come only from :func:`radiant_block_hash`'s own computation, keyed by the exact 80 bytes,
     so a memo that nothing else writes to cannot change any result. Nested use restores the
     previous memo on exit.
+
+    Who else uses it: whatever copies the current context inside the ``with``. An asyncio task
+    created there, or an ``asyncio.to_thread`` call made there, reads and writes the same *memo*, and
+    keeps doing so after the ``with`` exits, because the exit resets only this context. Not affected:
+    a task created outside the ``with``, and another thread, including a ``threading.Thread`` started
+    inside it (unless the interpreter runs with Python 3.14's ``thread_inherit_context`` on, which
+    makes such a thread inherit too).
     """
     token = _block_hash_memo.set(memo)
     try:

@@ -1045,33 +1045,49 @@ function proofReplyForPython(method, params, result) {
   return kept;
 }
 
-// How many headers Python hashes between two turns of the event loop. The last `verify_mark_block`
-// call needs the hash of every header in the walk, and Pyodide computes each in pure Python
-// (`pyrxd.hash._sha512_256`), so hashing them all there blocked this thread for the whole walk: no
-// scrolling, no click, for more than a second on a long one (#808).
-const HEADERS_PER_HASH_CHUNK = 64;
-
-// Hand one header range to `glue.remember_block_hashes`, a chunk at a time, letting the browser run
-// after each chunk; `verify_mark_block` then looks those hashes up. Answers false when the reader
-// moved on (`stale`), and hashes nothing more.
+// How long Python may hash headers before the browser gets the thread back, and how many headers one
+// call hashes. The last `verify_mark_block` call needs the hash of every header in the walk, and
+// Pyodide computes each in pure Python (`pyrxd.hash._sha512_256`), so hashing them all there blocked
+// this thread for the whole walk: no scrolling, no click, for more than a second on a long one (#808).
 //
-// ONLY WHEN THE HASHING HAPPENS CHANGES, never what is decided: the bridge is given headers and
-// keeps what Python computed from them, and `verify_mark_block` hashes any header it was not given.
-// So nothing here judges the reply (a malformed one is still Python's to refuse, in the CLI's
-// words), and a bridge that throws only costs the pause this avoids.
+// A TIME, not a number of headers: how long a header takes differs between devices, and a browser
+// delays repeated nested `setTimeout(0)`s by 4 ms or more each, so a count small enough for a slow
+// phone would spend a fast desktop's time waiting on timers. The clock is read between calls, so a
+// stretch can run past the budget by up to one call: that is why a call hashes few headers.
+const HASH_BUDGET_MS = 25;
+const HEADERS_PER_HASH_CALL = 8;
+
+const hashClockMs = () => (typeof performance === "undefined" ? Date.now() : performance.now());
+
+// Hand one header range to `glue.remember_block_hashes`, a few headers per call, letting the browser
+// run each time HASH_BUDGET_MS is spent; `verify_mark_block` then looks those hashes up. Answers false
+// when the reader moved on (`stale`), and hashes nothing more.
+//
+// Each call gets only its own headers' text: Pyodide copies a string argument into Python on every
+// call, and the whole reply can be 322,560 characters.
+//
+// WHAT IS DECIDED DOES NOT CHANGE: the bridge is given headers and keeps what Python computed from
+// them, and `verify_mark_block` hashes any header it was not given. Nothing here judges the reply (a
+// malformed one is still Python's to refuse, in the CLI's words), so a reply Python goes on to refuse
+// is hashed first, up to the headers asked for and the bridge's own cap. A bridge that throws only
+// costs the pause this avoids.
 async function rememberHeaderHashes(rememberBridge, reply, asked, stale) {
   const hex = reply && reply.hex;
   if (!rememberBridge || typeof hex !== "string") return true;
   const headers = Math.min(Math.floor(hex.length / BLOCK_HEADER_HEX_LEN), asked);
-  for (let first = 0; first < headers; first += HEADERS_PER_HASH_CHUNK) {
+  let resumed = hashClockMs();
+  for (let first = 0; first < headers; first += HEADERS_PER_HASH_CALL) {
+    const end = Math.min(first + HEADERS_PER_HASH_CALL, headers);
     try {
-      rememberBridge(hex, first, Math.min(HEADERS_PER_HASH_CHUNK, headers - first));
+      rememberBridge(hex.slice(first * BLOCK_HEADER_HEX_LEN, end * BLOCK_HEADER_HEX_LEN));
     } catch (_) {
       return true;
     }
+    if (hashClockMs() - resumed < HASH_BUDGET_MS) continue;
     // A timer, not a resolved promise: a microtask runs before the browser draws or handles a click.
     await new Promise((r) => setTimeout(r, 0));
     if (stale()) return false;
+    resumed = hashClockMs();
   }
   return true;
 }
@@ -1100,8 +1116,8 @@ function sendProofRequest(method, params) {
 // the page adds the reason to what it drew.
 //
 // `rememberBridge` (`glue.remember_block_hashes`) is optional: with it, each header range is hashed
-// in chunks as it arrives (`rememberHeaderHashes`), so the last call does not hold the page's
-// thread to hash them all. Without it the answer is the same.
+// in short stretches as it arrives (`rememberHeaderHashes`), so the last call does not hold the
+// page's thread to hash them all. Without it the answer is the same.
 async function proveMarkBlock(verifyBridge, txid, rawHex, anchor, superseded, rememberBridge) {
   const stale = typeof superseded === "function" ? superseded : () => false;
   if (!verifyBridge || !anchor || !anchor.resolved || anchor.height === null || anchor.height === undefined) {

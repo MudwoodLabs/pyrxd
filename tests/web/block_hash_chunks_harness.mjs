@@ -1,5 +1,5 @@
 // Drive shared.js's `proveMarkBlock` WITH its optional remember bridge, under Node (#808): what is
-// handed to `glue.remember_block_hashes`, and whether the event loop runs between two hand-overs.
+// handed to `glue.remember_block_hashes`, and when the event loop runs between two hand-overs.
 //
 // shared.js is loaded VERBATIM in a `vm` context, as `block_proof_harness.mjs` does (that one covers
 // the loop without the bridge). Both bridges are the REAL glue, in ONE Python process — the
@@ -12,16 +12,22 @@
 // click). It runs only when the event loop turns: an awaited resolved promise does not let it in, a
 // timer does. Every run of it since the last bridge call is one "turn" in `events`.
 //
+// THE CLOCK IS THE CASE'S, not the machine's: the page reads the time to decide when to yield, and here
+// only two things move it. Each remember call takes `ms_per_call`; each run of the browser's chain takes
+// BROWSER_MS, more than the page's whole budget, so a page that counted the browser's time as its own
+// would yield too often. `clock` says which one the page finds: `performance`, or `Date` alone.
+//
 // Contract:
 //   node block_hash_chunks_harness.mjs case.json
 //   case:   {"txid", "raw_hex", "anchor", "proof": {…},     — as block_proof_harness.mjs
 //            "remember": bool,                              — pass the remember bridge or not
+//            "ms_per_call": n, "clock": "performance" | "date",
 //            "remember_throws"?: bool,                      — the bridge raises instead of answering
 //            "supersede_after"?: n}                         — the reader moves on, in the first turn
-//                                                             after the n-th chunk
+//                                                             after the n-th remember call
 //   stdout: {"call": {"fn", "args"}} per bridge call — reply with the result, as one JSON line — then
 //           {"done": {"answer": {...} | null, "events": [...]}}
-//   events: ["verify" | "turn" | ["remember", hex, first, count] | ["request", method, params], …]
+//   events: ["verify" | "turn" | ["remember", hex] | ["request", method, params], …]
 
 import { readFileSync, readSync, writeSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -31,6 +37,8 @@ import { answerProof } from "./proof_server.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SHARED_JS = resolve(HERE, "../../docs/inspect_static/inspect/shared.js");
+
+const BROWSER_MS = 1000;
 
 const events = [];
 
@@ -83,7 +91,13 @@ async function main() {
     WebSocket: ProofWebSocket,
   };
   sandbox.globalThis = sandbox;
+  let clock = 5000;
+  const wrongClock = () => {
+    throw new Error(`harness: this case's clock is ${spec.clock}`);
+  };
+  if (spec.clock === "performance") sandbox.performance = { now: () => clock };
   vm.createContext(sandbox);
+  vm.runInContext("Date", sandbox).now = spec.clock === "date" ? () => clock : wrongClock;
   vm.runInContext(readFileSync(SHARED_JS, "utf8"), sandbox, { filename: SHARED_JS });
 
   let remembered = 0;
@@ -91,6 +105,7 @@ async function main() {
   let running = true;
   const turn = () => {
     if (!running) return;
+    clock += BROWSER_MS;
     if (events[events.length - 1] !== "turn") events.push("turn");
     if (spec.supersede_after && remembered >= spec.supersede_after) movedOn = true;
     setImmediate(turn);
@@ -101,11 +116,12 @@ async function main() {
     events.push("verify");
     return callGlue("verify_mark_block", args);
   };
-  const remember = (hex, first, count) => {
-    events.push(["remember", hex, first, count]);
+  const remember = (...args) => {
+    events.push(["remember", ...args]);
     remembered += 1;
+    clock += spec.ms_per_call;
     if (spec.remember_throws) throw new Error("harness: the remember bridge raised");
-    return callGlue("remember_block_hashes", [hex, first, count]);
+    return callGlue("remember_block_hashes", args);
   };
   const args = [verify, spec.txid, spec.raw_hex, spec.anchor, () => movedOn];
   if (spec.remember) args.push(remember);

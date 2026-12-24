@@ -16,16 +16,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **`pyrxd.hash.remembered_block_hashes(memo)`**, a context manager under which
   `radiant_block_hash` looks a header's exact 80 bytes up in `memo`, and on a miss computes the hash
-  and stores it. Outside it nothing changes.
+  and stores it. Code that does not use it is unaffected. An asyncio task or `asyncio.to_thread` call
+  started inside the `with` inherits the memo and keeps using it after the `with` exits.
 
 ### Fixed
 
 - **The `/verify/` and `/inspect/` pages no longer hash a whole header walk in one go (#808).** The
   last step of a block proof hashed every header in one call on the page's thread, which left the page
   unresponsive for about 1.4 seconds on a walk of 2,825 headers (Chromium, measured in the #807
-  review). Each header range is now hashed 64 headers at a time as it arrives, with the browser free to
-  run in between, and the last step looks the hashes up.
-  What is verified, and every sentence shown, is unchanged.
+  review). Each header range is now hashed as it arrives, eight headers per call, and the browser gets
+  a turn each time about 25 ms have gone into hashing; the last step looks the hashes up. A reply that
+  is then refused has now been hashed first, up to a cap. What is verified, and every sentence shown, is
+  unchanged.
 
 ## [0.30.0] — 2026-12-23
 

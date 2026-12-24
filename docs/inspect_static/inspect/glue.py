@@ -1265,8 +1265,8 @@ def verify_mark_block(txid: str, raw_hex: str, anchor_json: object, fetched_json
 
     THE HASHES IT ALREADY HAS ARE NOT COMPUTED AGAIN. The last call links every header of the walk,
     and Pyodide's ``hashlib`` has no SHA-512/256, so hashing them all there held the page's thread
-    for the whole walk (#808). The page hands each header range to :func:`remember_block_hashes` in
-    small chunks first, and the verification here runs over what that remembered. A header it did
+    for the whole walk (#808). The page hands each header range to :func:`remember_block_hashes` a
+    few headers at a time first, and the verification here runs over what that remembered. A header it did
     not remember is hashed here, so skipping that step changes how long this call takes and nothing
     else.
 
@@ -1367,33 +1367,36 @@ def verify_mark_block(txid: str, raw_hex: str, anchor_json: object, fetched_json
         }
 
 
-def remember_block_hashes(headers_hex: object, first: object, count: object) -> int:
-    """Hash headers *first* to *first* + *count* - 1 of *headers_hex* into :data:`_BLOCK_HASHES`.
+def remember_block_hashes(headers_hex: object) -> int:
+    """Hash every whole header in *headers_hex*, 80-byte headers end to end, into :data:`_BLOCK_HASHES`.
 
     WHY IT EXISTS: the page can only draw or answer a click between two calls into Python, and
     :func:`verify_mark_block`'s last call needs every header's hash at once. ``proveMarkBlock``
     (shared.js) calls this for a few headers at a time as each ``blockchain.block.headers`` reply
-    arrives, letting the browser run in between, and the last call then looks the hashes up (#808).
+    arrives, letting the browser run whenever its time budget is spent, and the last call then looks
+    the hashes up (#808).
 
-    It JUDGES NOTHING. *headers_hex* is the reply's ``hex``, unchecked; whether the reply is
+    PASS ONLY THE HEADERS TO HASH NOW, not the whole reply: Pyodide converts the text to a Python
+    string on every call, so a full reply costs its whole length each time. Text longer than one
+    full reply is refused.
+
+    It JUDGES NOTHING. *headers_hex* is cut from the reply's ``hex``, unchecked; whether the reply is
     acceptable is still the reader's decision in :func:`verify_mark_block`. It takes headers, never
     hashes, so what it stores is what ``pyrxd.hash.radiant_block_hash`` computed from those bytes.
 
-    Returns how many headers it hashed and stored: fewer than *count* when some were stored
-    already, the text ends first, one is not hex, or the memo is full. Never raises; input it cannot
-    use is 0.
+    Returns how many headers it hashed and stored: fewer than it was given when some were stored
+    already, one is not hex (it stops there), or the memo is full. Never raises; input it cannot use
+    is 0.
     """
     from pyrxd.glyph.mark_block import MAX_HEADERS_PER_REQUEST
     from pyrxd.hash import radiant_block_hash, remembered_block_hashes
 
     if not isinstance(headers_hex, str) or len(headers_hex) > _HEADER_HEX_CHARS * MAX_HEADERS_PER_REQUEST:
         return 0
-    if any(not isinstance(n, int) or isinstance(n, bool) or n < 0 for n in (first, count)):
-        return 0
     before = len(_BLOCK_HASHES)
     try:
         with remembered_block_hashes(_BLOCK_HASHES):
-            for i in range(first, min(first + count, len(headers_hex) // _HEADER_HEX_CHARS)):
+            for i in range(len(headers_hex) // _HEADER_HEX_CHARS):
                 if len(_BLOCK_HASHES) >= _block_hash_memo_cap():
                     break  # a hash that cannot be kept is time spent for nothing
                 radiant_block_hash(bytes.fromhex(headers_hex[i * _HEADER_HEX_CHARS : (i + 1) * _HEADER_HEX_CHARS]))

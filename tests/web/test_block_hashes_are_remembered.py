@@ -1,4 +1,4 @@
-"""The pages hash a block proof's headers in chunks, and the last verify call hashes none (#808).
+"""The pages hash a block proof's headers a few at a time, and the last verify call hashes none (#808).
 
 * GLUE. For every case of ``test_block_proof_on_the_pages.py`` (real mainnet replies, plus the refused
   and contradicted ones), ``glue.verify_mark_block`` gives the same answer whether or not
@@ -6,13 +6,14 @@
   block hashes. The memo is bounded, holds one proof's headers, and only ever holds hashes Python
   computed.
 * THE PAGE'S LOOP. ``proveMarkBlock``, from shared.js verbatim, drives the REAL glue in this process
-  (``block_hash_chunks_harness.mjs``): every header of every range is handed over once and in order,
-  the event loop turns between two chunks, a reader who moves on ends it, and the answer is the one
-  given without the bridge.
+  (``block_hash_chunks_harness.mjs``) on a clock the test controls: every header of every range is
+  handed over once and in order, each call gets only its own headers' text, the event loop turns each
+  time the page's budget is spent and not before, a reader who moves on ends it, and the answer is the
+  one given without the bridge.
 * THE PAGES. Each shipped script that calls ``proveMarkBlock`` passes it the bridge.
 
 The counts are of ``pyrxd.hash._sha512_256`` calls, two per block hash; the wrapper still does the
-work. How long a chunk takes in a browser is not measured here.
+work. How long a call takes in a browser is not measured here.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _STATIC = _REPO_ROOT / "docs" / "inspect_static"
 _GLUE_DIR = _STATIC / "inspect"
 _HARNESS = _REPO_ROOT / "tests" / "web" / "block_hash_chunks_harness.mjs"
-_CHUNK = 64
+_PER_CALL = 8  # shared.js's HEADERS_PER_HASH_CALL
 
 C = Chain(REFERENCE)
 
@@ -73,8 +74,8 @@ def hashed(monkeypatch) -> list[bytes]:
 
 
 def _remember_in_chunks(glue, headers_hex: str) -> int:
-    total = len(headers_hex) // 160
-    return sum(glue.remember_block_hashes(headers_hex, i, _CHUNK) for i in range(0, total, _CHUNK))
+    step = _PER_CALL * 160
+    return sum(glue.remember_block_hashes(headers_hex[i : i + step]) for i in range(0, len(headers_hex), step))
 
 
 def _remembering_proof(glue, chain: Chain, client, anchor: dict, hashed: list[bytes]) -> tuple[dict, int]:
@@ -122,7 +123,7 @@ def test_the_memo_holds_only_what_python_computes(glue) -> None:
     """No bridge takes a hash: after hostile input to both, each entry is its header's own hash."""
     good = C.headers[C.start].hex()
     liar = json.dumps({"hash": "00" * 32})
-    assert glue.remember_block_hashes(good + "zz" * 80 + good, 0, 3) == 1, "stops at the header that is not hex"
+    assert glue.remember_block_hashes(good + "zz" * 80 + good) == 1, "stops at the header that is not hex"
     # A reply carrying hashes of its own, under every name one might be read from.
     fetched = {
         "replies": {"headers:0:1": {"count": 1, "hex": good, "hashes": ["00" * 32], "hash": "00" * 32}},
@@ -130,8 +131,8 @@ def test_the_memo_holds_only_what_python_computes(glue) -> None:
         "memo": {good: "00" * 32},
     }
     glue.verify_mark_block(C.txid, C.raw.hex(), json.dumps(page_anchor(glue, C, _server(C))), json.dumps(fetched))
-    assert glue.remember_block_hashes(liar, 0, 1) == 0
-    assert glue.remember_block_hashes(good, 0, 1) == 1, "the premise: verify_mark_block emptied the memo"
+    assert glue.remember_block_hashes(liar) == 0
+    assert glue.remember_block_hashes(good) == 1, "the premise: verify_mark_block emptied the memo"
     assert dict(glue._BLOCK_HASHES) == {bytes.fromhex(good): C.hash_at(C.start)}
 
 
@@ -150,29 +151,26 @@ def test_glue_never_writes_the_memo_itself(glue) -> None:
 
 
 @pytest.mark.parametrize(
-    "args",
+    "text",
     [
-        (None, 0, 1),
-        (7, 0, 1),
-        ("", 0, 1),
-        ("00" * 79, 0, 1),
-        ("zz" * 80, 0, 1),
-        (" " * 160, 0, 1),
-        ("00" * 80, -1, 1),
-        ("00" * 80, 0, -1),
-        ("00" * 80, 0, True),
-        ("00" * 80, 0.0, 1),
-        ("00" * 80, "0", 1),
-        ("00" * 80, 0, None),
-        ("00" * 80, 1, 1),
-        ("00" * 80 * (MAX_HEADERS_PER_REQUEST + 1), 0, 1),
+        None,
+        7,
+        True,
+        b"00" * 80,
+        ["00" * 80],
+        "",
+        "00" * 79,
+        "zz" * 80,
+        " " * 160,
+        "00" * 80 * (MAX_HEADERS_PER_REQUEST + 1),
     ],
     ids=lambda a: repr(a)[:24],
 )
-def test_input_it_cannot_use_is_zero_and_never_an_exception(glue, args) -> None:
-    assert glue.remember_block_hashes(*args) == 0
+def test_input_it_cannot_use_is_zero_and_never_an_exception(glue, text) -> None:
+    assert glue.remember_block_hashes(text) == 0
     assert not glue._BLOCK_HASHES
-    assert glue.remember_block_hashes("00" * 80, 0, 1) == 1, "the honest path"
+    assert glue.remember_block_hashes("00" * 80) == 1, "the honest path"
+    assert glue.remember_block_hashes("11" * 80 * MAX_HEADERS_PER_REQUEST) == 1, "one full reply is not too long"
 
 
 def test_a_runtime_that_cannot_hash_is_zero(glue, monkeypatch) -> None:
@@ -180,7 +178,7 @@ def test_a_runtime_that_cannot_hash_is_zero(glue, monkeypatch) -> None:
         raise ValueError("no SHA-512/256 here")
 
     monkeypatch.setattr(pyrxd_hash, "_sha512_256", cannot)
-    assert glue.remember_block_hashes("00" * 80, 0, 1) == 0
+    assert glue.remember_block_hashes("00" * 80) == 0
 
 
 def test_the_memo_covers_the_longest_plan_and_stops_there(glue, monkeypatch, hashed: list[bytes]) -> None:
@@ -198,9 +196,9 @@ def test_the_memo_covers_the_longest_plan_and_stops_there(glue, monkeypatch, has
 
     monkeypatch.setattr(glue, "_block_hash_memo_cap", lambda: 5)
     text = "".join(h.hex() for h in C.headers.values())
-    assert glue.remember_block_hashes(text, 0, 17) == 5 == len(glue._BLOCK_HASHES)
+    assert glue.remember_block_hashes(text) == 5 == len(glue._BLOCK_HASHES)
     assert len(hashed) == 10, "a hash that could not be kept was computed"
-    assert glue.remember_block_hashes(text, 5, 1) == 0 and len(hashed) == 10
+    assert glue.remember_block_hashes(text[5 * 160 : 6 * 160]) == 0 and len(hashed) == 10
 
 
 def test_a_full_memo_still_verifies_and_does_not_grow(glue, monkeypatch, hashed: list[bytes]) -> None:
@@ -217,7 +215,7 @@ def test_a_new_proof_starts_with_an_empty_memo(glue, monkeypatch, hashed: list[b
     chain, client, _ = _setup(monkeypatch, "verified_checkpoint_reference")
     anchor = page_anchor(glue, chain, client)
     other = Chain(PYRXD)
-    assert glue.remember_block_hashes(other.headers[other.start].hex(), 0, 1) == 1
+    assert glue.remember_block_hashes(other.headers[other.start].hex()) == 1
     _remembering_proof(glue, chain, client, anchor, hashed)
     assert set(glue._BLOCK_HASHES) == {h for at, h in chain.headers.items() if at >= chain.height}
 
@@ -274,7 +272,8 @@ def _drive(glue, tmp_path: Path, spec: dict) -> dict:
     return done
 
 
-_ABOVE = 149  # 150 headers: three chunks of 64, 64 and 22
+_ABOVE = 149  # 150 headers: 18 calls of 8, and one of 6
+_CALLS = 19
 
 
 @pytest.fixture
@@ -293,6 +292,8 @@ def long_walk(glue, monkeypatch) -> dict:
             "headers": {str(h): b.hex() for h, b in headers.items()},
         },
         "remember": True,
+        "ms_per_call": 10,
+        "clock": "performance",
     }
 
 
@@ -317,28 +318,48 @@ def test_the_page_hands_over_every_header_in_order_and_the_last_call_hashes_none
     bv = out["answer"]["anchor"]["block_verification"]
     assert bv["state"] == "VERIFIED" and bv["linked_headers"] == _ABOVE + 1, bv
     sent = _remembered(out)
-    assert [(first, count) for _, _, first, count in sent] == [(0, 64), (64, 64), (128, 22)]
     whole = "".join(long_walk["proof"]["headers"].values())
-    assert "".join(text[first * 160 : (first + count) * 160] for _, text, first, count in sent) == whole
-    # Two hash calls per header, all of them in the chunks.
-    assert [n for fn, n in per_call if fn == "remember_block_hashes"] == [128, 128, 44]
+    step = _PER_CALL * 160
+    # Its own headers' text and nothing else: a longer string is converted into Python on every call.
+    assert sent == [["remember", whole[i : i + step]] for i in range(0, len(whole), step)]
+    assert len(sent) == _CALLS
+    # Two hash calls per header, all of them in the remember calls.
+    assert [n for fn, n in per_call if fn == "remember_block_hashes"] == [16] * 18 + [12]
     assert per_call[-1] == ("verify_mark_block", 0)
 
 
-def test_the_browser_runs_after_every_chunk(glue, long_walk, tmp_path) -> None:
-    """A macrotask, between each chunk and whatever follows it: the next chunk, or the last verify."""
-    out = _drive(glue, tmp_path, long_walk)
+@pytest.mark.parametrize("clock", ["performance", "date"])
+@pytest.mark.parametrize(
+    ("ms_per_call", "stretches"),
+    [
+        (10, [3] * 6 + [1]),  # 10, 20, 30: spent at the third call
+        (25, [1] * _CALLS),  # a call that takes the whole budget
+        (140, [1] * _CALLS),  # a slow device: one call is already over it
+        (12, [3] * 6 + [1]),  # 24 is not yet spent
+        (1, [_CALLS]),  # a fast one: 19 ms in all, and no timer waited for
+    ],
+)
+def test_the_browser_runs_each_time_the_budget_is_spent_and_not_before(
+    glue, long_walk, tmp_path, ms_per_call: int, stretches: list[int], clock: str
+) -> None:
+    """How many remember calls run between two macrotask turns. The browser's own time is long on this
+    clock, so a budget that counted it would give more turns than these."""
+    out = _drive(glue, tmp_path, {**long_walk, "ms_per_call": ms_per_call, "clock": clock})
     kinds = [e if isinstance(e, str) else e[0] for e in out["events"]]
-    chunks = [i for i, kind in enumerate(kinds) if kind == "remember"]
-    assert len(chunks) == 3
-    assert [kinds[i + 1] for i in chunks] == ["turn"] * 3, kinds
-    assert kinds[chunks[-1] :] == ["remember", "turn", "verify"]
+    first = kinds.index("remember")
+    assert kinds[-1] == "verify" and kinds.count("remember") == _CALLS, kinds
+    runs = [part.count("r") for part in "".join(k[0] for k in kinds[first:-1]).split("t") if part]
+    assert set(kinds[first:-1]) <= {"remember", "turn"}, kinds
+    assert runs == stretches
+    # The last stretch too: a turn before the verify call when the budget is spent, none when not.
+    assert (kinds[-2] == "turn") == (stretches[-1] * ms_per_call >= 25)
 
 
 def test_a_reader_who_moves_on_stops_the_hashing(glue, long_walk, tmp_path) -> None:
+    """At the first turn the browser gets, which at 10 ms a call is after the third."""
     out = _drive(glue, tmp_path, {**long_walk, "supersede_after": 1})
     assert out["answer"] is None
-    assert len(_remembered(out)) == 1, "a chunk was hashed for a lookup nobody is waiting for"
+    assert len(_remembered(out)) == 3, "headers were hashed for a lookup nobody is waiting for"
     assert out["events"][-1] == "turn", "Python was called again after the reader moved on"
 
 

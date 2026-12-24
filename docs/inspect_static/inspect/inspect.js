@@ -85,7 +85,7 @@ let pySpentBinding = null;  // glue.spent_output_bindings(txid, raw_hex, prevs_j
 // at all rather than doing the obvious one-liners in JS.
 let pyMarkAnchor = null;      // glue.mark_anchor(txid, verbose_json, tip, headers_json) -> dict
 let pyVerifyMarkBlock = null; // glue.verify_mark_block(txid, raw_hex, anchor_json, fetched_json) -> dict
-let pyRememberBlockHashes = null; // glue.remember_block_hashes(headers_hex, first, count) -> int
+let pyRememberBlockHashes = null; // glue.remember_block_hashes(headers_hex) -> int
 let pyFileCheckPlan = null;   // glue.file_check_plan(algorithm_id) -> dict
 let pyJudgeFileDigest = null; // glue.judge_file_digest(expected, computed, algo) -> dict
 

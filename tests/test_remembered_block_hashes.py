@@ -7,6 +7,7 @@ block hash is two calls.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from pathlib import Path
@@ -100,6 +101,34 @@ def test_another_thread_does_not_see_the_memo() -> None:
         worker.start()
         worker.join(timeout=30)
     assert answers == [radiant_block_hash(HEADERS[0])] and memo == {}
+
+
+async def test_a_task_started_inside_keeps_the_memo_and_one_started_outside_never_has_it() -> None:
+    """A task copies the context it is created in, so the ``with`` exiting does not reach it."""
+    want = [radiant_block_hash(h) for h in HEADERS[:2]]
+    memo: dict[bytes, str] = {}
+    inside_with, exited = asyncio.Event(), asyncio.Event()
+
+    async def hash_when(event: asyncio.Event, header: bytes) -> str:
+        await event.wait()
+        return radiant_block_hash(header)
+
+    outside = asyncio.create_task(hash_when(inside_with, HEADERS[0]))
+    with remembered_block_hashes(memo):
+        child = asyncio.create_task(hash_when(exited, HEADERS[1]))
+        inside_with.set()
+        assert await outside == want[0]
+        assert memo == {}, "a task created outside used the memo"
+    exited.set()
+    assert await child == want[1]
+    assert memo == {HEADERS[1]: want[1]}, "the child wrote it after the with had exited"
+
+
+async def test_a_to_thread_call_started_inside_has_the_memo() -> None:
+    memo: dict[bytes, str] = {}
+    with remembered_block_hashes(memo):
+        answer = await asyncio.to_thread(radiant_block_hash, HEADERS[0])
+    assert memo == {HEADERS[0]: answer}
 
 
 @pytest.mark.parametrize("bad", [HEADERS[0][:79], HEADERS[0] + b"\x00", b"", "00" * 80, None])
