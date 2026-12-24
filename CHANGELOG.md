@@ -15,10 +15,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still says a look-alike is possible and to identify the token by its txid. Everything else keeps
   the mimicry reason: a Latin letter anywhere in the field, mixed scripts within a word, styled or
   reordered text, and a word with nothing that shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН"; also some
-  honest words such as "рука" and accented ones such as "Αθήνα"). A description is read as prose,
-  so a one- or two-letter word such as "о" beside words that show their alphabet does not make it
-  mimicry. Some spoofs get the softer reason ("ьпь"); it is still a
-  warning. What is flagged has not changed: `looks_confusable_with_latin` is untouched, and the new
+  honest words such as "рука" and accented ones such as "Αθήνα", and honest text with a symbol
+  that folds to Latin, such as "№" or "™"). A description is read as prose: one word of one or two
+  letters that stands alone between spaces, such as "о" in "мир о любви", does not make it mimicry
+  when other words show the same alphabet; a second such word does ("мир о любви и с ней"). Some
+  spoofs get the softer reason ("ьпь"); it is still a warning. What is flagged has not changed: `looks_confusable_with_latin` is untouched, and the new
   `lookalike_reason` only picks the reason. Loosening the check itself was tried and dropped,
   because each of four hostile reviews found spoofs a looser rule let through unwarned. Closes #727
   (its WAVE half was already done: WAVE labels are `a-z`, `0-9` and `-` only).

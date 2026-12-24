@@ -923,9 +923,11 @@ code rather than assumed:
    way too ("ьпь"). A Latin letter anywhere in the field, mixed scripts
    within a word, styled or reordered text, and a word with nothing that
    shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН", and some honest words such
-   as "рука" or "Αθήνα") are reported as mimicry. The description is read
-   as prose, so a one- or two-letter word such as "о" beside words that
-   show their alphabet does not make it mimicry. Loosening the check so honest names are not
+   as "рука" or "Αθήνα", or honest text with "№" or "™") are reported as
+   mimicry. The description is read as prose: one word of one or two
+   letters standing alone between spaces, such as "о" in "мир о любви",
+   does not make it mimicry when other words show the same alphabet; a
+   second such word does. Loosening the check so honest names are not
    flagged at all was tried and dropped (#727): every looser rule let some
    spoof through with no warning.
 

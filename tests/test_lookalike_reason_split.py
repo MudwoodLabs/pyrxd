@@ -20,6 +20,7 @@ from pyrxd.glyph._inspect_core import _classify_raw_tx
 from pyrxd.glyph.confusables import (
     ALPHABET_REASON,
     MIMICRY_REASON,
+    _letter_runs,
     lookalike_reason,
     looks_confusable_with_latin,
 )
@@ -151,12 +152,49 @@ def test_prose_does_not_excuse_a_word_whose_script_nothing_shows() -> None:
         "\u0422 \u041e \u041a \u0415 \u041d",  # Т О К Е Н
         "\u0412\u0422\u2065\u0421",  # an unassigned invisible character inside ВТС
         "\u0412\u0422\u200a\u0421",  # a hair space inside ВТС
+        "\u0412\u0422 - \u0421",  # ВТ - С: punctuation between the pieces
+        "\u0412 . \u0422 . \u0421",  # В . Т . С
+        "\u0422 \u00b7 \u041e \u00b7 \u041a \u00b7 \u0415 \u00b7 \u041d",  # Т · О · К · Е · Н
+        "\u0412\u0422\u200a\u200b\u200a\u0421",  # an invisible token between hair spaces
+        "\u0412\u0422\u200a\u115f\u200a\u0421",  # a Hangul filler between hair spaces
     ],
     ids=ascii,
 )
 def test_prose_does_not_excuse_a_look_alike_word_cut_into_pieces(text: str) -> None:
     official = "\u041e\u0444\u0438\u0446\u0438\u0430\u043b\u044c\u043d\u044b\u0439 "  # Официальный
     assert lookalike_reason(official + text, prose=True) == MIMICRY_REASON
+
+
+def test_prose_excuses_at_most_one_short_word() -> None:
+    """A second short look-alike word is mimicry even in honest text, so no word can
+    be let through in pieces: "мир о любви и с ней"."""
+    text = "\u043c\u0438\u0440 \u043e \u043b\u044e\u0431\u0432\u0438 \u0438 \u0441 \u043d\u0435\u0439"
+    assert lookalike_reason(text, prose=True) == MIMICRY_REASON
+
+
+def test_prose_excuses_a_two_letter_word_counted_in_letters() -> None:
+    """Two letters are excused, plain or with a combining accent (three code points):
+    "мир ос любви", "мир о\u0301с любви"."""
+    for word in ("\u043e\u0441", "\u043e\u0301\u0441"):
+        text = "\u043c\u0438\u0440 " + word + " \u043b\u044e\u0431\u0432\u0438"
+        assert lookalike_reason(text, prose=True) == ALPHABET_REASON, ascii(text)
+
+
+def test_prose_excuses_only_a_word_in_the_script_other_words_show() -> None:
+    """Cyrillic "о" beside Greek "σοφία" is not excused: "о σοφία"."""
+    assert lookalike_reason("\u043e \u03c3\u03bf\u03c6\u03af\u03b1", prose=True) == MIMICRY_REASON
+
+
+def test_a_word_the_check_does_not_flag_is_not_judged() -> None:
+    """ "З" alone folds to a digit, so the check does not flag it and it is not judged:
+    "москва З" keeps the alphabet reason as a name."""
+    assert lookalike_reason("\u043c\u043e\u0441\u043a\u0432\u0430 \u0417") == ALPHABET_REASON
+
+
+def test_an_invisible_format_or_unassigned_character_joins_a_word() -> None:
+    assert _letter_runs("\u0412\u0422\u0421\u2065\u044f") == ["\u0412\u0422\u0421\u2065\u044f"]
+    assert _letter_runs("\u0412\u0422\u0421\u200b\u044f") == ["\u0412\u0422\u0421\u200b\u044f"]
+    assert _letter_runs("\u0412\u0422 \u0421-\u044f") == ["\u0412\u0422", "\u0421", "\u044f"]
 
 
 def test_prose_excuses_only_a_one_or_two_letter_word() -> None:

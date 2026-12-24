@@ -271,17 +271,19 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
       not, so ``"ԜЕВЗ"`` (skeleton ``WEB3``) and ``"ЀТН"`` are mimicry;
     * no character outside the words (a styled symbol such as ``Ⓤ`` or ``Ⅹ``) is
       flagged on its own, and at least one flagged word was judged;
-    * with ``prose=True`` (running text), a flagged word of one or two letters
-      that fails only the alphabet test, stands alone between spaces and does
-      not follow another such word is excused when another word of the same
-      script passes it, so the ``"о"`` in ``"мир о любви"`` does not make the
-      sentence mimicry; ``"ВТС"``, ``"ВТ-С"`` and ``"Т О К Е Н"`` are not
-      excused.
+    * with ``prose=True`` (running text), ONE flagged word of one or two letters
+      that fails only the alphabet test and stands alone between spaces is
+      excused when another word of the same script passes it, so the ``"о"`` in
+      ``"мир о любви"`` does not make the sentence mimicry. Only one such word is
+      excused per text: ``"ВТС"``, ``"ВТ-С"``, ``"ВТ - С"``, ``"Т О К Е Н"`` and
+      honest ``"мир о любви и с ней"`` are mimicry.
 
     Examples: ``"москва"``, ``"σοφία"``, ``"שלום"``, ``"مرحبا"`` get the alphabet
     reason; ``"casіno"``, ``"ВТС"``, ``"ԜЕВЗ"``, ``"𝐔𝐒𝐃𝐂"`` get mimicry. Some spoofs
-    get the alphabet reason, where TR39 leaves a letter unmapped or maps it to a
-    small capital (``"ьпь"``, ``"втс"``); that reason still tells the reader a
+    get the alphabet reason, wherever one of their letters reduces to something that
+    is not common Latin (``п`` → Greek ``π`` in ``"ьпь"``; small capitals in
+    ``"втс"``); and honest text holding a symbol that folds to Latin (``№``, ``™``,
+    ``℃``) gets mimicry. Either reason still tells the reader a
     look-alike is possible and to identify the token by its txid.
     """
     if not looks_confusable_with_latin(s):
@@ -297,9 +299,8 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
     words = _letter_runs(s)
     shown = {script for w in words for script in [_shown_script(w)] if script}
     judged = 0
-    excused_last = False
+    excused_once = False
     for token in s.split():
-        excused = False
         for word in _letter_runs(token):
             if not looks_confusable_with_latin(word):
                 continue
@@ -309,14 +310,15 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
                 return MIMICRY_REASON
             if shows:
                 continue
-            # Prose excuses a short word that stands alone between spaces ("о" in
-            # "мир о любви"), never one cut out of a longer one ("ВТ-С", "В.Т.С.") and
-            # never a run of them ("Т О К Е Н").
-            if prose and word == token and _letter_count(word) <= 2 and script in shown and not excused_last:
-                excused = True
+            # Prose excuses ONE short word that stands alone between spaces ("о" in
+            # "мир о любви"), never one cut out of a longer one ("ВТ-С", "В.Т.С.").
+            # One per text, because anything between two pieces ("ВТ - С",
+            # "Т · О · К · Е · Н", an invisible character) would otherwise let a
+            # look-alike word through in pieces.
+            if prose and word == token and _letter_count(word) <= 2 and script in shown and not excused_once:
+                excused_once = True
                 continue
             return MIMICRY_REASON
-        excused_last = excused
     return ALPHABET_REASON if judged else MIMICRY_REASON
 
 
