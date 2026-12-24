@@ -61,6 +61,8 @@ from .format import emit
 if TYPE_CHECKING:
     from ..glyph.mark_block import BlockVerification
     from ..network.electrumx import ElectrumXClient
+    from ..network.failover import FailoverElectrumXClient
+    from ..network.registry import Endpoint, NetworkProfile
 
 _log = logging.getLogger(__name__)
 
@@ -1195,8 +1197,6 @@ def _endpoint_pair(ctx: CliContext) -> tuple[object, str, object, str]:
     if ctx.client_factory is not None:
         client = ctx.client_factory()
         return client, "factory", client, "factory"
-    from ..network.failover import FailoverElectrumXClient
-    from ..network.registry import NetworkProfile
 
     profile = ctx.config.require_profile()
     first = profile.endpoints[0]
@@ -1210,12 +1210,47 @@ def _endpoint_pair(ctx: CliContext) -> tuple[object, str, object, str]:
     # skips this function cannot skip the rule.)
     second = next((e for e in profile.endpoints[1:] if e.source != first.source), first)
 
-    def _one(endpoint: object) -> FailoverElectrumXClient:
-        return FailoverElectrumXClient(
-            NetworkProfile(network=profile.network, endpoints=(endpoint,), genesis_hash=profile.genesis_hash)  # type: ignore[arg-type]
-        )
+    return _pinned_client(profile, first), first.url, _pinned_client(profile, second), second.url
 
-    return _one(first), first.url, _one(second), second.url
+
+def _pinned_client(profile: NetworkProfile, endpoint: Endpoint) -> FailoverElectrumXClient:
+    """A client that can only reach *endpoint*, so the URL it is labelled with is who answered."""
+    from ..network.failover import FailoverElectrumXClient
+    from ..network.registry import NetworkProfile
+
+    return FailoverElectrumXClient(
+        NetworkProfile(network=profile.network, endpoints=(endpoint,), genesis_hash=profile.genesis_hash)
+    )
+
+
+def _same_source_fallbacks(ctx: CliContext, url: str) -> list[tuple[object, str]]:
+    """``(client, label)`` for every OTHER configured endpoint of *url*'s source, in config order.
+
+    What a read pinned to *url* may try when *url* cannot be heard from
+    (:func:`_is_transport_failure`). Each client is pinned to its own URL, and all have the same
+    ``Endpoint.source`` as *url*, so trying one changes the label but not who is being counted.
+    Empty with a ``client_factory``, with no usable configuration, when *url* is not a configured
+    endpoint, and when its source has no other.
+    """
+    config = getattr(ctx, "config", None)
+    if ctx.client_factory is not None or config is None or config.endpoint_gap is not None:
+        return []
+    profile = config.require_profile()
+    pinned = next((e for e in profile.endpoints if e.url == url), None)
+    if pinned is None:
+        return []
+    return [
+        (_pinned_client(profile, e), e.url) for e in profile.endpoints if e.url != url and e.source == pinned.source
+    ]
+
+
+def _is_transport_failure(exc: BaseException) -> bool:
+    """Was the server not heard from at all? An answer of any kind, including an error, is False."""
+    from ..security.errors import NetworkError, TransportError
+
+    # A pinned `FailoverElectrumXClient` reports "failed on all 1 endpoint(s)", a plain
+    # NetworkError raised from its one member's error. An `AnchorBindingError` is a verdict.
+    return isinstance(exc, TransportError) or (type(exc) is NetworkError and isinstance(exc.__cause__, TransportError))
 
 
 def _declared_operators(ctx: CliContext) -> dict[str, str]:
@@ -1394,9 +1429,28 @@ async def _name_at_mark(
     operators = _declared_operators(ctx)
 
     async with AsyncExitStack() as stack:
-        await stack.enter_async_context(client_a)  # type: ignore[arg-type]
-        if client_b is not client_a:
-            await stack.enter_async_context(client_b)  # type: ignore[arg-type]
+
+        async def _heard_from(client: object, label: str) -> tuple[object, str]:
+            """Enter this side's client. If its source has other endpoints, use the first of them
+            that can be heard from; with none that can, keep the pinned one and let it fail below."""
+            await stack.enter_async_context(client)  # type: ignore[arg-type]
+            fallbacks = _same_source_fallbacks(ctx, label)
+            if not fallbacks:
+                return client, label
+            for index, (candidate, url) in enumerate([(client, label), *fallbacks]):
+                if index:
+                    await stack.enter_async_context(candidate)  # type: ignore[arg-type]
+                try:
+                    await candidate.get_tip_height()  # type: ignore[attr-defined]
+                except Exception as exc:  # anything it SAID keeps this server; the reads below report it
+                    if _is_transport_failure(exc):
+                        continue
+                return candidate, url
+            return client, label
+
+        one_endpoint = client_b is client_a
+        client_a, label_a = await _heard_from(client_a, label_a)
+        client_b, label_b = (client_a, label_a) if one_endpoint else await _heard_from(client_b, label_b)
 
         # 1. THE BINDING, name -> reveal txid, from whichever endpoint runs the indexer
         #    extension. Tried second-first so that, when both do, the binding and the anchor

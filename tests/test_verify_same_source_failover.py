@@ -23,11 +23,13 @@ from click.testing import CliRunner
 
 from pyrxd.cli import config as config_module
 from pyrxd.cli.main import cli
+from pyrxd.glyph.mark_anchor import AnchorBindingError
 from pyrxd.keys import PrivateKey
 from pyrxd.network import electrumx
 from pyrxd.network.electrumx import ElectrumXClient, _rpc_error
 from pyrxd.network.redaction import redacted_url
 from pyrxd.network.registry import SHIPPED_ENDPOINTS
+from pyrxd.security.errors import NetworkError
 from tests.test_hashmark_verify_one_record import (
     NAME,
     TIP,
@@ -70,6 +72,8 @@ class _DroppingSocket:
 
     async def recv(self):
         await self.sent.wait()
+        if self.how == "silent":
+            await asyncio.Event().wait()
         raise OSError("connection reset by peer")
 
 
@@ -79,10 +83,12 @@ class Net:
     def __init__(self, monkeypatch, *, up: dict[str, Any], down: dict[str, str]) -> None:
         self.up, self.down = up, down
         self.calls: list[tuple[str, str]] = []
+        self.dialled: list[str] = []
         real_ensure, real_call = ElectrumXClient._ensure_connected, ElectrumXClient._call
         net = self
 
         async def connect(url: str, *a: Any, **k: Any):
+            net.dialled.append(url)
             how = net.down[url]  # a KeyError here: a live URL must never reach the socket layer
             if how == "tls":
                 raise ssl.SSLCertVerificationError("Hostname mismatch, certificate is not valid for this host")
@@ -164,8 +170,25 @@ def test_verify_asks_the_same_operators_next_server(monkeypatch, tmp_path, how: 
     # The block proof is asked of the server that answered too, not of the dead one.
     assert anchor["block_verification"]["state"] == "VERIFIED", anchor["block_verification"]["reason"]
     assert anchor["block_verification"]["source"] == redacted_url(SECOND)
-    assert "blockchain.headers.subscribe" in net.asked(FIRST), "the first server is still tried first"
+    assert net.dialled and net.dialled[0] == FIRST, "the first server is still tried first"
     assert "blockchain.headers.subscribe" not in net.asked(OTHER_OPERATOR)
+
+
+def test_a_request_that_is_never_answered_is_a_transport_failure(monkeypatch) -> None:
+    from pyrxd.cli.glyph_inspect import _is_transport_failure
+
+    url = "wss://silent.example/"
+    Net(monkeypatch, up={}, down={url: "silent"})
+
+    async def ask() -> None:
+        async with ElectrumXClient([url], timeout=0.05) as client:
+            await client.get_tip_height()
+
+    with pytest.raises(NetworkError, match="timed out") as caught:
+        asyncio.run(ask())
+    assert _is_transport_failure(caught.value)
+    assert not _is_transport_failure(_rpc_error(-32603, "internal error"))
+    assert not _is_transport_failure(AnchorBindingError("no header binds"))
 
 
 def _answered_with_a_problem() -> dict[str, dict[str, Any]]:
@@ -245,9 +268,7 @@ def _name_case(monkeypatch, tmp_path):
         return answer
 
     def run(config: str | None = None):
-        return _cli(
-            tmp_path, "--json", "verify", txid, "--wave-name", NAME, "--min-confirmations", "6", config=config
-        )
+        return _cli(tmp_path, "--json", "verify", txid, "--wave-name", NAME, "--min-confirmations", "6", config=config)
 
     return answers, run
 
@@ -261,7 +282,7 @@ def _run_now(coro):
 
 
 def _name_at_mark(output: str) -> dict:
-    return next(row["hashmark"]["name_at_mark"] for row in json.loads(output)["outputs"] if row.get("hashmark"))
+    return json.loads(output)["records"][0]["name_at_mark"]
 
 
 def test_wave_name_uses_the_first_operators_second_server(monkeypatch, tmp_path) -> None:

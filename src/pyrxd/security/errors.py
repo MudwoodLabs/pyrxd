@@ -61,6 +61,7 @@ __all__ = [
     "ServerInconsistencyError",
     "SpvVerificationError",
     "TlsPinMismatchError",
+    "TransportError",
     "UnrecognizedDaaBytecodeError",
     "UnsupportedScriptError",
     "ValidationError",
@@ -579,6 +580,16 @@ class PreRevealExpired(PreRevealAbort):
 
 class NetworkError(RxdSdkError):
     """Raised for transport / RPC / network failures."""
+
+
+class TransportError(NetworkError):
+    """The server was not heard from: it could not be connected to, or the connection was lost or
+    timed out before its reply arrived. Never an answer from the server.
+
+    A caller pinned to one URL may ask another URL of the same source on this error. Anything the
+    server said, including an error reply, is raised as something else. A subclass of
+    :class:`NetworkError`, so every existing ``except NetworkError`` handler still catches it.
+    """
 
 
 class BroadcastEchoMismatch(RxdSdkError):
