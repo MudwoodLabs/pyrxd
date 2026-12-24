@@ -85,6 +85,7 @@ let pySpentBinding = null;  // glue.spent_output_bindings(txid, raw_hex, prevs_j
 // at all rather than doing the obvious one-liners in JS.
 let pyMarkAnchor = null;      // glue.mark_anchor(txid, verbose_json, tip, headers_json) -> dict
 let pyVerifyMarkBlock = null; // glue.verify_mark_block(txid, raw_hex, anchor_json, fetched_json) -> dict
+let pyRememberBlockHashes = null; // glue.remember_block_hashes(headers_hex) -> int
 let pyFileCheckPlan = null;   // glue.file_check_plan(algorithm_id) -> dict
 let pyJudgeFileDigest = null; // glue.judge_file_digest(expected, computed, algo) -> dict
 
@@ -184,6 +185,7 @@ async function boot() {
   pySpentBinding = runtime.bridges.spentOutputBindings;
   pyMarkAnchor = runtime.bridges.markAnchor;
   pyVerifyMarkBlock = runtime.bridges.verifyMarkBlock;
+  pyRememberBlockHashes = runtime.bridges.rememberBlockHashes;
   pyFileCheckPlan = runtime.bridges.fileCheckPlan;
   pyJudgeFileDigest = runtime.bridges.judgeFileDigest;
 
@@ -2823,7 +2825,7 @@ async function onFetchTxid(txid, fetchBtn, statusEl) {
   }
 
   // THE BLOCK IS DRAWN FIRST, as the server's word, and verified AFTER — the proof costs more
-  // round trips and, at the end, Python hashing on this thread, and must never hold the card back.
+  // round trips and Python hashing on this thread (in chunks), and must never hold the card back.
   const verifiable = Boolean(
     pyVerifyMarkBlock && anchor && anchor.resolved && anchor.height !== null && anchor.height !== undefined,
   );
@@ -2832,7 +2834,7 @@ async function onFetchTxid(txid, fetchBtn, statusEl) {
   if (!verifiable) return;
 
   statusEl.textContent = "verifying the block…";
-  const answer = await proveMarkBlock(pyVerifyMarkBlock, txid, rawHex, anchor, superseded);
+  const answer = await proveMarkBlock(pyVerifyMarkBlock, txid, rawHex, anchor, superseded, pyRememberBlockHashes);
   if (superseded()) return;
   let settled;
   if (answer && answer.anchor) {

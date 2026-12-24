@@ -1105,6 +1105,36 @@ _PROOF_TARGET_DEPTH = 6
 
 _HEX64_CHARS = frozenset("0123456789abcdef")
 
+#: An 80-byte block header in hex.
+_HEADER_HEX_CHARS = 160
+
+
+def _block_hash_memo_cap() -> int:
+    """The most header hashes :data:`_BLOCK_HASHES` holds: every header the longest plan names
+    (``MAX_HEADERS_FROM_CHECKPOINT`` and the checkpoint's own), plus the page's target depth as
+    slack. ``tests/web/test_block_hashes_are_remembered.py`` checks it covers the plans."""
+    from pyrxd.glyph.mark_block import MAX_HEADERS_FROM_CHECKPOINT
+
+    return MAX_HEADERS_FROM_CHECKPOINT + 1 + _PROOF_TARGET_DEPTH
+
+
+class _BlockHashMemo(dict):
+    """``{80 header bytes: block hash}`` for :func:`pyrxd.hash.remembered_block_hashes`, bounded.
+
+    Full, it stops adding: a header it does not hold is hashed when it is needed, which is slower
+    and gives the same answer.
+    """
+
+    def __setitem__(self, header: bytes, block_hash: str) -> None:
+        if len(self) < _block_hash_memo_cap():
+            super().__setitem__(header, block_hash)
+
+
+#: The header hashes of the block proof in progress (#808). Only ``pyrxd.hash.radiant_block_hash``
+#: writes to it, while :func:`remember_block_hashes` or :func:`verify_mark_block` has it active; no
+#: bridge takes a hash from the page. :func:`verify_mark_block` empties it when a proof starts.
+_BLOCK_HASHES = _BlockHashMemo()
+
 
 def _proof_readers() -> dict:
     """The reply reader for each method — the ones ``ElectrumXClient`` uses, so a malformed reply
@@ -1233,6 +1263,13 @@ def verify_mark_block(txid: str, raw_hex: str, anchor_json: object, fetched_json
     anchor as :func:`mark_anchor` gave it, with the verification applied. Synchronous throughout —
     the verifier never awaits.
 
+    THE HASHES IT ALREADY HAS ARE NOT COMPUTED AGAIN. The last call links every header of the walk,
+    and Pyodide's ``hashlib`` has no SHA-512/256, so hashing them all there held the page's thread
+    for the whole walk (#808). The page hands each header range to :func:`remember_block_hashes` a
+    few headers at a time first, and the verification here runs over what that remembered. A header it did
+    not remember is hashed here, so skipping that step changes how long this call takes and nothing
+    else.
+
     *raw_hex* is the transaction the page already fetched and hash-checked
     (``fetchRawTxFromElectrumx``); it is not fetched again. *anchor_json* is :func:`mark_anchor`'s
     answer, as JSON; only its numbers are read back (:func:`_page_anchor`).
@@ -1254,6 +1291,7 @@ def verify_mark_block(txid: str, raw_hex: str, anchor_json: object, fetched_json
         plan_block_verification,
         verify_with_fetched,
     )
+    from pyrxd.hash import remembered_block_hashes
 
     try:
         if not (isinstance(txid, str) and len(txid) == 64 and set(txid) <= _HEX64_CHARS):
@@ -1280,18 +1318,23 @@ def verify_mark_block(txid: str, raw_hex: str, anchor_json: object, fetched_json
         fetched = _page_fetched(fetched_json, block_fetches(plan, txid))
         if isinstance(fetched, str):
             return {"needs": None, "anchor": None, "reason": fetched}
-        outcome = verify_with_fetched(
-            txid=txid,
-            raw_tx=raw_tx,
-            height=anchor.height,
-            blockhash=anchor.blockhash,
-            min_confirmations=_ANCHOR_FLOOR,
-            target_confirmations=target,
-            source=_ANCHOR_SOURCE,
-            fetched=fetched[0],
-            failed=fetched[1],
-            network=_PAGE_NETWORK,
-        )
+        if not (fetched[0] or fetched[1]):
+            # Nothing fetched yet: a proof is starting. Drop the last one's hashes, so the memo
+            # holds one proof's headers and never fills up across many.
+            _BLOCK_HASHES.clear()
+        with remembered_block_hashes(_BLOCK_HASHES):
+            outcome = verify_with_fetched(
+                txid=txid,
+                raw_tx=raw_tx,
+                height=anchor.height,
+                blockhash=anchor.blockhash,
+                min_confirmations=_ANCHOR_FLOOR,
+                target_confirmations=target,
+                source=_ANCHOR_SOURCE,
+                fetched=fetched[0],
+                failed=fetched[1],
+                network=_PAGE_NETWORK,
+            )
         if not isinstance(outcome, BlockVerification):
             return {"needs": {"key": outcome.key, "method": outcome.method, "params": list(outcome.params)}}
         if outcome.state == CONTRADICTED:
@@ -1322,6 +1365,44 @@ def verify_mark_block(txid: str, raw_hex: str, anchor_json: object, fetched_json
                 _inspect.sanitize_display_string(f"the block could not be verified here: {_safe_error(exc)}")
             ),
         }
+
+
+def remember_block_hashes(headers_hex: object) -> int:
+    """Hash every whole header in *headers_hex*, 80-byte headers end to end, into :data:`_BLOCK_HASHES`.
+
+    WHY IT EXISTS: the page can only draw or answer a click between two calls into Python, and
+    :func:`verify_mark_block`'s last call needs every header's hash at once. ``proveMarkBlock``
+    (shared.js) calls this for a few headers at a time as each ``blockchain.block.headers`` reply
+    arrives, letting the browser run whenever its time budget is spent, and the last call then looks
+    the hashes up (#808).
+
+    PASS ONLY THE HEADERS TO HASH NOW, not the whole reply: Pyodide converts the text to a Python
+    string on every call, so a full reply costs its whole length each time. Text longer than one
+    full reply is refused.
+
+    It JUDGES NOTHING. *headers_hex* is cut from the reply's ``hex``, unchecked; whether the reply is
+    acceptable is still the reader's decision in :func:`verify_mark_block`. It takes headers, never
+    hashes, so what it stores is what ``pyrxd.hash.radiant_block_hash`` computed from those bytes.
+
+    Returns how many headers it hashed and stored: fewer than it was given when some were stored
+    already, one is not hex (it stops there), or the memo is full. Never raises; input it cannot use
+    is 0.
+    """
+    from pyrxd.glyph.mark_block import MAX_HEADERS_PER_REQUEST
+    from pyrxd.hash import radiant_block_hash, remembered_block_hashes
+
+    if not isinstance(headers_hex, str) or len(headers_hex) > _HEADER_HEX_CHARS * MAX_HEADERS_PER_REQUEST:
+        return 0
+    before = len(_BLOCK_HASHES)
+    try:
+        with remembered_block_hashes(_BLOCK_HASHES):
+            for i in range(len(headers_hex) // _HEADER_HEX_CHARS):
+                if len(_BLOCK_HASHES) >= _block_hash_memo_cap():
+                    break  # a hash that cannot be kept is time spent for nothing
+                radiant_block_hash(bytes.fromhex(headers_hex[i * _HEADER_HEX_CHARS : (i + 1) * _HEADER_HEX_CHARS]))
+    except Exception:  # nosec B110 -- not hex, or this runtime cannot hash: `verify_mark_block` says so, in its words
+        pass
+    return len(_BLOCK_HASHES) - before
 
 
 def _recovered_key_bytes(result: object) -> bytes:
