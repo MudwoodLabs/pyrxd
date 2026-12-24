@@ -23,7 +23,7 @@ name = "__PROJECT_NAME__"
 version = "0.1.0"
 description = "A Radiant app built on pyrxd."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "__PYRXD_REQUIREMENT__",
 ]
@@ -189,7 +189,7 @@ A Radiant app built on [pyrxd](https://github.com/MudwoodLabs/pyrxd).
 
 ## Get going
 
-You need Python 3.10+ and docker.
+You need Python 3.11+ and docker.
 
 ```bash
 pip install -e ".[test]"

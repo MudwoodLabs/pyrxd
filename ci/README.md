@@ -27,20 +27,20 @@ supply-chain rule.
 2. Regenerate the lock file:
 
    ```bash
-   uv pip compile --universal --generate-hashes --python-version 3.10 \
+   uv pip compile --universal --generate-hashes --python-version 3.11 \
        --output-file=ci/poetry-pin.txt ci/poetry-pin.in
    ```
 
 3. Commit both the `.in` and `.txt` files together.
 
 **Use `--universal`, not plain `pip-compile`.** CI installs each pin on
-the full `python-version` matrix (3.10–3.12). A single-interpreter
+the full `python-version` matrix (3.11–3.12). A single-interpreter
 resolver (`pip-compile`, or `uv` without `--universal`) emits a lock with
 no environment markers, valid only for the Python it ran on. Installing
 that on another version fails `--require-hashes` when a marker-conditional
-backport (`exceptiongroup`, `tomli`, …) enters or leaves the graph. The
-universal resolver, floored at the lowest supported Python (`3.10`, per
-`requires-python`), emits the `; python_full_version < '3.11'` markers so
+backport (`backports-tarfile`, `backports-zstd`, …) enters or leaves the graph. The
+universal resolver, floored at the lowest supported Python (`3.11`, per
+`requires-python`), emits the `; python_full_version < '3.12'` markers so
 one file installs cleanly across the whole matrix.
 
 The resolver picks the newest release compatible with the `.in`

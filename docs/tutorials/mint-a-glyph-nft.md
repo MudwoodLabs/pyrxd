@@ -19,7 +19,7 @@ explains how to flip to a real wallet.
 **Prerequisites**
 
 - a current pyrxd (`pip install -U pyrxd`)
-- Python 3.10+
+- Python 3.11+
 - `websockets` (`pip install websockets`) — only needed if you actually
   fetch UTXOs or broadcast
 
