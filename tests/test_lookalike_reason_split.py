@@ -80,6 +80,11 @@ MIMICRY = [
     "\u0299\u1d1b\u1d04",  # small capitals "BTC" alone
     "\u0412\u0422\u0421\u2800\u044f",  # ВТС, blank braille, я: a separate word
     "\u0412\u0422\u0421\t\u044f",  # ВТС, tab, я
+    # Found by the third review:
+    "\u24ca\u24c8\u24b9\u24b8",  # circled ⓊⓈⒹⒸ: symbols, not letters
+    "\U0001f131\U0001f143\U0001f132",  # squared 🄱🅃🄲
+    "\u2169\u216f\u216d",  # Roman numerals ⅩⅯⅭ
+    "\u24b7\u24c9\u24b8 \u043c\u043e\u0441\u043a\u0432\u0430",  # ⒷⓉⒸ москва
     "B\u0268tcoin",  # Latin ɨ (i with a stroke) in "Bitcoin"
     "\u0412\u0422\u0421 (\u0431\u0438\u0442\u043a\u043e\u0438\u043d)",  # look-alike word beside an honest one
 ]
@@ -136,6 +141,22 @@ def test_prose_does_not_excuse_a_word_whose_script_nothing_shows() -> None:
     word stays mimicry in a description too."""
     assert lookalike_reason("\u0412\u0422\u0421", prose=True) == MIMICRY_REASON
     assert lookalike_reason("\u0412\u0422\u0421 \u03c3\u03bf\u03c6\u03af\u03b1", prose=True) == MIMICRY_REASON
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u0412\u0422-\u0421",  # ВТ-С
+        "\u0412.\u0422.\u0421.",  # В.Т.С.
+        "\u0422 \u041e \u041a \u0415 \u041d",  # Т О К Е Н
+        "\u0412\u0422\u2065\u0421",  # an unassigned invisible character inside ВТС
+        "\u0412\u0422\u200a\u0421",  # a hair space inside ВТС
+    ],
+    ids=ascii,
+)
+def test_prose_does_not_excuse_a_look_alike_word_cut_into_pieces(text: str) -> None:
+    official = "\u041e\u0444\u0438\u0446\u0438\u0430\u043b\u044c\u043d\u044b\u0439 "  # Официальный
+    assert lookalike_reason(official + text, prose=True) == MIMICRY_REASON
 
 
 def test_prose_excuses_only_a_one_or_two_letter_word() -> None:
