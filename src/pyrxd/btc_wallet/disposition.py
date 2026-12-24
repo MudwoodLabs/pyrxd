@@ -760,6 +760,8 @@ async def read_btc_funding_conflict(
             named.setdefault(spender_txid, []).append(key)
         if len(readers) - unanswered < vouch:
             unread_inputs.append(where)
+            if not unspent and len(named) <= 1:
+                open_inputs += 1  # the missing answers could still prove it here (re-review 4, finding 3)
             if named:
                 reasons.append(
                     f"{where}: "
@@ -778,8 +780,6 @@ async def read_btc_funding_conflict(
             reasons.append(f"{where}: {', '.join(unspent)} hold(s) it unspent")
             continue
         if len(named) != 1:
-            if not named and unanswered >= vouch:
-                open_inputs += 1
             reasons.append(
                 f"{where}: "
                 + (
@@ -852,8 +852,6 @@ async def read_btc_funding_conflict(
         )
     if proof is not None:
         return proof
-    if unread_inputs:
-        open_inputs += len(unread_inputs)  # a retry may prove the conflict at one of them
     return answer(
         False,
         "no input of the funding transaction is shown spent by another, so it can still confirm: " + "; ".join(reasons),

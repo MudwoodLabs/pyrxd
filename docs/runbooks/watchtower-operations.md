@@ -542,8 +542,10 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
   claim race, a refund), and a refund page that falls due while it is too late is marked urgent, so it
   pages CRITICAL. The covenant's age comes from a quorum and a majority of the RXD sources, so one
   source over-reporting its depth cannot raise the page, one BTC source over-reporting the fund's
-  depth cannot take it away, and one source naming a spender cannot either. The page has three
-  situations, one per advice, so an ACK of one does not hold back another. When it pages:
+  depth cannot take it away, and one source naming a spender cannot take away the double-spend
+  advice: where the recorded-lock rules page that spend as a claim, and no quorum sees the fund
+  confirmed, their page carries the same check-then-double-spend step. The page has four situations,
+  one per advice, so an ACK of one does not hold back another. When it pages:
   - `unrecorded_fund_too_late`: if the fund is unconfirmed or was never sent, double-spend its funding input to your own wallet
     and do not run `resume_interrupted_fund`, which re-sends the bytes whenever its margin gate
     passes. Once that double-spend is buried, end the record with `abandon_unfunded` (#983): it
@@ -558,13 +560,16 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
     The maker can claim first;
   - `unrecorded_fund_too_late_spent`: a source names a spender of the HTLC and no quorum sees the fund
     confirmed. That is one source's word: check the spender and the fund on sources you trust. If they
-    show either, do not double-spend: run `resume_interrupted_fund` to record the lock and follow the
+    show the spender, or the fund confirmed, do not double-spend: run `resume_interrupted_fund` to record the lock and follow the
     recorded swap's pages (claim the asset with `p` if the maker revealed it, or refund once `t_btc`
-    has passed). If they show neither, double-spend as for `unrecorded_fund_too_late`. With a quorum
-    seeing the fund confirmed, a named spender is reported under `unrecorded_fund_too_late_confirmed`.
+    has passed). If they show neither, double-spend as for `unrecorded_fund_too_late`;
+  - `unrecorded_fund_too_late_confirmed_spent`: a quorum sees the fund confirmed and a source names a
+    spender. Run `resume_interrupted_fund` and follow the recorded swap's pages, as above.
 
-  A tick whose BTC depth reads fail for a confirmed fund pages under `unrecorded_fund_too_late`, with
-  text that says no quorum depth was read, so an ACK of the confirmed page does not cover it. This is
+  A tick whose BTC depth reads fail for a confirmed fund pages under `unrecorded_fund_too_late` (or
+  `unrecorded_fund_too_late_spent` with a spender named), so an ACK of the confirmed page does not
+  cover it. Its text says no quorum depth was read when some source reports the fund mined, and "no
+  source reports it" when every depth read failed. This is
   accepted noise: the alternative is a failed read that silences the page.
 
   Limits: the page needs the default multi-source RXD reader (`MultiSourceRxdChainSource`). A

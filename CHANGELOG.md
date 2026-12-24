@@ -27,8 +27,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **The watchtower pages an unrecorded BTC fund once it is too late to refund (#982).** A fund that
   had not engaged was watched in silence even past t_rxd. The tower now pages `PAGE_SQUEEZED`
-  (CRITICAL; situations `unrecorded_fund_too_late`, `unrecorded_fund_too_late_confirmed` and
-  `unrecorded_fund_too_late_spent`, one per advice) once a fund confirming now could no longer have
+  (CRITICAL; situations `unrecorded_fund_too_late`, `unrecorded_fund_too_late_confirmed`,
+  `unrecorded_fund_too_late_spent` and `unrecorded_fund_too_late_confirmed_spent`, one per advice) once a fund confirming now could no longer have
   its refund mature and buried before t_rxd, less the safety window (crediting the fund's depth where
   a quorum of BTC sources sees it confirmed), wherever the recorded-lock rules would only watch or
   warn. A refund page that falls due while it is too late is marked urgent. The rule has no margin, and the covenant's age comes from a

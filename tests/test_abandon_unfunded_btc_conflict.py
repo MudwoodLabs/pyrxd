@@ -381,6 +381,15 @@ async def test_an_input_two_sources_hold_unspent_is_refused_without_a_retry_what
     await _refused(coord, sink, exc=ValidationError, match="hold.s. it unspent")
 
 
+async def test_one_unspent_answer_with_two_sources_down_is_refused_without_a_retry(tmp_path):
+    """A one-input fund: one source holds the input unspent and two are down. That "unspent" already
+    blocks the proof, so a refusal, not "retry once the sources answer" (re-review 4 of #1058, finding 3)."""
+    terms, _h, funding, chain, _kp, _u = _world(conflict_height=False)
+    sources = [_Source(chain), _Source(chain, down=True), _Source(chain, down=True)]
+    coord, sink = await _coord(tmp_path, terms, funding, sources)
+    await _refused(coord, sink, exc=ValidationError, match="hold.s. it unspent")
+
+
 class _NoDepth(_Source):
     """Names spenders, but every depth and block read fails."""
 

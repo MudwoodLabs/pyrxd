@@ -40,6 +40,7 @@ from pyrxd.gravity.watch.decide import (
     SITUATION_UNRECORDED_FUND_STOPPED,
     SITUATION_UNRECORDED_FUND_TOO_LATE,
     SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED,
+    SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED_SPENT,
     SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT,
     Intent,
     Observations,
@@ -646,7 +647,7 @@ async def test_a_young_covenant_pages_nothing(tmp_path):
 
 async def test_an_engaged_fund_nothing_spends_still_reads_the_quorum_depth(tmp_path):
     """A fund a quorum sees engaged can still be too late (re-review of #1058, finding 3), so the quorum
-    read runs while nothing spends the HTLC; a spend seen stops it (test below)."""
+    read runs on every tick, a spend seen or not (test below)."""
     w = _quorum_tower(tmp_path, depth=G)
     obs = await w.observe()
     assert obs.btc_unrecorded_fund_covenant_confs == COV_CONFS and w.rxd.vouched_reads == 1
@@ -674,7 +675,7 @@ async def test_a_claim_the_lock_rules_only_watch_still_pages_critical_leading_wi
     _age_to(w, _first_paging_depth(depth) + 2)
     (res,) = await w.reconciler().tick()
     d = res.decision
-    want = SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED if depth else SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT
+    want = SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED_SPENT if depth else SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT
     assert d.intent is Intent.PAGE_SQUEEZED and d.situation == want, d.reason
     assert "names a spender of its HTLC" in d.reason and "revealed p" in d.reason, d.reason
     if depth:
@@ -706,6 +707,42 @@ async def test_one_source_naming_an_unrelated_spender_cannot_silence_the_page(tm
     # One source's word must not drop the double-spend (re-review 3 of #1058, S1).
     assert "one source's word" in d.reason and "mined or in a mempool" not in d.reason, d.reason
     assert "If they show neither, double-spend its funding input" in d.recommended_action, d.recommended_action
+
+
+@pytest.mark.parametrize("quorum_depth", [None, 3], ids=["fund-unconfirmed", "fund-confirmed"])
+async def test_a_buried_spender_one_source_names_keeps_the_double_spend_branch(tmp_path, quorum_depth):
+    """One source names an unrelated transaction 100 deep as the HTLC's spender. The lock rules page it as
+    a claim; while no quorum sees the fund confirmed, that page keeps the check-then-double-spend step,
+    and with a quorum seeing the fund confirmed it does not (re-review 4 of #1058, S1)."""
+    w = _quorum_tower(tmp_path, depth=0)
+    _age_to(w, _first_paging_depth(0) + 2)
+    obs = dataclasses.replace(
+        await w.observe(),
+        maker_has_claimed_btc=True,
+        btc_claim_confirmations=Confirmations(100),
+        asset_locked_at_height=ChainHeight(LOCKED_AT),
+        btc_funding_confirmations=None if quorum_depth is None else Confirmations(quorum_depth),
+    )
+    d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
+    assert d.intent in (Intent.PAGE_CLAIM, Intent.PAGE_SQUEEZED), d.reason
+    assert d.situation.startswith(SITUATION_UNRECORDED_FUND_PREFIX), d.situation
+    branch = "the spender is one source's word, so instead double-spend its funding input"
+    assert (branch in (d.recommended_action or "")) is (quorum_depth is None), d.recommended_action
+
+
+async def test_an_ack_of_the_confirmed_page_does_not_silence_the_page_for_a_claim(tmp_path):
+    """The confirmed page says refund later; a claim seen after it says claim with p. An ACK of the first
+    must not hold back the second (re-review 4 of #1058, finding 1)."""
+    w = _quorum_tower(tmp_path, depth=1)
+    _age_to(w, _first_paging_depth(1) + 2)
+    rec = w.reconciler()
+    (res,) = await rec.tick()
+    assert res.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED, res.decision.reason
+    assert w.alerter.ack(SWAP, f"{Intent.PAGE_SQUEEZED.value}:{res.decision.situation}") is True
+    w.chain.submit(w.chain.claim_tx())
+    (res,) = await rec.tick()
+    assert res.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED_SPENT, res.decision.reason
+    assert len(w.channel.sent) == 2 and w.channel.sent[-1].severity is Severity.CRITICAL
 
 
 @pytest.mark.parametrize("fund_depth", [1, 7])

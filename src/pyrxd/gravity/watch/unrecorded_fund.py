@@ -27,7 +27,8 @@ The tower now treats such a record as an UNRECORDED lock:
   a quorum of RXD sources vouches for it): the maker could refund the covenant at t_rxd and still
   claim the BTC. For an unconfirmed fund the page says to double-spend the funding input and then end
   the record with ``abandon_unfunded`` (#983); for a confirmed one, to record the lock and refund; with
-  a spender named, to record the lock and follow the recorded swap. Each has its own situation. Any
+  a spender named, to check it on trusted sources, and to double-spend only if they show neither the
+  spender nor the fund confirmed. Each advice has its own situation. Any
   other page of those rules stands, and a refund page is made urgent. The covenant's depth is read
   only from an RXD source with ``covenant_confirmations_by_quorum``, and a failed read pages nothing (F3 above), so a single-source
   tower keeps the pre-#982 silence (combined Mythos pass, 1.1);
@@ -140,7 +141,8 @@ def unrecorded_fund_too_late(
     may be mined in the block ``t_btc`` after the fund's (a relative lock) and must then be buried the
     BTC reorg depth (``btc_claim_reorg_depth``), so it is buried ``max(0, t_btc - d) + burial`` BTC
     blocks from now: no refund is on the record, so none is taken as already mined (re-review 3 of
-    #1058, R3). That is converted to RXD blocks at the policy's two block intervals (rounded up),
+    #1058, R3). A refund already mined outside the record is not credited either, so such a fund can
+    page early (the safe direction; re-review 4, finding 4). That is converted to RXD blocks at the policy's two block intervals (rounded up),
     plus *safety_window_blocks*. The tower's ``margin`` is never read: it is not the fund runner's, and
     a larger one pages healthy swaps (#982). The intervals and the reorg depth are the tower's too,
     so a runner on other values, or with a margin below the burial plus the safety window, can have a

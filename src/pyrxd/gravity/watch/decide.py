@@ -766,15 +766,19 @@ SITUATION_BTC_REFUND_NEVER_LOCKED = "btc_refund_never_locked"
 #: The PAGE_RESUME_FUND situation: an unrecorded BTC fund some source sees at the grace depth (#842).
 SITUATION_UNRECORDED_FUND_STOPPED = "unrecorded_fund_stopped"
 #: An unrecorded BTC fund no quorum of BTC sources sees confirmed, that could no longer be refunded
-#: before t_rxd if it confirmed now (#982). A tick whose quorum depth read fails pages under this one.
+#: before t_rxd if it confirmed now (#982). A tick whose quorum depth read fails pages under this one,
+#: or under ``..._SPENT`` when a spender is named.
 SITUATION_UNRECORDED_FUND_TOO_LATE = "unrecorded_fund_too_late"
 #: The same page once a quorum of BTC sources sees the fund confirmed: its advice is the opposite (record
 #: the lock and refund, not double-spend), so an ACK of the first must not silence it (re-review 2, R2).
 SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED = "unrecorded_fund_too_late_confirmed"
 #: The same page while a source names a spender of the HTLC, the recorded-lock rules only watch, and no
 #: quorum sees the fund confirmed: one source naming any transaction must not silence it (re-review 2
-#: of #1058, R1). With a quorum seeing it confirmed the page is ``..._CONFIRMED``, with the spend named.
+#: of #1058, R1).
 SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT = "unrecorded_fund_too_late_spent"
+#: The same with a quorum seeing the fund confirmed: its advice (claim with p, or refund) differs from
+#: the confirmed page's, so an ACK of that one must not hold it back (re-review 4 of #1058, finding 1).
+SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED_SPENT = "unrecorded_fund_too_late_confirmed_spent"
 #: The prefix on every situation of a page decided over an unrecorded fund's BTC_LOCKED view (#842), so
 #: an ACK given before ``resume_interrupted_fund`` never carries over to the recorded swap's page.
 SITUATION_UNRECORDED_FUND_PREFIX = "unrecorded_fund."
@@ -1582,7 +1586,9 @@ def _decide_unrecorded_btc_fund(
     # naming any transaction must not silence it (re-review 2, R1), and the maker's claim makes p public
     # (re-review N1). With nothing spent and no quorum seeing the fund engaged, it replaces any of their
     # pages, so one lying BTC source cannot swap it for its own advice (review finding 1; re-review N5).
-    # Any other page of theirs stands (a claim race, a refund), and a refund page is made urgent (R3).
+    # Any other page of theirs stands (a claim race, a refund), and a refund page is made urgent (R3). A
+    # claim page raised on a spender while no quorum sees the fund confirmed keeps the double-spend branch:
+    # one source naming a buried transaction must not take it away (re-review 4, S1).
     quorum_engaged = unrecorded_fund_engaged(
         record,
         spend_seen=False,
@@ -1605,6 +1611,22 @@ def _decide_unrecorded_btc_fund(
             urgent=True,
             reason=_sentence(inner.reason)
             + " Urgent: the refund can no longer be buried before t_rxd less the safety window (#982).",
+        )
+    elif (
+        spend_seen
+        and not (obs.btc_funding_confirmations is not None and int(obs.btc_funding_confirmations) >= 1)
+        and _unrecorded_fund_too_late_page(record, obs, policy, safety_window_blocks, seen=seen) is not None
+    ):
+        inner = dataclasses.replace(
+            inner,
+            reason=_sentence(inner.reason)
+            + " The spender is named while no quorum of BTC sources sees the fund confirmed, and a fund confirming"
+            " now could no longer be refunded before t_rxd less the safety window (#982).",
+            recommended_action=(
+                (f"{inner.recommended_action}; " if inner.recommended_action else "")
+                + "first check the spender and the fund on sources you trust: if they show neither, the spender is "
+                f"one source's word, so instead {_double_spend_advice()}"
+            ),
         )
     lead = (
         f"the BTC fund {txid} pays this swap's HTLC but the record never took the lock (it is still "
@@ -1688,10 +1710,7 @@ def _unrecorded_fund_too_late_page(
             "no quorum depth was read for it" if unread else "no quorum of BTC sources sees it confirmed"
         ) + f", and a fund confirming now has its refund buried in {needed} RXD block(s)"
         risk = "If these bytes confirm, the maker can refund the covenant at t_rxd and still claim the BTC."
-        double_spend = (
-            f"double-spend its funding input to your own wallet and do not run {_STEP_RESUME_FUND} (it re-sends "
-            "the bytes); once that spend is buried, end the record with abandon_unfunded"
-        )
+        double_spend = _double_spend_advice()
         resume = f"run {_STEP_RESUME_FUND} to record the lock, then taker_refund_btc once t_btc has passed"
         action = (
             f"a source reports the fund {int(deepest)} deep but no quorum depth was read: check it on sources "
@@ -1714,6 +1733,7 @@ def _unrecorded_fund_too_late_page(
         )
         if confirmed:
             action = f"a spender of the HTLC is named and the fund is confirmed: {follow}"
+            situation = SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED_SPENT
         else:
             action = (
                 "a spender of the HTLC is named: check it and the fund on sources you trust. If they show the "
@@ -1732,6 +1752,14 @@ def _unrecorded_fund_too_late_page(
         deadline_rxd_height=ChainHeight(max(0, int(obs.now_rxd_height) + left)),
         low_corroboration=_corroboration(obs),
         situation=situation,
+    )
+
+
+def _double_spend_advice() -> str:
+    """The #983 exit for an unrecorded fund that must never confirm."""
+    return (
+        f"double-spend its funding input to your own wallet and do not run {_STEP_RESUME_FUND} (it re-sends "
+        "the bytes); once that spend is buried, end the record with abandon_unfunded"
     )
 
 
