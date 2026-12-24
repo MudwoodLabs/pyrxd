@@ -87,7 +87,7 @@ from pyrxd.security.types import Hex20, Txid
 # ---------------------------------------------------------------------------
 
 DRY_RUN: bool = os.environ.get("DRY_RUN", "1") != "0"
-ELECTRUMX_URL: str = os.environ.get("ELECTRUMX_URL", "wss://electrumx.radiant4people.com:50022/")
+ELECTRUMX_URL: str = os.environ.get("ELECTRUMX_URL", "wss://electrumx2.radiant4people.com:50022/")
 SENDER_WIF: str = os.environ.get("SENDER_WIF", "")
 TOKEN_CONTRACT: str = os.environ.get("TOKEN_CONTRACT", "")
 TOKEN_REF: str = os.environ.get("TOKEN_REF", "")

@@ -2,8 +2,9 @@
 
 The suites start, ``docker rm -f`` and ``docker exec`` into containers by name. A fixed name is
 shared by every worker of a ``pytest -n`` run, so one worker would remove another's live node.
-Each name goes through :func:`per_worker`, which appends the worker id; nothing keeps a module on
-one worker (``--dist loadgroup`` groups nothing with pytest 9.2), so this is what isolates them.
+Each name goes through :func:`per_worker`, which appends the worker id. The node-backed suites run
+under ``--dist loadfile`` or ``loadscope``, which put different modules on different workers at the
+same time, so this is what isolates them.
 tests/test_node_suites_name_containers_per_worker.py finds every docker name in tests/ and fails
 on one that is the same on every worker."""
 

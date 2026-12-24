@@ -43,12 +43,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # pyrxd advertises 3.10+ (classifiers + requires-python) and has a real 3.10-only
-        # code path (the tomli backport in cli/config.py), so CI verifies the whole range.
-        # The TestResponseCorrelation async tests that previously raced on slower 3.10/3.11
+        # pyrxd advertises 3.11+ (classifiers + requires-python), so CI runs the oldest and
+        # newest advertised versions.
+        # The TestResponseCorrelation async tests that previously raced on slower
         # runners now wait on a deterministic condition (_drain_until) instead of a fixed
         # number of sleep(0) yields.
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
         # 1..TEST_SHARDS (the workflow-level env above); tests/test_ci_test_shards.py checks it.
         shard: [1, 2, 3]
     steps:
@@ -78,15 +78,17 @@ jobs:
       - name: Security module coverage (must be 100%)
         if: matrix.shard == 1
         run: poetry run pytest tests/security/ -o "addopts=" --cov=pyrxd.security --cov-fail-under=100
+      # The web tests run whatever Node the runner image ships; print it (#1009).
+      - run: node --version
       # `-n auto` (pytest-xdist) counts physical cores when psutil is importable (it arrives
       # through taskipy, undeclared here) and logical CPUs otherwise; the hosted runner's log
-      # shows `created: 2/2 workers` (4 logical CPUs, 2 cores). `--dist loadgroup` groups nothing
-      # with pytest 9.2 (tests/conftest.py); the node-backed tests skip here, as no opt-in is set,
-      # and name their containers per worker when one is (tests/_xdist_names.py). pytest-cov
-      # combines the workers' data into .coverage. `--cov-fail-under=0` because a shard covers a third of the suite:
-      # with no value pytest-cov applies `fail_under = 85` from pyproject.toml to each shard,
-      # whose slices measured 84.50-84.74% and passed only by rounding. The gate enforces 85%
-      # on the combined data. See #825.
+      # shows `created: 2/2 workers` (4 logical CPUs, 2 cores). `--dist loadgroup` keeps the
+      # `integration` tests on one worker (tests/conftest.py); the node-backed ones skip here, as
+      # no opt-in is set, and name their containers per worker when one is (tests/_xdist_names.py).
+      # pytest-cov combines the workers' data into .coverage. `--cov-fail-under=0` because a shard
+      # covers a third of the suite: with no value pytest-cov applies `fail_under = 85` from
+      # pyproject.toml to each shard, whose slices measured 84.50-84.74% and passed only by
+      # rounding. The gate enforces 85% on the combined data. See #825.
       - name: Tests (shard ${{ matrix.shard }}) with coverage
         run: >-
           mkdir -p shard-out &&
@@ -128,7 +130,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
