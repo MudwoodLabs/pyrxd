@@ -6,6 +6,19 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **The look-alike warning now says which kind of flag it is.** `pyrxd glyph inspect` used to give
+  every flagged name the same "characters that mimic Latin letters" reason, so an honest Cyrillic,
+  Greek, Hebrew or Arabic name ("москва", "σοφία", "שלום", "مرحبا") read as an accusation. Signs of
+  imitation (mixed scripts in a word, styled or reordered text, a word made only of Latin
+  look-alikes such as "ВТС") keep that reason. A word in one non-Latin alphabet now gets a softer
+  reason that still says a look-alike is possible and to identify the token by its txid. What is
+  flagged has not changed: `looks_confusable_with_latin` is untouched, and the new
+  `lookalike_reason` only picks the reason. Loosening the check itself was tried and dropped,
+  because each of four hostile reviews found spoofs a looser rule let through unwarned. Closes #727
+  (its WAVE half was already done: WAVE labels are `a-z`, `0-9` and `-` only).
+
 ### Changed (breaking)
 
 - **Python 3.10 is no longer supported.** `requires-python` is now `>=3.11,<4.0` (Python 3.10

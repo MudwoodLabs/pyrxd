@@ -50,7 +50,7 @@ import unicodedata
 
 from ._confusables import skeleton
 
-__all__ = ["looks_confusable_with_latin", "skeleton"]
+__all__ = ["ALPHABET_REASON", "MIMICRY_REASON", "lookalike_reason", "looks_confusable_with_latin", "skeleton"]
 
 
 # Bidi formatting controls. These reorder rendered text without changing
@@ -233,6 +233,83 @@ def looks_confusable_with_latin(s: str) -> bool:
 
     # No individual confusable mapped to common Latin. Not a spoof.
     return False
+
+
+#: Reason for a string that :func:`looks_confusable_with_latin` flags and that shows
+#: signs of deliberate imitation: mixed scripts in a word, styled or reordered text, a
+#: word made only of Latin look-alikes. :func:`lookalike_reason` returns it.
+MIMICRY_REASON = "characters that mimic Latin letters (possible look-alike name)"
+
+#: Reason for a flagged string whose every flagged word is one non-Latin alphabet
+#: with at least one letter that has no Latin look-alike: how an honest Cyrillic,
+#: Greek, Hebrew or Arabic name reads, and also how some spoofs read. A caution, not
+#: an all-clear.
+ALPHABET_REASON = (
+    "letters of a non-Latin alphabet, some shaped like Latin letters "
+    "(an honest name or a look-alike: identify the token by its txid, not its name)"
+)
+
+
+def lookalike_reason(s: str) -> str | None:
+    """Why *s* may be a look-alike, or None when :func:`looks_confusable_with_latin`
+    does not flag it.
+
+    This never decides WHETHER to warn: that stays with
+    :func:`looks_confusable_with_latin`, unchanged, so everything it flags still gets
+    a warning (issue #727). It only picks which of two reasons to give:
+
+    * :data:`ALPHABET_REASON` when every whitespace-separated word that the check
+      flags is written in one non-Latin alphabet, contains no ASCII or other common
+      Latin letter, is unchanged by NFKC, and has at least one letter that does not
+      reduce to Latin (``"москва"``, ``"σοφία"``, ``"שלום"``, ``"مرحبا"``), and the
+      string holds no bidi control.
+    * :data:`MIMICRY_REASON` for everything else (``"casіno"``, ``"ВТС"``,
+      ``"𝐔𝐒𝐃𝐂"``, ``"\\u202eCDSU"``). When in doubt it is this one.
+
+    Some spoofs get the alphabet reason (a word with one letter TR39 does not map,
+    such as ``"ьпь"``); that reason still tells the reader to identify the token by
+    its txid.
+    """
+    if not looks_confusable_with_latin(s):
+        return None
+    if any(ord(ch) in _BIDI_FORMAT_CONTROLS for ch in s):
+        return MIMICRY_REASON
+    flagged = [word for word in s.split() if looks_confusable_with_latin(word)]
+    if flagged and all(_reads_as_one_foreign_alphabet(word) for word in flagged):
+        return ALPHABET_REASON
+    return MIMICRY_REASON
+
+
+def _reads_as_one_foreign_alphabet(word: str) -> bool:
+    """True when *word* is one non-Latin script, unchanged by NFKC, and holds at least
+    one letter whose TR39 skeleton does not reduce to common Latin."""
+    if unicodedata.normalize("NFKC", word) != word:
+        return False
+    scripts: set[str] = set()
+    shows_its_script = False
+    for ch in word:
+        cat = unicodedata.category(ch)
+        if not cat.startswith("L") or cat == "Lm":
+            continue
+        if _is_latin_letter(ch):
+            return False
+        try:
+            scripts.add(unicodedata.name(ch).split(" ")[0])
+        except ValueError:
+            return False
+        if not _reduces_to_common_latin(ch):
+            shows_its_script = True
+    return len(scripts) == 1 and shows_its_script
+
+
+def _reduces_to_common_latin(ch: str) -> bool:
+    """The per-letter test inside :func:`looks_confusable_with_latin`: the TR39
+    skeleton differs from *ch* and its letters are all Latin below U+0250."""
+    skel = skeleton(ch)
+    if skel == ch:
+        return False
+    letters = [c for c in skel if unicodedata.category(c).startswith("L")]
+    return bool(letters) and all(_is_latin_letter(c) and ord(c) < 0x0250 for c in letters)
 
 
 def _is_latin_letter(ch: str) -> bool:

@@ -1,0 +1,154 @@
+"""The look-alike warning names which kind of flag it is (issue #727).
+
+``looks_confusable_with_latin`` flags every Cyrillic, Greek, Hebrew or Arabic word,
+honest or not. Loosening it was tried and dropped: four hostile reviews each found
+new spoofs a looser rule let through with no warning at all. So the check stays as it
+is, and ``lookalike_reason`` only picks the reason: signs of imitation get the
+mimicry reason, a word in one non-Latin alphabet gets a softer reason that still says
+to identify the token by txid.
+
+Look-alikes are written as ``\\u`` escapes, with a comment naming them.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from pyrxd.cli.glyph_inspect import _render_txid_human
+from pyrxd.glyph._confusables import _CONFUSABLE_MAP
+from pyrxd.glyph._inspect_core import _classify_raw_tx
+from pyrxd.glyph.confusables import (
+    ALPHABET_REASON,
+    MIMICRY_REASON,
+    lookalike_reason,
+    looks_confusable_with_latin,
+)
+from pyrxd.glyph.types import GlyphMetadata, GlyphProtocol
+from tests.test_inspect_core_classification import _build_reveal_tx
+
+# The honest names from the issue's table: flagged, with the softer reason.
+HONEST_ALPHABET = [
+    "\u043c\u043e\u0441\u043a\u0432\u0430",  # москва
+    "\u0420\u043e\u0441\u0441\u0438\u044f",  # Россия
+    "\u03c3\u03bf\u03c6\u03af\u03b1",  # σοφία
+    "\u05e9\u05dc\u05d5\u05dd",  # שלום
+    "\u0645\u0631\u062d\u0628\u0627",  # مرحبا
+    "\u05e9\u05dc\u05d5\u05dd \u05e2\u05d5\u05dc\u05dd",  # שלום עולם
+    "\u043f\u02bc\u044f\u0442\u044c",  # Ukrainian пʼять, with the modifier apostrophe U+02BC
+]
+
+# Signs of imitation: the mimicry reason.
+MIMICRY = [
+    "cas\u0456no",  # Cyrillic і in "casino"
+    "USD\u0421",  # Cyrillic С
+    "\u0412\u0422\u0421",  # Cyrillic ВТС, every letter a Latin look-alike
+    "\u03a4\u039f\u039a\u0395\u039d",  # Greek ΤΟΚΕΝ
+    "\U0001d414\U0001d412\U0001d403\U0001d402",  # Mathematical Bold "USDC"
+    "\uff54\uff4f\uff4b\uff45\uff4e",  # fullwidth "token"
+    "\u202eCDSU",  # right-to-left override
+    "\u0251pple",  # Latin alpha ɑ
+    "\u0412\u0422\u0421\u03bb",  # Cyrillic ВТС and Greek λ in one word
+    "\u0412\u0422\u0421 \u03bb",  # the same, as two words: ВТС is all look-alikes
+    "Pay \u0420\u04301",  # Cyrillic Р а beside Latin
+    "So\u026bana",  # Latin ɫ (l with a middle tilde) in "Solana"
+    "B\u0268tcoin",  # Latin ɨ (i with a stroke) in "Bitcoin"
+    "\u0412\u0422\u0421 (\u0431\u0438\u0442\u043a\u043e\u0438\u043d)",  # look-alike word beside an honest one
+]
+
+# Every spoof the four hostile reviews of the dropped loosening found. Each one is
+# flagged today; this pins that it still gets SOME warning, whichever reason.
+REVIEW_SPOOFS = [
+    "\u051c\u0415\u0412\u0417",  # ԜЕВЗ, "WEB3"
+    "\u0412\u0422\u0421\u02bc",  # ВТС + U+02BC
+    "\ua4f4\ua4e2\ua4d3\ua4da\ua4f8",  # Lisu "USDC."
+    "\u0412\u0422\u0421 \U00013441",  # ВТС, blank Egyptian hieroglyph
+    "\u0441\u0430\u043a\u0435",  # саке, "cake"
+    "\u0455\u043a\u0443",  # ѕку, "sky"
+    "USD\u2065\u0421 \u03bb",
+    "\ua4f4\ua4e2\ua4d3\ua4da (\u7a33\u5b9a\u5e01)",  # Lisu "USDC" beside Chinese
+    "\u0412\u0422\u0421\u02cc",
+    "\u0412\u0422\u0421\ua67f",
+    "\u0412\u0422\u0421 \u0412\u0422\u0421 \u03bb",
+    "\u0415\u0422\u04a2",  # ЕТҢ
+    "USD\u200a\u0421 \u043c\u043e\u0441\u043a\u0432\u0430",
+    "\u0420\u0430\u0443\u048e\u0430\u04cf",  # РауҎаӏ, "PayPal"
+    "\u0415\u0422\u04a4",  # ЕТҤ
+    "\ua646\u041e\u0422\u0410",  # ꙆОТА
+    "\u0412\u0456\u043f\u0430\u043f\u0441\u0435",  # Віпапсе, "Binance"
+    "\u1d1c\ua731\u1d05\u1d04",  # small capitals "USDC"
+    "\u144c\u1515\u15ea\u1455",  # Canadian syllabics "USDC"
+    "\u2c88\u2ca6\u2c8e",  # Coptic "ETH"
+    "SOL\u039bN\u039b",
+    "\u03b2TC",
+    "\u03c4\u03bf\u03ba\u03b5\u03b7",  # τοκεη
+    "\u044c\u043f\u044c",  # ьпь, "bnb"
+    "\u044b\u043e\u0441\u043a",  # ыоск, "block"
+]
+
+
+@pytest.mark.parametrize("name", HONEST_ALPHABET, ids=ascii)
+def test_an_honest_non_latin_name_gets_the_alphabet_reason(name: str) -> None:
+    assert lookalike_reason(name) == ALPHABET_REASON
+
+
+@pytest.mark.parametrize("name", MIMICRY, ids=ascii)
+def test_imitation_gets_the_mimicry_reason(name: str) -> None:
+    assert lookalike_reason(name) == MIMICRY_REASON
+
+
+@pytest.mark.parametrize("name", REVIEW_SPOOFS, ids=ascii)
+def test_every_spoof_the_reviews_found_still_gets_a_warning(name: str) -> None:
+    assert lookalike_reason(name) in (MIMICRY_REASON, ALPHABET_REASON)
+
+
+def test_the_alphabet_reason_is_still_a_caution() -> None:
+    """Some spoofs land on the softer reason ("ьпь"), so it must not read as an
+    all-clear: it names the look-alike possibility and says to use the txid."""
+    assert "look-alike" in ALPHABET_REASON and "txid" in ALPHABET_REASON
+
+
+def test_the_reason_never_changes_whether_a_string_is_flagged() -> None:
+    """``lookalike_reason`` is None exactly when the check does not flag. Corpus: every
+    character in the vendored TR39 table, alone, inside an ASCII word, and inside a
+    Cyrillic word, plus the lists above; derived, not typed."""
+    corpus = HONEST_ALPHABET + MIMICRY + REVIEW_SPOOFS + ["USDC", "Café", "トークン", "中文", ""]
+    for cp in _CONFUSABLE_MAP:
+        ch = chr(cp)
+        corpus += [ch, f"US{ch}C", f"\u043c\u043e{ch}\u0432\u0430", f"\u043c\u043e\u0441 {ch}"]
+    assert len(corpus) > 10_000, len(corpus)
+    wrong = [ascii(s) for s in corpus if (lookalike_reason(s) is None) != (not looks_confusable_with_latin(s))]
+    assert not wrong, wrong[:20]
+
+
+def _metadata(**fields: str) -> dict:
+    raw, txid = _build_reveal_tx(GlyphMetadata(protocol=[GlyphProtocol.NFT], **fields))
+    return _classify_raw_tx(txid, raw)["metadata"]
+
+
+def test_the_inspect_path_gives_an_honest_cyrillic_name_the_alphabet_reason() -> None:
+    warnings = _metadata(name="\u043c\u043e\u0441\u043a\u0432\u0430").get("display_warnings", {})
+    assert warnings == {"name": ALPHABET_REASON}, warnings
+
+
+def test_the_inspect_path_gives_a_mixed_script_name_the_mimicry_reason() -> None:
+    warnings = _metadata(name="cas\u0456no", ticker="\u0412\u0422\u0421").get("display_warnings", {})
+    assert warnings == {"name": MIMICRY_REASON, "ticker": MIMICRY_REASON}, warnings
+
+
+def test_the_cli_still_prints_a_warning_for_the_alphabet_reason() -> None:
+    metadata = _metadata(name="\u043c\u043e\u0441\u043a\u0432\u0430")
+    text = _render_txid_human(
+        {
+            "txid": "aa" * 32,
+            "version": 2,
+            "locktime": 0,
+            "byte_length": 300,
+            "input_count": 1,
+            "output_count": 1,
+            "inputs": [],
+            "outputs": [],
+            "metadata": metadata,
+        }
+    )
+    assert "*** WARNING: name contains letters of a non-Latin alphabet" in text, text
+    assert text.index("WARNING") < text.index("name:"), "the warning must precede the name"

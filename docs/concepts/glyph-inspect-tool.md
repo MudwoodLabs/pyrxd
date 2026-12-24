@@ -914,6 +914,17 @@ code rather than assumed:
    every legitimate Japanese token is the false positive that trains a
    reader to ignore the real one.
 
+   A word in Cyrillic, Greek, Hebrew or Arabic is still flagged, because
+   the check judges each letter on its own and many of those letters have
+   Latin look-alikes. The warning says which kind of flag it is
+   (`lookalike_reason`): mixed scripts in a word, styled or reordered
+   text, or a word made only of Latin look-alikes ("ВТС") is reported as
+   mimicry; a word in one non-Latin alphabet ("москва") gets a softer
+   reason that still says to identify the token by its txid, because some
+   spoofs read that way too. Loosening the check so honest names are not
+   flagged at all was tried and dropped (#727): every looser rule let some
+   spoof through with no warning.
+
    This paragraph described the check as live while
    `looks_confusable_with_latin` had **no production caller** — a
    definition, a façade re-export and its tests. The CLI ran no
