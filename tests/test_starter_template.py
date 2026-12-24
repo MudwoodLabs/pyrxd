@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import tomllib
 import yaml
 from click.testing import CliRunner
 
@@ -26,11 +27,6 @@ from pyrxd.starter import (
     render_project,
     write_project,
 )
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # pragma: no cover - 3.10 only
-    import tomli as tomllib
 
 _REPO = Path(__file__).resolve().parent.parent
 _TOKEN_RE = re.compile(r"__[A-Z][A-Z_]*__")
