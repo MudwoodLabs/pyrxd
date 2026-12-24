@@ -460,11 +460,19 @@ def test_when_the_fallback_replies_with_an_error_both_are_reported(monkeypatch, 
 def test_the_proof_goes_to_a_fallback_whose_url_is_changed_by_sanitising(monkeypatch, tmp_path) -> None:
     odd = "wss://odd\u00ad.radiant4people.com/"
     _checkpoint(monkeypatch, MARK, MARK.tip)
-    net = Net(monkeypatch, up={odd: _mark_answers()}, down={FIRST: "tls"})
+    # FIRST gives no reply to the anchor lookup, and would REPLY to the proof with an error,
+    # which is not failed over: asking it for the proof would leave the block NOT VERIFIED.
+    first = _mark_answers(
+        **{
+            "blockchain.headers.subscribe": _lost(),
+            "blockchain.transaction.get_merkle": _rpc_error(-32603, "internal error"),
+        }
+    )
+    net = Net(monkeypatch, up={FIRST: first, odd: _mark_answers()}, down={})
     r = _verify(tmp_path, config=_servers_config(FIRST, odd))
     assert r.exit_code == 0, r.output
     assert json.loads(r.output)["mark_anchor"]["block_verification"]["state"] == "VERIFIED"
-    assert "blockchain.transaction.get_merkle" not in net.asked(FIRST), "the proof was asked of the dead server"
+    assert "blockchain.transaction.get_merkle" not in net.asked(FIRST)
 
 
 # ── which URLs may be a fallback ────────────────────────────────────────────────────────────
