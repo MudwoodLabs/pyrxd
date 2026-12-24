@@ -673,6 +673,23 @@ async def test_a_maker_claim_keeps_the_lock_rules_decision_over_the_too_late_pag
     assert "revealed p" in d.reason or d.intent is Intent.PAGE_CLAIM, d.reason
 
 
+@pytest.mark.parametrize("depth", [0, 1, 2])
+async def test_decide_keeps_the_lock_rules_decision_on_a_claim_even_with_a_quorum_covenant_depth(tmp_path, depth):
+    """The observer reads no quorum depth once a spend is seen (above); decide() must not page the too-late
+    advice over a claim either, should an observer hand it one (re-review of #1058, N1)."""
+    w = _quorum_tower(tmp_path, depth=max(depth, 1))
+    w.chain.submit(w.chain.claim_tx())
+    if depth == 0:
+        w.chain.at_depth(0)
+    vouched = _first_paging_depth(depth) + 2
+    _age_to(w, vouched)
+    obs = dataclasses.replace(await w.observe(), btc_unrecorded_fund_covenant_confs=Confirmations(vouched))
+    assert obs.maker_has_claimed_btc is True
+    d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
+    assert d.situation != SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert "double-spend" not in (d.recommended_action or ""), d.recommended_action
+
+
 async def test_a_fund_a_quorum_sees_engaged_still_pages_critical_once_too_late(tmp_path):
     """At the grace depth a quorum sees the fund engaged, and the lock rules alone give the resume WARN.
     Once its refund can no longer be buried before t_rxd less the window it pages CRITICAL, with the
