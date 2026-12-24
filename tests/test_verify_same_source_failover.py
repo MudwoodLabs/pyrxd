@@ -26,7 +26,8 @@ from pyrxd.cli.main import cli
 from pyrxd.keys import PrivateKey
 from pyrxd.network import electrumx
 from pyrxd.network.electrumx import ElectrumXClient, _rpc_error
-from pyrxd.network.registry import default_endpoints
+from pyrxd.network.redaction import redacted_url
+from pyrxd.network.registry import SHIPPED_ENDPOINTS
 from tests.test_hashmark_verify_one_record import (
     NAME,
     TIP,
@@ -38,15 +39,15 @@ from tests.test_hashmark_verify_one_record import (
 from tests.test_hashmark_verify_one_record import _Server as _MarkServer
 from tests.test_verify_cli_block_verification import REFERENCE, Chain, _checkpoint, _server
 
-SHIPPED = tuple(e.url for e in default_endpoints("mainnet"))
+SHIPPED = tuple(e.url for e in SHIPPED_ENDPOINTS["mainnet"])
 FIRST, OTHER_OPERATOR, SECOND = SHIPPED
 MARK = Chain(REFERENCE)
 
 
 def test_the_shipped_shape_these_tests_stand_on() -> None:
     """Non-vacuity: the first and third defaults are one operator, the second is another."""
-    first, other, second = default_endpoints("mainnet")
-    assert first.source == second.source != other.source
+    first, other, second = SHIPPED_ENDPOINTS["mainnet"]
+    assert first.operator == second.operator != other.operator
 
 
 # ── the transport ───────────────────────────────────────────────────────────────────────────
@@ -67,10 +68,7 @@ class _DroppingSocket:
     async def close(self) -> None:
         return None
 
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
+    async def recv(self):
         await self.sent.wait()
         raise OSError("connection reset by peer")
 
@@ -161,11 +159,11 @@ def test_verify_asks_the_same_operators_next_server(monkeypatch, tmp_path, how: 
     r = _verify(tmp_path)
     assert r.exit_code == 0, r.output
     anchor = json.loads(r.output)["mark_anchor"]
-    assert anchor["source"] == SECOND, "the label must name the server that answered"
+    assert anchor["source"] == redacted_url(SECOND), "the label must name the server that answered"
     assert anchor["height"] == MARK.height
     # The block proof is asked of the server that answered too, not of the dead one.
     assert anchor["block_verification"]["state"] == "VERIFIED", anchor["block_verification"]["reason"]
-    assert anchor["block_verification"]["source"] == SECOND
+    assert anchor["block_verification"]["source"] == redacted_url(SECOND)
     assert "blockchain.headers.subscribe" in net.asked(FIRST), "the first server is still tried first"
     assert "blockchain.headers.subscribe" not in net.asked(OTHER_OPERATOR)
 
@@ -195,7 +193,7 @@ def test_another_operators_server_is_never_the_fallback(monkeypatch, tmp_path) -
     r = _verify(tmp_path, config=_servers_config(FIRST, OTHER_OPERATOR), json_out=False)
     assert r.exit_code == 2, r.output
     assert "could not establish which block the mark is in" in r.output
-    assert FIRST in r.output
+    assert redacted_url(FIRST) in r.output
     assert "blockchain.headers.subscribe" not in net.asked(OTHER_OPERATOR)
 
 
@@ -203,7 +201,7 @@ def test_when_every_server_of_the_operator_is_down_each_is_named(monkeypatch, tm
     net = Net(monkeypatch, up={OTHER_OPERATOR: _mark_answers()}, down={FIRST: "tls", SECOND: "tls"})
     r = _verify(tmp_path, json_out=False)
     assert r.exit_code == 2, r.output
-    assert FIRST in r.output and SECOND in r.output, r.output
+    assert redacted_url(FIRST) in r.output and redacted_url(SECOND) in r.output, r.output
     assert "blockchain.headers.subscribe" not in net.asked(OTHER_OPERATOR)
 
 
@@ -273,8 +271,9 @@ def test_wave_name_uses_the_first_operators_second_server(monkeypatch, tmp_path)
     assert r.exit_code == 0, r.output
     nam = _name_at_mark(r.output)
     assert nam["form"] == 2, nam
-    assert nam["chain"]["discovery_source"] == SECOND and nam["chain"]["tip_source"] == OTHER_OPERATOR
-    assert sorted(nam["heights"]["agreed_by"]) == sorted([SECOND, OTHER_OPERATOR])
+    assert nam["chain"]["discovery_source"] == redacted_url(SECOND)
+    assert nam["chain"]["tip_source"] == redacted_url(OTHER_OPERATOR)
+    assert sorted(nam["heights"]["agreed_by"]) == sorted(map(redacted_url, [SECOND, OTHER_OPERATOR]))
 
 
 def test_wave_name_does_the_same_for_the_second_side(monkeypatch, tmp_path) -> None:
@@ -284,7 +283,7 @@ def test_wave_name_does_the_same_for_the_second_side(monkeypatch, tmp_path) -> N
     r = run(_servers_config(a, b1, b2))
     assert r.exit_code == 0, r.output
     nam = _name_at_mark(r.output)
-    assert nam["chain"]["discovery_source"] == a and nam["chain"]["tip_source"] == b2
+    assert nam["chain"]["discovery_source"] == redacted_url(a) and nam["chain"]["tip_source"] == redacted_url(b2)
 
 
 def test_wave_name_does_not_replace_a_server_that_answered(monkeypatch, tmp_path) -> None:
@@ -301,7 +300,7 @@ def test_wave_name_never_takes_the_other_operator_for_the_first_side(monkeypatch
     Net(monkeypatch, up={OTHER_OPERATOR: answers()}, down={FIRST: "tls", SECOND: "tls"})
     r = run()
     assert r.exit_code != 0, r.output
-    assert FIRST in r.output and SECOND in r.output
+    assert redacted_url(FIRST) in r.output and redacted_url(SECOND) in r.output
 
 
 # ── setup ───────────────────────────────────────────────────────────────────────────────────
@@ -324,10 +323,10 @@ def test_setup_reports_the_server_that_answered(monkeypatch, tmp_path) -> None:
     assert r.exit_code == 0, r.output
     payload = json.loads(r.output[r.output.find("{") :])
     assert payload["electrumx_reachable"] is True
-    assert payload["electrumx_url"] == FIRST
-    assert payload["electrumx_answered_url"] == OTHER_OPERATOR, "the configured order"
+    assert payload["electrumx_url"] == redacted_url(FIRST)
+    assert payload["electrumx_answered_url"] == redacted_url(OTHER_OPERATOR), "the configured order"
     human = _setup(monkeypatch, tmp_path).output
-    assert f"electrumx: {OTHER_OPERATOR} reachable" in human
+    assert f"electrumx: {redacted_url(OTHER_OPERATOR)} reachable" in human
     assert "ElectrumX not reachable" not in human
 
 
@@ -337,4 +336,4 @@ def test_setup_with_every_server_down_says_so(monkeypatch, tmp_path) -> None:
     payload = json.loads(r.output[r.output.find("{") :])
     assert payload["electrumx_reachable"] is False and payload["electrumx_answered_url"] == ""
     human = _setup(monkeypatch, tmp_path).output
-    assert "NOT reachable" in human and all(u in human for u in SHIPPED), human
+    assert "NOT reachable" in human and all(redacted_url(u) in human for u in SHIPPED), human
