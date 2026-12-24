@@ -6,8 +6,10 @@ check cannot drift apart: an empty parse, or a listed path that no longer exists
 
 Computed tier: 2 if a changed file is under a Tier 2 path; else 1 if a `src/` file changed; else 0.
 The body needs `Review tier: <0|1|2>` (value >= computed) and, for tier 2, `Mythos: <text>`.
+The one exception: a PR authored by `dependabot[bot]` whose computed tier is 0 passes without a
+`Review tier:` line.
 
-Usage: review_tier.py [CHANGED_FILES|-]   (env PR_BODY)
+Usage: review_tier.py [CHANGED_FILES|-]   (env PR_BODY, PR_AUTHOR)
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from _common import ROOT, env_text, finish, guarded, is_placeholder, read_lines
 
 NAME = "REVIEW-TIER"
 PROFILE = Path(".claude") / "defensive-profile.md"
+DEPENDABOT = "dependabot[bot]"
 _REPO_PREFIXES = ("tests/", "conformance/", "docs/")
 _BACKTICKED = re.compile(r"`([^`]+)`")
 _PAREN = re.compile(r"\(([^()]*)\)")
@@ -99,7 +102,7 @@ def declared(body: str) -> tuple[int | None, str | None]:
     return (int(tier.group(1)) if tier else None), myth_text
 
 
-def check(changed: list[str], body: str, root: Path) -> int:
+def check(changed: list[str], body: str, author: str, root: Path) -> int:
     profile = root / PROFILE
     if not profile.is_file():
         return finish(NAME, False, f"{PROFILE} not found")
@@ -116,6 +119,9 @@ def check(changed: list[str], body: str, root: Path) -> int:
     for p in matched:
         print(f"  matched Tier 2 path: {p}")
     value, mythos = declared(body)
+    if value is None and tier == 0 and author == DEPENDABOT:
+        print(f"exempt: author is {DEPENDABOT} and computed tier is {tier}; no `Review tier:` line needed")
+        return finish(NAME, True)
     if value is None:
         return finish(NAME, False, f"computed tier {tier}; the PR body has no `Review tier: <0|1|2>` line")
     if value < tier:
@@ -130,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("changed", nargs="?", help="file listing changed paths, one per line (default: stdin)")
     ap.add_argument("--root", type=Path, default=ROOT)
     args = ap.parse_args(argv)
-    return guarded(NAME, lambda: check(read_lines(args.changed), env_text("PR_BODY"), args.root))
+    return guarded(NAME, lambda: check(read_lines(args.changed), env_text("PR_BODY"), env_text("PR_AUTHOR"), args.root))
 
 
 if __name__ == "__main__":

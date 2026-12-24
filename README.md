@@ -3,7 +3,7 @@
 Python SDK for the [Radiant (RXD) blockchain](https://radiantcore.org/).
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://github.com/MudwoodLabs/pyrxd/blob/main/LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Docs](https://github.com/MudwoodLabs/pyrxd/actions/workflows/docs.yml/badge.svg)](https://mudwoodlabs.github.io/pyrxd/)
 
 A typed, async-first SDK for building on Radiant — a UTXO chain with Bitcoin-style
@@ -115,7 +115,7 @@ pyrxd version. Downgrading is unsupported once 0.3.0 has written a
 pip install pyrxd
 ```
 
-Requires Python 3.10 or newer.
+Requires Python 3.11 or newer.
 
 ## Quick start
 
@@ -132,7 +132,7 @@ async def main():
     print(f"address: {addr}")
 
     sh = script_hash_for_address(addr)
-    async with ElectrumXClient(["wss://electrumx.radiant4people.com:50022/"]) as client:
+    async with ElectrumXClient(["wss://electrumx2.radiant4people.com:50022/"]) as client:
         confirmed, unconfirmed = await client.get_balance(sh)
         print(f"balance: {confirmed:,} photons confirmed, {unconfirmed:,} unconfirmed")
 

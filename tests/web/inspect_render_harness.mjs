@@ -263,8 +263,9 @@ function main() {
   const bigintKey = keyAt >= 0 ? args.splice(keyAt, 2)[1] : null;
   if (keyAt >= 0 && !bigintKey) throw new Error("--bigint-key needs a key");
   const payloadPath = args[0];
+  // Buffer, then decode: nodejs/node#66341 (issue #1009).
   const raw = !payloadPath || payloadPath === "-"
-    ? readFileSync(0, "utf8")
+    ? readFileSync(0).toString("utf8")
     : readFileSync(payloadPath, "utf8");
   const cases = bigintKey ? JSON.parse(raw, bigintReviver(bigintKey)) : JSON.parse(raw);
   const renderer = loadRenderer();

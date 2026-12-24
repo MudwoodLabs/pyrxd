@@ -66,11 +66,11 @@ optional.
   [`glyph-miner`](https://github.com/RadiantBlockchain-Community/glyph-miner)
   C binary — only if you want more throughput than the bundled parallel
   miner gives you.
-- **An ElectrumX endpoint.** The default,
-  `wss://electrumx.radiant4people.com:50022/`, works without
-  configuration. Override with the `PYRXD_ELECTRUMX` env var or
-  `--electrumx` if you run your own node (the example script reads
-  `ELECTRUMX_URL` instead).
+- **An ElectrumX endpoint.**
+  `wss://electrumx2.radiant4people.com:50022/` works for mainnet. For
+  `pyrxd` commands, set the `PYRXD_ELECTRUMX` env var to it or pass
+  `--electrumx`. The example script reads `ELECTRUMX_URL` instead and
+  defaults to this server.
 
 ---
 
@@ -99,7 +99,7 @@ from pyrxd.network.electrumx import ElectrumXClient
 from pyrxd.security.types import Txid
 
 GLYPH_COMMIT_TXID = "a443d9df469692306f7a2566536b19ed7909d8bf264f5a01f5a9b171c7c3878b"
-ELECTRUMX_URL = "wss://electrumx.radiant4people.com:50022/"
+ELECTRUMX_URL = "wss://electrumx2.radiant4people.com:50022/"
 
 async def list_glyph_contracts() -> None:
     token_ref = GlyphRef(txid=Txid(GLYPH_COMMIT_TXID), vout=0)
@@ -163,7 +163,7 @@ from pyrxd.glyph.dmint import find_dmint_funding_utxo
 from pyrxd.network.electrumx import ElectrumXClient
 from pyrxd.keys import PrivateKey
 
-ELECTRUMX_URL = "wss://electrumx.radiant4people.com:50022/"
+ELECTRUMX_URL = "wss://electrumx2.radiant4people.com:50022/"
 
 miner_key = PrivateKey("<your WIF>")
 miner_address = miner_key.public_key().address()
