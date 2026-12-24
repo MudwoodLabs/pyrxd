@@ -25,6 +25,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import time
 
 import pytest
 
@@ -36,6 +37,7 @@ from pyrxd.gravity.watch.alerts import _ACK_LINE_RE, DedupAlerter, Severity
 from pyrxd.gravity.watch.decide import (
     SITUATION_BTC_REFUND_DUE,
     SITUATION_CLAIM_RACE,
+    SITUATION_CLAIM_RACE_UNASSESSABLE,
     SITUATION_UNRECORDED_FUND_PREFIX,
     SITUATION_UNRECORDED_FUND_STOPPED,
     SITUATION_UNRECORDED_FUND_TOO_LATE,
@@ -49,7 +51,7 @@ from pyrxd.gravity.watch.decide import (
 )
 from pyrxd.gravity.watch.executor import ExecOutcome, PresignedRefund, RefundExecutor
 from pyrxd.gravity.watch.quorum import ChainObserver
-from pyrxd.gravity.watch.reconciler import Reconciler
+from pyrxd.gravity.watch.reconciler import SITUATION_RECONCILE_ERROR, Reconciler, reconcile_error_repage_s
 from pyrxd.gravity.watch.unrecorded_fund import (
     DEFAULT_UNRECORDED_FUND_GRACE_BLOCKS,
     is_unrecorded_btc_fund,
@@ -226,7 +228,7 @@ class _Tower:
         """What a runner still alive (or ``resume_interrupted_fund``) does once the fund confirms."""
         self.write(self.record().with_counter_lock(self.chain.locator).with_state(SwapState.BTC_LOCKED))
 
-    def reconciler(self, *, executor=None) -> Reconciler:
+    def reconciler(self, *, executor=None, clock=time.monotonic) -> Reconciler:
         return Reconciler(
             store=self.store,
             observer=self.observer,
@@ -234,6 +236,7 @@ class _Tower:
             policy=_policy(),
             safety_window_blocks=6,
             executor=executor,
+            clock=clock,
         )
 
     async def observe(self) -> Observations:
@@ -1145,6 +1148,80 @@ async def test_a_spender_no_source_knows_does_not_turn_the_too_late_page_into_an
     assert not d.situation.startswith("reconcile_error"), d.reason
     assert d.situation.endswith(SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX), (d.situation, d.reason)
     assert (d.recommended_action or "").startswith("First check the spender"), d.recommended_action
+
+
+def _names_an_unknown_spender(w: _Tower, liar: int) -> None:
+    """Outspend source *liar* names a txid no source knows; the others read the chain."""
+    fns = [_outspend(s) for s in w.sources]
+    unknown = os.urandom(32).hex()
+
+    async def names_it(_txid, _vout):
+        return True, unknown
+
+    fns[liar] = names_it
+    w.build_observer(fns)
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_an_ack_of_an_unassessable_claim_page_holds_for_one_repage_bound(tmp_path, liar):
+    """The fund is confirmed and one source names a spender no source knows. An ACK of the unassessable
+    claim page holds inside one repage bound; past it the page goes out again under a new situation
+    (final re-review of #1058, 1)."""
+    w = _quorum_tower(tmp_path, depth=1)
+    _names_an_unknown_spender(w, liar)
+    now = [1000.0]
+    rec = w.reconciler(clock=lambda: now[0])
+    bound = reconcile_error_repage_s(_policy(), 6)
+    (first,) = await rec.tick()
+    d = first.decision
+    unassessable = SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE_UNASSESSABLE
+    assert d.situation.startswith(unassessable), (d.situation, d.reason)
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
+    assert w.alerter.ack(SWAP, f"{d.intent.value}:{d.situation}") is True
+
+    now[0] += bound - 1.0  # inside the bound: the ACK holds
+    await rec.tick()
+    assert len(w.channel.sent) == 1 and w.alerter.unacked_critical_count() == 0
+
+    now[0] += 2.0  # past the bound: the same lie pages again
+    (later,) = await rec.tick()
+    assert later.decision.situation.startswith(unassessable), later.decision.situation
+    assert later.decision.situation != d.situation, later.decision.situation
+    assert len(w.channel.sent) == 2 and w.channel.sent[-1].severity is Severity.CRITICAL
+    assert w.alerter.unacked_critical_count() == 1
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_the_too_late_step_on_an_unassessable_claim_carries_the_too_late_deadline(tmp_path, liar):
+    """The unassessable claim page has no deadline of its own. With the too-late step it carries the one
+    the same tower's too-late page has with no liar (final re-review of #1058, 2)."""
+    w = _quorum_tower(tmp_path, depth=0)
+    _age_to(w, _first_paging_depth(0) + 2)
+    honest = await w.decide()
+    assert honest.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, honest.reason
+    assert honest.deadline_rxd_height is not None
+    _names_an_unknown_spender(w, liar)
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert d.situation.startswith(SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE_UNASSESSABLE), d.situation
+    assert d.situation.endswith(SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX), d.situation
+    assert d.deadline_rxd_height == honest.deadline_rxd_height, (d.deadline_rxd_height, d.reason)
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_an_unknown_spender_of_a_recorded_lock_is_still_a_reconcile_error(tmp_path, liar):
+    """With the lock on the record (BTC_LOCKED), a claim depth no quorum can read still raises into the
+    reconcile error page: only an unrecorded fund tolerates it. Honest twin, the unrecorded fund:
+    ``test_a_spender_no_source_knows_does_not_turn_the_too_late_page_into_an_error``
+    (final re-review of #1058, 4)."""
+    w = _quorum_tower(tmp_path, depth=1)
+    w.record_the_lock()
+    assert w.record().state is SwapState.BTC_LOCKED and w.record().btc_locator is not None
+    _names_an_unknown_spender(w, liar)
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert d.situation.startswith(SITUATION_RECONCILE_ERROR), (d.situation, d.reason)
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
 
 
 @pytest.mark.parametrize("fund_depth", [1, 2, G, T_BTC_BLOCKS - 1])
