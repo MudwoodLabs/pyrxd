@@ -5536,7 +5536,10 @@ class SwapCoordinator:
         Refused, with nothing recorded, when the record holds:
 
         * a BTC funding transaction (``pending_btc_funding_tx``): it is written before the broadcast,
-          so it may have been sent;
+          so it may have been sent. Accepted only when it can never confirm: one of its inputs is spent,
+          buried ``btc_claim_reorg_depth`` deep, by another transaction that does not pay the HTLC, as
+          a quorum of the leg's sources reads it (#983; one source only on regtest or testnet). Not
+          seen by this read: BTC sent to the HTLC by a transaction with other inputs;
         * a native ETH contract (``pending_counter_contract`` with no token): its deploy carries the
           value, and its address is written before that broadcast;
         * a token contract that a push was signed for (``pending_push_nonce``), that holds tokens,
@@ -5580,10 +5583,7 @@ class SwapCoordinator:
         if self.config.role is SwapRole.MAKER:
             raise ValidationError("abandon_unfunded is the taker's step; refused for a MAKER-role coordinator")
         if self.record.pending_btc_funding_tx is not None:
-            raise ValidationError(
-                "this record holds a BTC funding transaction, written before its broadcast, so it may have been "
-                "sent: resume the fund (taker_funds_btc), then refund the HTLC after its timeout. Nothing was recorded."
-            )
+            await self._require_the_btc_funding_can_never_confirm()  # NetworkError / ValidationError: nothing recorded
         if self.record.terms.counter_chain == "btc" and not confirm_btc_htlc_empty:
             self._refuse_a_btc_record_that_may_predate_its_funding_record()
         contract = self.record.pending_counter_contract
@@ -5645,6 +5645,43 @@ class SwapCoordinator:
             raise
         logger.warning("swap abandoned unfunded from negotiated; the hashlock stays reserved")
         return self.record
+
+    async def _require_the_btc_funding_can_never_confirm(self) -> None:
+        """Refuse unless the record's BTC funding transaction can never confirm (#983).
+
+        The bytes are written before their broadcast, so they may have been sent; a record holding
+        them ends here only when one of their inputs is spent, buried at the BTC reorg depth
+        (``btc_claim_reorg_depth``), by another transaction that does not pay the HTLC, as a quorum
+        of the leg's sources reads it (:func:`pyrxd.btc_wallet.disposition.read_btc_funding_conflict`).
+        One source decides only on a network that carries no value (regtest, testnet)."""
+        from pyrxd.btc_wallet.disposition import read_btc_funding_conflict
+        from pyrxd.btc_wallet.htlc_leg import htlc_for_terms, recorded_htlc_funding_tx
+
+        refused = "this record holds a BTC funding transaction, written before its broadcast, so it may have been sent"
+        advice = "resume the fund (taker_funds_btc), then refund the HTLC after its timeout. Nothing was recorded."
+        leg = self.counter_leg
+        network = getattr(leg, "network", None)
+        reader = getattr(leg, "funding_reader", None)
+        if not isinstance(network, str) or reader is None:
+            raise ValidationError(f"{refused}, and this BTC leg cannot read its inputs: {advice}")
+        terms = self.record.terms
+        htlc = htlc_for_terms(terms, network=network)
+        raw = recorded_htlc_funding_tx(terms, htlc, str(self.record.pending_btc_funding_tx))
+        panel = getattr(reader, "panel", None)
+        readers, quorum = panel() if callable(panel) else ((reader,), 1)
+        policy = self.config.margin_policy
+        burial = max(1, _reserve_to_blocks(policy.btc_claim_reorg_depth, policy.block_interval_s))
+        conflict = await read_btc_funding_conflict(
+            readers, raw, htlc_scriptpubkey=htlc.scriptpubkey, burial_blocks=burial, quorum=quorum
+        )
+        if not conflict.proven:
+            raise ValidationError(f"{refused}: {conflict.reason}. If it may still confirm, {advice}")
+        if conflict.single_source and network not in ("bcrt", "tb"):
+            raise NetworkError(
+                f"{conflict.reason}, but on one source, on a network that carries value: read it from more than "
+                "one. Nothing was recorded."
+            )
+        logger.warning("BTC funding %s can never confirm: %s", conflict.funding_txid, conflict.reason)
 
     def _refuse_a_btc_record_that_may_predate_its_funding_record(self) -> None:
         """Refuse a BTC record that may have been written by pyrxd 0.26.x or earlier (#850 PR 8).

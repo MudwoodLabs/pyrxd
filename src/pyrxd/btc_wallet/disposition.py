@@ -72,9 +72,11 @@ __all__ = [
     "BtcCounterDisposition",
     "BtcDispositionEvidence",
     "BtcDispositionKind",
+    "BtcFundingConflict",
     "BtcSpender",
     "SpendPath",
     "read_btc_counter_disposition",
+    "read_btc_funding_conflict",
     "spend_path_of",
     "spend_signature_verifies",
 ]
@@ -599,3 +601,189 @@ async def read_btc_counter_disposition(
         f"tx {refund.txid} refunds the outpoint and is not yet buried ({refund.depth_said(burial_blocks)})",
         **common,
     )
+
+
+# --------------------------------------------------------------------------- a funding that can never confirm
+
+
+@dataclass(frozen=True)
+class BtcFundingConflict:
+    """Whether a signed BTC funding transaction can never confirm (#983), and why.
+
+    ``proven`` only when one of its inputs is spent by another transaction that the read buried
+    (see :func:`read_btc_funding_conflict`). ``False`` is "not shown", never "it will confirm"."""
+
+    proven: bool
+    reason: str
+    funding_txid: str
+    #: The conflicting spender, its depth and block, and the input it spends (``txid:vout``), when proven.
+    conflicting_txid: str | None = None
+    conflicting_input: str | None = None
+    confirmations: int | None = None
+    block: tuple[int, str] | None = None
+    sources: tuple[str, ...] = ()
+    failed: tuple[tuple[str, str], ...] = ()
+    single_source: bool = False
+
+
+def _outpoint_of(prevout: bytes) -> tuple[str, int]:
+    return prevout[:32][::-1].hex(), int.from_bytes(prevout[32:36], "little")
+
+
+async def read_btc_funding_conflict(
+    readers: Sequence[Any],
+    funding_raw: bytes,
+    *,
+    htlc_scriptpubkey: bytes,
+    burial_blocks: int,
+    quorum: int,
+) -> BtcFundingConflict:
+    """Whether *funding_raw* can never confirm: one of its inputs is spent, buried, by a transaction
+    that is not it and does not pay the HTLC (#983). Read only; never raises for an unreadable chain.
+
+    The readers are the ones :func:`read_btc_counter_disposition` takes (``outpoint_spender``,
+    ``confirmations``, ``tx_block``), counted one per source. Absence is not evidence: a source that
+    cannot find the funding transaction says nothing, since it may sit in a mempool no source reads.
+    So the proof is a conflicting spend, and it needs all of:
+
+    * no source reports the funding transaction at a depth of 1 or more, and no source names it as
+      the spender of its own input (it is then mined or in that source's mempool);
+    * no source holds that input unspent (the funding can then still confirm), and no source names
+      another transaction as its spender: one spender, named by ``max(quorum, n // 2 + 1)`` of the
+      ``n`` sources (the depth rule of :func:`read_btc_counter_disposition`), so one source cannot
+      nominate a decoy alone;
+    * the spender is a transaction whose bytes hash to the txid it was served under, spends that
+      input, and has no output paying *htlc_scriptpubkey*: a replacement that pays the HTLC funds
+      it, so the swap is funded by another transaction;
+    * its depth, vouched for by that many sources, is at least *burial_blocks*, and every source
+      that places it in a block places it in the same block.
+
+    One input proven is enough: a transaction confirms with all of its inputs or not at all.
+
+    Not covered (the caller's to say): BTC that reached the HTLC by a transaction spending other
+    inputs, which this read cannot see without scanning the HTLC address."""
+    readers = list(readers)
+    if not readers:
+        raise ValidationError("read_btc_funding_conflict needs at least one reader")
+    if len(readers) > 1:
+        require_distinct_sources(readers, what="read_btc_funding_conflict")
+    if isinstance(quorum, bool) or not isinstance(quorum, int) or not 1 <= quorum <= len(readers):
+        raise ValidationError(f"quorum must be an int in 1..{len(readers)}, not {quorum!r}")
+    if isinstance(burial_blocks, bool) or not isinstance(burial_blocks, int) or burial_blocks < 1:
+        raise ValidationError("burial_blocks must be a positive int")
+    raw = bytes(funding_raw)
+    funding_txid = t.btc_txid_from_raw(raw)
+    prevouts = t.btc_input_outpoints_from_raw(raw)
+    htlc_spk = bytes(htlc_scriptpubkey)
+    keys = tuple(_key(r) for r in readers)
+    single = len(readers) == 1 or quorum < 2
+    vouch = max(quorum, len(readers) // 2 + 1)
+    failed: dict[str, str] = {}
+
+    def answer(proven: bool, reason: str, **kw: Any) -> BtcFundingConflict:
+        return BtcFundingConflict(
+            proven=proven,
+            reason=reason,
+            funding_txid=funding_txid,
+            sources=keys,
+            failed=tuple(failed.items()),
+            single_source=single,
+            **kw,
+        )
+
+    # The funding transaction itself: any source that holds it mined ends the question.
+    for key, result in zip(keys, await _settle(readers, "confirmations", funding_txid), strict=True):
+        depth = None if isinstance(result, BaseException) else _depth_or_none(result)
+        if depth is not None and depth >= 1:
+            return answer(False, f"{key} reports the funding transaction {funding_txid} {depth} deep")
+
+    reasons: list[str] = []
+    for prevout in prevouts:
+        txid, vout = _outpoint_of(prevout)
+        where = f"{txid}:{vout}"
+        named: dict[str, list[str]] = {}
+        unspent: list[str] = []
+        for key, result in zip(keys, await _settle(readers, "outpoint_spender", txid, vout), strict=True):
+            if isinstance(result, BaseException):
+                failed[f"{key} {where}"] = _short(result)
+                continue
+            if result is None:
+                unspent.append(key)
+                continue
+            if not isinstance(result, (bytes, bytearray)) or not result:
+                failed[f"{key} {where}"] = (
+                    f"served a spender that is not raw transaction bytes ({type(result).__name__})"
+                )
+                continue
+            spender = bytes(result)
+            try:
+                spender_txid = t.btc_txid_from_raw(spender)
+                spends = prevout in t.btc_input_outpoints_from_raw(spender)
+                outputs = t.btc_spend_fields_from_raw(spender).outputs
+            except ValidationError as exc:
+                failed[f"{key} {where}"] = f"served a spender that does not parse ({exc})"
+                continue
+            if not spends:
+                failed[f"{key} {where}"] = f"served tx {spender_txid} as the spender, but it does not spend {where}"
+                continue
+            if spender_txid == funding_txid:
+                return answer(
+                    False,
+                    f"{key} names the funding transaction {funding_txid} as the spender of its input {where}: "
+                    "it is mined or in that source's mempool",
+                )
+            if any(spk == htlc_spk for _value, spk in outputs):
+                return answer(
+                    False,
+                    f"{key} names tx {spender_txid} as the spender of the funding input {where}, and it pays the "
+                    "HTLC: the swap is funded by that transaction, not by none",
+                )
+            named.setdefault(spender_txid, []).append(key)
+        if unspent:
+            return answer(
+                False,
+                f"{', '.join(unspent)} hold(s) the funding input {where} unspent, so the funding transaction "
+                "can still confirm",
+            )
+        if len(named) != 1:
+            reasons.append(
+                f"{where}: "
+                + (
+                    "no source names a spender that passes the checks"
+                    if not named
+                    else f"sources name {len(named)} different spenders ({', '.join(sorted(named))})"
+                )
+            )
+            continue
+        ((other, by),) = named.items()
+        if len(set(by)) < vouch:
+            reasons.append(f"{where}: tx {other} is named by {len(set(by))} source(s), and a proof needs {vouch}")
+            continue
+        depths = await _settle(readers, "confirmations", other)
+        blocks = await _settle(readers, "tx_block", other)
+        good = [d for x in depths if not isinstance(x, BaseException) and (d := _depth_or_none(x)) is not None]
+        confirmations = depth_vouched_by_quorum(good, vouch) if len(good) >= vouch else None
+        placed = [_block_or_none(b) for b in blocks if not isinstance(b, BaseException)]
+        in_blocks = {b for b in placed if isinstance(b, tuple)}
+        block = (
+            next(iter(in_blocks))
+            if len(in_blocks) == 1 and sum(isinstance(b, tuple) for b in placed) >= vouch
+            else None
+        )
+        if confirmations is None or confirmations < burial_blocks or block is None:
+            said = "unread" if confirmations is None else f"{confirmations} of {burial_blocks}"
+            reasons.append(
+                f"{where}: tx {other} spends it, depth {said}"
+                + ("" if block is not None else f", in no block {vouch} source(s) agree on")
+            )
+            continue
+        return answer(
+            True,
+            f"tx {other} spends the funding input {where} and is {confirmations} deep (burial {burial_blocks}) in "
+            f"block {block[0]}, so the funding transaction {funding_txid} can never confirm",
+            conflicting_txid=other,
+            conflicting_input=where,
+            confirmations=confirmations,
+            block=block,
+        )
+    return answer(False, "no input of the funding transaction is shown spent by another: " + "; ".join(reasons))
