@@ -35,20 +35,24 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   names both rather than pick one; a marker that names a swap whose new file is missing refuses too.
 
   **pyrxd 0.30 and earlier read only the old path.** After this version has written a swap from a
-  `--keys-out`, pyrxd 0.24 to 0.30 find the marker there and refuse ("is a list, not an object")
-  rather than act as if no record existed. 0.23 and earlier write without reading first and would
-  overwrite the marker. To run a swap on 0.30 again: if the old path is absent or holds the marker,
-  copy the swap's current `<--keys-out>.<H>.swaprec.json` there (the record format is unchanged) and
-  move the `<H>` file aside. If the old path holds another swap's record, do not copy over it: that
-  may be the other swap's only record. Copy the `<H>` file and the keys file to a new `--keys-out`
-  instead, since only one swap per `--keys-out` can run on 0.30. Never restore the `.migrated-<H>`
-  copy: it predates everything this version recorded. An abandon note is not carried either way.
+  `--keys-out`, the record sinks of pyrxd 0.24 to 0.30 refuse to load the marker there or write over
+  it ("is a list, not an object") rather than read "no record"; 0.23 and earlier write without
+  reading first and would overwrite it. That refusal protects a runner only where it reads the record
+  before acting: every runner does from 0.27 on, and before 0.27 only `eth_swap_run.py --resume`
+  does. To run a swap on 0.30 again, the old path must be absent or hold the marker: copy the swap's
+  current `<--keys-out>.<H>.swaprec.json` to `<--keys-out>.swaprec.json` (the record format is
+  unchanged) and move the `<H>` file aside. Never restore the `.migrated-<H>` copy instead: it
+  predates everything this version recorded. If the old path holds another swap's record, a swap
+  from that `--keys-out` cannot be taken back to 0.30 by copying files; finish it on this version.
+  An abandon note written after such a rollback is not carried back.
 
   An old-path file that cannot be read, or whose hashlock is not 32 bytes of hex, refuses every read
   and write of every swap run from that `--keys-out` until it is inspected, because whose record it
   is cannot be told. On a filesystem without hard links the exclusive copies are written in place
-  with `O_EXCL`: a failed write removes its file, but a crash mid-copy can leave a torn file, which
-  every read then refuses (the old path still holds the record). A watchtower whose `--records-dir`
+  with `O_EXCL`: a write that fails before its whole payload is in removes its file, but a crash
+  mid-copy can leave it torn. A torn record copy or marker is refused by every read until it is
+  inspected (a torn marker blocks every swap from that `--keys-out`); a torn abandon note or kept
+  copy is not detected. A watchtower whose `--records-dir`
   is the runner's own directory keys a swap by its file name, so it sees a moved swap under a new id
   (and no longer finds that swap's `.refund.json` and `.claim.json` sidecars under the old id), and it
   pages for the marker as an unreadable record; the documented layout (a separate records directory)

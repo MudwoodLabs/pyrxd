@@ -415,8 +415,8 @@ class JsonFileRecordSink:
     def _atomic_create(target: Path, payload: bytes, *, what: str) -> None:
         """Write *payload* to *target* only if *target* does not exist (``FileExistsError`` if it
         does), durably and mode 600: a temporary file, fsynced, then hard-linked into place. Where
-        the filesystem has no hard links, an ``O_EXCL`` create written in place instead: a failed
-        write removes it, but a crash mid-write can leave a torn file, which every read refuses. Other errors are
+        the filesystem has no hard links, an ``O_EXCL`` create written in place instead: a write
+        that fails before the whole payload is in removes it, but a crash mid-write can leave it torn. Other errors are
         ``NetworkError``, as :meth:`_atomic_replace` raises."""
         tmp = None
         try:
@@ -434,15 +434,21 @@ class JsonFileRecordSink:
                 if exc.errno not in _NO_HARD_LINKS:
                     raise
                 xfd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                whole = False
                 try:
                     with os.fdopen(xfd, "wb") as fh:
                         fh.write(payload)
                         fh.flush()
+                        whole = True
                         os.fsync(fh.fileno())
                 except BaseException:
-                    # This call created the file, so a failed write must not leave it behind, torn.
-                    with contextlib.suppress(FileNotFoundError):
-                        os.unlink(target)
+                    # This call created the file. Remove it only while it is still incomplete: once the
+                    # whole payload is in it, another writer may have read it and moved on (or replaced
+                    # it), and unlinking by path would delete that writer's work. A retry accepts an
+                    # identical file.
+                    if not whole:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(target)
                     raise
             dir_fd = os.open(str(target.parent), os.O_RDONLY)
             try:

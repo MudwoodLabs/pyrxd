@@ -386,6 +386,35 @@ def test_a_failed_write_without_hard_links_leaves_no_torn_file(tmp_path: Path, m
     assert sink.load_record().pending_push_nonce == 56
 
 
+def test_a_fallback_copy_that_failed_after_its_whole_write_is_left_for_others(tmp_path: Path, monkeypatch) -> None:
+    """Without hard links, a copy whose fsync fails after the whole payload is in: another writer may
+    already have read it and finished the move, so it is NOT unlinked (unlinking by path deleted that
+    writer's record and let its next write skip the reveal guard)."""
+    beside = tmp_path / "run.json"
+    _write_legacy(beside, _rec(H_A, state=SwapState.SECRET_REVEALED))
+    real_fsync = os.fsync
+    fsyncs: list[int] = []
+
+    def no_links(src, dst, *a, **k):
+        raise OSError(errno.EPERM, "hard links not supported")
+
+    def fsync(fd):
+        fsyncs.append(fd)
+        if len(fsyncs) == 2:  # the in-place copy's fsync, after its whole write
+            raise OSError(errno.EIO, "fsync failed")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os, "fsync", fsync)
+    sink = swap_record_sink(beside, H_A)
+    with pytest.raises(NetworkError, match="fsync failed"):
+        asyncio.run(sink(_rec(H_A, state=SwapState.NEGOTIATED)))
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    assert sink.path.exists(), "a complete copy is left in place"
+    asyncio.run(sink(_rec(H_A, state=SwapState.NEGOTIATED)))  # the retry accepts the identical file
+    assert sink.load_record().state is SwapState.SECRET_REVEALED
+
+
 def test_an_old_record_landing_just_before_the_fresh_marker_is_moved_and_merged(tmp_path: Path, monkeypatch) -> None:
     """An older pyrxd writes this swap's reveal at the old path between this write's read (nothing
     there) and its marker: the reveal is moved and kept, not ignored."""
