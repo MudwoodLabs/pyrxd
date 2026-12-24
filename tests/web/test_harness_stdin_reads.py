@@ -1,8 +1,13 @@
 """The Node harnesses read stdin as a Buffer and decode it afterwards (issue #1009).
 
-Node 24.21.0 to 24.24.0 has a heap overflow (nodejs/node#66341) in ``readFileSync``
-of fd 0 with an encoding, when a pipe delivers short reads. Reading a Buffer and
-calling ``.toString("utf8")`` on it avoids the faulty path.
+Node 24.21.0 to 24.24.0, and 26.8.0 until the fix in 26.14.0, have a heap overflow
+(nodejs/node#66341) in ``readFileSync`` of fd 0 with an encoding, when a pipe delivers
+short reads. Reading a Buffer and calling ``.toString("utf8")`` on it avoids the faulty path.
+
+The guard below matches the literal spellings ``0``, ``"/dev/stdin"`` and
+``process.stdin.fd`` as the first argument. It does not see stdin behind a variable or an
+expression, so keep stdin reads in that literal form. The runtime test can only catch a
+regression on a Node release that has the bug; on others it passes regardless.
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ from tests.web.test_verify_page import _HARNESS, _as_script_result, _payload_wit
 
 _WEB = Path(__file__).resolve().parent
 
-#: ``readFileSync(<stdin>`` however stdin is spelled.
+#: ``readFileSync(<stdin>`` with stdin spelled literally (see the module docstring for what this misses).
 _STDIN_READ = r"""\breadFileSync\s*\(\s*(?:0|["'`]/dev/stdin["'`]|process\.stdin\.fd)\s*"""
 _BUFFER_READ = re.compile(_STDIN_READ + r",?\s*\)")
 #: A second argument that is anything but an options object with no ``encoding`` key.
