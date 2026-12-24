@@ -913,6 +913,12 @@ code rather than assumed:
    like `トークン` or `中文` is not flagged — a warning that fires on
    every legitimate Japanese token is the false positive that trains a
    reader to ignore the real one.
+   Honest Cyrillic, Greek, Hebrew and Arabic names are no longer flagged
+   for their script alone: the check looks for mimicry (a word mixing scripts, a string
+   that reads wholly as Latin, styled or specialty Latin letters, bidi
+   controls), so a word such as "его", which reads as "ero", still
+   is. Known limit: a look-alike word next to an honest non-Latin
+   word across a space, such as "ВТС λ", is not flagged.
 
    This paragraph described the check as live while
    `looks_confusable_with_latin` had **no production caller** — a

@@ -30,18 +30,27 @@ applying them in a token-name context produces bizarre false positives
 (``"USDT1"`` → ``"USDTl"``, ``"mom"`` → ``"rnorn"``). Users write
 ASCII digits and letters intentionally; spoof attacks come from
 *non-ASCII* codepoints that resolve to ASCII-looking text. This
-asymmetry is critical to the false-positive policy:
+asymmetry is critical to the false-positive policy.
 
-* Pure-Latin / Latin-Extended (``é``, ``ñ``, ``ü``) input: never
-  flagged.
+The check looks for *mimicry*, not for foreign script:
+
+* Common Latin / Latin Extended below U+0250 (``é``, ``ñ``, ``Ł``, ``ß``)
+  is not a look-alike. A compatibility form in that range that NFKC folds
+  to different Latin letters (``ª``, ``ŉ``) is still flagged.
 * ASCII digits and punctuation in legitimate names (``WBTC1``,
   ``TKN.123``): never flagged.
-* Non-Latin script that *visually mimics* Latin: flagged.
-* Non-Latin script with no Latin appearance (legitimate non-English
-  token names like ``トークン``): not flagged here. Use the script-
-  identification helpers in callers (e.g. the inspect tool's
-  ``_suspicious_reason`` in ``glue.py``) for a softer "non-Latin
-  script — verify by txid" advisory.
+* Flagged: bidi reordering controls; styled Latin (NFKC folds); a string
+  that TR39 reduces wholly to Latin (``"ВТС"`` for BTC); a word that mixes
+  a look-alike letter with another script (``"casіno"``); specialty Latin
+  homoglyphs (``"ɑpple"``).
+* Honest words in Cyrillic, Greek, Hebrew, Arabic and other scripts are not
+  flagged, unless the whole string happens to read as Latin (``"его"``
+  reads as "ero"). The inspect tool's ``_suspicious_reason`` in ``glue.py``
+  gives a softer "non-Latin script — verify by txid" advisory.
+* Known, accepted limit: a look-alike word next to a word that does not
+  reduce to ASCII is not flagged when a space or punctuation separates them
+  (``"ВТС λ"``). The same holds if the other letter is a Latin one with no
+  ASCII base, such as ``ß``.
 """
 
 from __future__ import annotations
@@ -61,120 +70,73 @@ __all__ = ["looks_confusable_with_latin", "skeleton"]
 # isolate set (U+2066–2069).
 _BIDI_FORMAT_CONTROLS = frozenset(range(0x202A, 0x202F)) | frozenset(range(0x2066, 0x206A))
 
+# The Hangul fillers: category Lo but rendered as nothing. TR39 removes
+# default-ignorable characters before comparing skeletons.
+_INVISIBLE_LETTERS = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0})
+
+_EAST_ASIAN_NAME_PREFIXES = frozenset(
+    {"CJK", "HIRAGANA", "KATAKANA", "KATAKANA-HIRAGANA", "HANGUL", "BOPOMOFO", "IDEOGRAPHIC", "HALFWIDTH"}
+)
+
 
 def looks_confusable_with_latin(s: str) -> bool:
     """Return True if *s* visually impersonates Latin text.
 
-    Detection covers four attack shapes:
+    A *look-alike letter* below is a Letter that is not common Latin (a
+    non-Latin script, or Latin at U+0250 and above) whose TR39 skeleton's
+    letters are all common Latin (below U+0250).
 
-    1. **Confusable substitution.** A non-Latin Letter (Cyrillic,
-       Greek, Cherokee, etc.) whose TR39 skeleton is a Latin Letter.
-       Examples: ``"USDС"`` (final char Cyrillic С), ``"ВТС"`` (pure
-       Cyrillic mimicking BTC), ``"ΟΜΓ"`` (Greek mimicking OMG).
-    2. **NFKC compatibility folds.** Compatibility codepoints that
-       fold to ASCII Latin. Mathematical Alphanumeric Symbols
-       (``"𝐔𝐒𝐃𝐂"``) and other styled-Latin blocks are visually
-       distinct from plain ASCII but renderable as a near-perfect
-       spoof.
-    3. **Specialty / phonetic Latin homoglyphs.** Codepoints in U+0250+
-       (IPA Extensions, Phonetic Extensions, Latin Extended
-       Additional, small-caps blocks) that have ``"LATIN"`` in their
-       Unicode name but visually resemble common Latin letters.
-       Examples: ``"ɑpple"`` (IPA alpha U+0251 → a), ``"ɓ"`` (Latin
-       small B with hook U+0253 → b̔). Distinct from common Latin
-       Extended (Polish Ł, ligature Œ, German ß, Polish/Czech
-       diacritics) which live in U+00C0–U+024F and are NOT flagged.
-    4. **Bidi reordering.** Strings containing RLO/LRO/RLE/LRE/PDF or
-       the isolate-control set. These reorder pure-ASCII bytes
-       visually, so ``"\\u202eCDSU"`` renders as "USDC" without
-       containing a non-ASCII letter. Flagged unconditionally.
+    True when any of these holds:
 
-    Examples flagged:
+    1. **Bidi reordering.** The string contains an embedding, override or
+       isolate control (U+202A-202E, U+2066-2069). These reorder pure-ASCII
+       text, so ``"\\u202eCDSU"`` renders as "USDC".
+    2. **NFKC compatibility fold.** A non-ASCII character folds to Latin
+       letters: Mathematical Bold ``"𝐔𝐒𝐃𝐂"``, fullwidth, circled, Roman
+       numerals, ligatures.
+    3. **Whole-string collision** (TR39 whole-script confusable). The string
+       has a look-alike letter, and its skeleton, after NFD and dropping
+       combining marks and the invisible Hangul fillers, has at least one
+       ASCII letter and no non-ASCII Letter: ``"ВТС"`` reads as "BTC",
+       ``"ΤΟΚΕΝ"``, ``"Pay Ра1"``.
+    4. **Mixed script within a word** (TR39 mixed-script). A word holds a
+       look-alike letter and letters from more than one script:
+       ``"casіno"``, ``"USDС"``, ``"ВNВ"``, ``"Сafé"``. A word is a run of
+       letters, marks, numbers and format characters, so an invisible
+       format character does not split it.
+    5. **Specialty Latin homoglyph.** An all-Latin word holds a look-alike
+       letter: ``"ɑpple"`` (IPA alpha).
 
-    * ``"USDС"`` (Cyrillic С) — substitution.
-    * ``"𝐔𝐒𝐃𝐂"`` (Mathematical Bold) — NFKC fold.
-    * ``"ɑpple"`` (IPA alpha) — specialty Latin homoglyph.
-    * ``"\\u202eCDSU"`` — bidi reorder.
-    * ``"USDСö"`` (Cyrillic С + Arabic ö appendage) — the per-char
-      check sees the Cyrillic spoof regardless of trailing
-      non-Latin Letters.
+    Examples NOT flagged: ``"USDC"``, ``"Café"``, ``"Łódź"``, ``"トークン"``,
+    ``"中文"``, ``"москва"``, ``"σοφία"``, ``"שלום"``, ``"مرحبا"``, and
+    ``"USD-Доллар"`` (two words; "Доллар" reads as no Latin string).
 
-    Examples NOT flagged:
+    Known, accepted limit: a look-alike word next to an honest non-Latin
+    word across a space, such as ``"ВТС λ"``, is not flagged. It renders as
+    "BTC λ", which is not identical to any all-Latin string. The same is
+    true when the other letter is one like ``ß`` that does not reduce to
+    ASCII, although "BTC straße" is all Latin.
 
-    * ``"USDC"`` — pure ASCII Latin.
-    * ``"Café"``, ``"naïve"``, ``"Łódź"``, ``"Œuf"`` — common Latin
-      Extended (U+00C0–U+024F).
-    * ``"トークン"``, ``"中文"`` — non-Latin scripts that aren't
-      impersonating Latin.
-    * ``"USDT1"``, ``"WBTC2"`` — digits are ASCII; the vendor
-      script intentionally drops ASCII-source confusables to
-      prevent false positives on legitimate digit-suffixed names.
-
-    Mixed-script branding (token names like ``"USD-Доллар"`` that
-    deliberately mix Latin and Cyrillic) IS flagged. The SDK can't
-    distinguish "intentional Russian brand" from "Latin spoof"; the
-    caller surfaces this as a warning, not a hard reject.
+    A True result is a warning signal, not proof of an attack; False is not
+    proof that two names cannot be confused.
 
     The function is total: any non-string input returns False.
     """
     if not isinstance(s, str) or not s:
         return False
 
-    # Attack shape 4: bidi control reordering. A pure-ASCII spoof
-    # made by reversing rendered text is invisible to the skeleton
-    # reduction (no non-Latin letter to substitute). Catch it
-    # explicitly before any other check.
+    # A pure-ASCII spoof made by reordering rendered text has no letter to
+    # substitute, so the skeleton rules cannot see it.
     if any(ord(ch) in _BIDI_FORMAT_CONTROLS for ch in s):
         return True
 
-    # Walk the *original* string char by char and check each one for
-    # spoof shapes. Doing it per-character (rather than comparing
-    # whole-string normalised forms) prevents the appendage-bypass
-    # attack: an attacker can't append one non-Latin Letter
-    # to a Math-Bold spoof and get back below the radar.
-    #
-    # Per-char detection covers three spoof shapes plus the bidi
-    # check above:
-    #
-    #   - NFKC compatibility fold: char NFKC-folds from non-ASCII to
-    #     ASCII Latin (Math Bold 𝐔→U; fullwidth Ｕ→U; circled Ⓤ→U;
-    #     Roman numeral Ⅸ→IX; ligature ﬁ→fi).
-    #   - TR39 confusable substitution: char's skeleton is Latin
-    #     (Cyrillic С→C; Greek Ο→O; Cherokee letters; IPA ɑ→a).
-    #   - Mixed source/target: the per-char approach handles the
-    #     "USDСö" appendage-bypass automatically because each char
-    #     is checked on its own merits.
-    #
-    # Three classes of false positive that this approach side-steps:
-    #
-    #   - Decomposition of common Latin Extended (Polish Ł reduces
-    #     under TR39 to "L̸"; ligature Œ to "OE"; German ß to "ss").
-    #     Both source and target are Latin — not impersonation. The
-    #     U+0250 cutoff distinguishes common-language Latin (legit)
-    #     from specialty/phonetic Latin (homoglyphs).
-    #   - Pure-ASCII Latin: every char skeleton == char and NFKC-
-    #     normalisation is a no-op. The loop short-circuits.
-    #   - Pure-non-Latin scripts (Japanese トークン, Chinese 中文):
-    #     no char NFKC-folds to Latin and no char's TR39 skeleton
-    #     is Latin, so nothing flags.
-    #
-    # Mixed-script branding ("USD-Доллар") IS flagged. The SDK can't
-    # distinguish "intentional Russian brand" from "Latin spoof"; the
-    # caller surfaces this as a warning, not a hard reject.
+    # NFKC is checked per character, so appending an unrelated non-Latin
+    # letter to a styled-Latin spoof does not hide it.
     for ch in s:
-        # Per-char NFKC fold check. If this character alone NFKC-
-        # decomposes to a string that is all-Latin-or-neutral AND
-        # different from the source, the source is a styled-Latin
-        # codepoint (Math Alphanumerics, fullwidth, circled, Roman
-        # numerals, ligatures). Catches Math Bold 𝐔, fullwidth Ｕ,
-        # circled Ⓤ, etc. — and survives any subsequent appendage
-        # of unrelated non-Latin chars because we look at each
-        # character independently.
         if ord(ch) > 0x7F:
             ch_nfkc = unicodedata.normalize("NFKC", ch)
-            # ch folds to all-Latin AND at least one codepoint in the
-            # fold is a Latin Letter — so a fold like ﹙ → ( doesn't
-            # false-positive on punctuation-only NFKC reductions.
+            # At least one Latin Letter in the fold, so a fold like ﹙ → (
+            # does not fire on punctuation.
             if (
                 ch_nfkc != ch
                 and ch_nfkc
@@ -183,62 +145,83 @@ def looks_confusable_with_latin(s: str) -> bool:
             ):
                 return True
 
-        if not unicodedata.category(ch).startswith("L"):
-            # Non-Letter (digit, punctuation, combining mark, symbol).
-            # Even if it has a TR39 mapping, it's not a Latin-letter
-            # spoof. Skip.
+    if not any(_is_lookalike_letter(ch) for ch in s):
+        return False
+
+    if _collides_with_latin(s):
+        return True
+
+    for word in _words(s):
+        if not any(_is_lookalike_letter(ch) for ch in word):
             continue
-        ch_skel = skeleton(ch)
-        if ch_skel == ch:
-            # No reduction. ASCII Latin (A-Z), Latin Extended that
-            # doesn't impersonate anything (Café's é, Müller's ü,
-            # Žižek's ž), or any other letter TR39 considers visually
-            # canonical. Not a confusable source.
-            continue
-        # The skeleton differs. ch is a TR39 confusable source. Three
-        # remaining cases to distinguish:
-        #
-        #   (a) Non-Latin Letter that reduces to Latin (Cyrillic С → C,
-        #       Greek Ο → O, Cherokee letters). Always a spoof.
-        #   (b) Specialty / phonetic Latin Letter that reduces to
-        #       common Latin (IPA ɑ U+0251 → a; Latin small B with hook
-        #       ɓ U+0253 → b̔ (b + mark); Latin small capitals U+1D00+).
-        #       These have "LATIN" in their Unicode name but visually
-        #       impersonate common Latin letters in normal display
-        #       fonts. Treat as spoofs.
-        #   (c) Common-language Latin Extended (Polish Ł → L̸; ligature
-        #       Œ → OE; ß → ss). Decomposition for a real language.
-        #       Not a spoof.
-        #
-        # Range cut: codepoints U+0000–U+024F are Basic Latin + Latin-1
-        # Supplement + Latin Extended-A + Latin Extended-B (the common
-        # everyday-language ranges, where Ł, Œ, Š, ß live). Codepoints
-        # U+0250+ enter IPA Extensions, Phonetic Extensions, Latin
-        # Extended Additional, and the various small-capital / styled
-        # blocks where homoglyph attacks live.
-        if _is_latin_letter(ch) and ord(ch) < 0x0250:
-            # Common-language Latin source. Reduction is decomposition,
-            # not impersonation.
-            continue
-        # ch is either non-Latin Letter (case a) or specialty-Latin
-        # Letter ≥ U+0250 (case b). Either way, if its skeleton reads
-        # as Latin, the source impersonates Latin.
-        skel_letters = [c for c in ch_skel if unicodedata.category(c).startswith("L")]
-        if not skel_letters:
-            # Skeleton has no Letters (e.g. punctuation-only target).
-            # Not a Latin-impersonation.
-            continue
-        if all(_is_latin_letter(c) and ord(c) < 0x0250 for c in skel_letters):
+        scripts = {_script(ch) for ch in word if unicodedata.category(ch).startswith("L")}
+        scripts.discard(None)
+        if len(scripts) > 1:
+            return True
+        if scripts == {"LATIN"}:
             return True
 
-    # No individual confusable mapped to common Latin. Not a spoof.
     return False
 
 
+def _is_common_latin_letter(ch: str) -> bool:
+    """A Latin Letter below U+0250: Basic Latin through Latin Extended-B, the
+    everyday-language ranges. Above it are IPA, phonetic and small-capital
+    blocks, where homoglyphs live."""
+    return _is_latin_letter(ch) and ord(ch) < 0x0250
+
+
+def _is_lookalike_letter(ch: str) -> bool:
+    """A Letter outside common Latin whose TR39 skeleton's letters are all
+    common Latin (Cyrillic С, Greek Ο, IPA ɑ)."""
+    if not unicodedata.category(ch).startswith("L") or _is_common_latin_letter(ch):
+        return False
+    ch_skel = skeleton(ch)
+    if ch_skel == ch:
+        return False
+    letters = [c for c in ch_skel if unicodedata.category(c).startswith("L")]
+    return bool(letters) and all(_is_common_latin_letter(c) for c in letters)
+
+
+def _collides_with_latin(s: str) -> bool:
+    """True if the skeleton of *s*, marks and Hangul fillers dropped, has an
+    ASCII letter and no non-ASCII Letter."""
+    reduced = [
+        c
+        for c in unicodedata.normalize("NFD", skeleton(s))
+        if not unicodedata.category(c).startswith("M") and ord(c) not in _INVISIBLE_LETTERS
+    ]
+    return any(c.isascii() and c.isalpha() for c in reduced) and all(
+        c.isascii() or not unicodedata.category(c).startswith("L") for c in reduced
+    )
+
+
+def _words(s: str) -> list[str]:
+    """Maximal runs of letters, marks, numbers and format characters."""
+    kept = (ch if unicodedata.category(ch)[0] in "LMN" or unicodedata.category(ch) == "Cf" else " " for ch in s)
+    return "".join(kept).split()
+
+
+def _script(ch: str) -> str | None:
+    """Approximate the Unicode Script property of a Letter from its name.
+
+    Python's ``unicodedata`` has no Script property, so this takes the first
+    word of the character name, with the East Asian scripts that are written
+    together collapsed into one group. Returns None for the modifier letters
+    U+02B9-02DF, which belong to every script (Script=Common): Ukrainian
+    spells its apostrophe with U+02BC. An unnamed codepoint returns "?".
+    """
+    if 0x02B9 <= ord(ch) <= 0x02DF:
+        return None
+    try:
+        first = unicodedata.name(ch).split(" ")[0]
+    except ValueError:
+        return "?"
+    return "EAST ASIAN" if first in _EAST_ASIAN_NAME_PREFIXES else first
+
+
 def _is_latin_letter(ch: str) -> bool:
-    """A Letter codepoint whose Unicode name starts with 'LATIN '. Used
-    by the Latin-letter sequence comparison so non-Latin Letter blocks
-    (Cyrillic, Greek, Arabic, etc.) drop out of the comparison."""
+    """A Letter codepoint whose Unicode name starts with 'LATIN '."""
     cat = unicodedata.category(ch)
     if not cat.startswith("L"):
         return False
@@ -252,13 +235,11 @@ def _is_latin_letter(ch: str) -> bool:
 def _is_latin_or_neutral(ch: str) -> bool:
     """A char that's either a Latin Letter or a non-Letter (digit,
     punctuation, symbol). Used by ``looks_confusable_with_latin`` to
-    answer "does this read as Latin?". A skeleton consisting of Latin
-    letters and ASCII digits is "looks like Latin"; one with any
-    non-Latin Letter is not.
+    answer "does this NFKC fold read as Latin?".
 
     Codepoints with no Unicode name (PUA, surrogates, unassigned)
     return False — we conservatively treat them as non-Latin so a
-    skeleton containing one fails the "all-Latin" check."""
+    fold containing one fails the "all-Latin" check."""
     cat = unicodedata.category(ch)
     if not cat.startswith("L"):
         return True
