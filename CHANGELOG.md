@@ -19,6 +19,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and stores it. Code that does not use it is unaffected. An asyncio task or `asyncio.to_thread` call
   started inside the `with` inherits the memo and keeps using it after the `with` exits.
 
+### Changed
+
+- The `eth` extra now requires `urllib3>=2.8.1` (was `>=2.8.0`), the urllib3 security release for
+  GHSA-rhw4-jf8v-p749, GHSA-8qhf-47q9-4g2j, GHSA-3964-798m-7ccq and GHSA-c576-wqhc-7pm8.
+
 ### Fixed
 
 - **The `/verify/` and `/inspect/` pages no longer hash a whole header walk in one go (#808).** The
