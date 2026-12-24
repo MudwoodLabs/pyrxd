@@ -1641,9 +1641,10 @@ def _unrecorded_fund_too_late_page(
     left, needed = too_late
     txid = record.pending_btc_funding_txid
     when = f"t_rxd opens in {left} RXD block(s)" if left > 0 else f"t_rxd opened {-left} RXD block(s) ago"
-    confirmed = depth is not None and depth >= 1
+    deep = int(depth) if depth is not None else 0
+    confirmed = deep >= 1
     fund = (
-        f"a quorum of BTC sources sees it {int(depth)} deep, so its refund is buried in {needed} RXD block(s)"
+        f"a quorum of BTC sources sees it {deep} deep, so its refund is buried in {needed} RXD block(s)"
         if confirmed
         else "a fund confirming now has its refund buried in " + str(needed) + " RXD block(s)"
     )
