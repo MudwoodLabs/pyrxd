@@ -768,6 +768,12 @@ SITUATION_UNRECORDED_FUND_STOPPED = "unrecorded_fund_stopped"
 #: An unrecorded BTC fund that nothing spends, and that could no longer be refunded before t_rxd if it
 #: confirmed now, or from the depth a quorum of BTC sources sees it at (#982).
 SITUATION_UNRECORDED_FUND_TOO_LATE = "unrecorded_fund_too_late"
+#: The same page once a quorum of BTC sources sees the fund confirmed: its advice is the opposite (record
+#: the lock and refund, not double-spend), so an ACK of the first must not silence it (re-review 2, R2).
+SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED = "unrecorded_fund_too_late_confirmed"
+#: The same page while a source names a spender of the HTLC and the recorded-lock rules only watch: one
+#: source naming any transaction must not silence it (re-review 2 of #1058, R1).
+SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT = "unrecorded_fund_too_late_spent"
 #: The prefix on every situation of a page decided over an unrecorded fund's BTC_LOCKED view (#842), so
 #: an ACK given before ``resume_interrupted_fund`` never carries over to the recorded swap's page.
 SITUATION_UNRECORDED_FUND_PREFIX = "unrecorded_fund."
@@ -1570,23 +1576,35 @@ def _decide_unrecorded_btc_fund(
         policy=policy,
         safety_window_blocks=safety_window_blocks,
     )
-    # With nothing spending the HTLC, a too-late fund pages CRITICAL over the WATCH or resume WARN of the
-    # BTC_LOCKED rules, however deep it is (re-review of #1058, finding 3), and over any of their pages
-    # when a quorum does not see it engaged, so one lying BTC source cannot swap the page for its own
-    # advice (review of #1058, finding 1; re-review N5). A spend seen (the maker's claim, which makes p
-    # public, or any other) keeps the BTC_LOCKED decision: the too-late advice would hide it (N1).
-    if not spend_seen and (
-        inner.intent in (Intent.WATCH, Intent.PAGE_RESUME_FUND)
-        or not unrecorded_fund_engaged(
-            record,
-            spend_seen=False,
-            deepest_confirmations=obs.btc_funding_confirmations,
-            grace_blocks=grace,
+    # A too-late fund pages CRITICAL over the WATCH or resume WARN of the BTC_LOCKED rules, however deep
+    # it is (re-review of #1058, finding 3), and with a spend seen too, leading with the spend: one source
+    # naming any transaction must not silence it (re-review 2, R1), and the maker's claim makes p public
+    # (re-review N1). With nothing spent and no quorum seeing the fund engaged, it replaces any of their
+    # pages, so one lying BTC source cannot swap it for its own advice (review finding 1; re-review N5).
+    # Any other page of theirs stands (a claim race, a refund), and a refund page is made urgent (R3).
+    quorum_engaged = unrecorded_fund_engaged(
+        record,
+        spend_seen=False,
+        deepest_confirmations=obs.btc_funding_confirmations,
+        grace_blocks=grace,
+    )
+    if inner.intent in (Intent.WATCH, Intent.PAGE_RESUME_FUND) or not (spend_seen or quorum_engaged):
+        late = _unrecorded_fund_too_late_page(
+            record, obs, policy, safety_window_blocks, seen=seen, spent=inner if spend_seen else None
         )
-    ):
-        late = _unrecorded_fund_too_late_page(record, obs, policy, safety_window_blocks, seen=seen)
         if late is not None:
             return late
+    elif (
+        inner.intent is Intent.PAGE_REFUND
+        and not inner.urgent
+        and _unrecorded_fund_too_late_page(record, obs, policy, safety_window_blocks, seen=seen) is not None
+    ):
+        inner = dataclasses.replace(
+            inner,
+            urgent=True,
+            reason=_sentence(inner.reason)
+            + " Urgent: the refund can no longer be buried before t_rxd less the safety window (#982).",
+        )
     lead = (
         f"the BTC fund {txid} pays this swap's HTLC but the record never took the lock (it is still "
         f"{record.state.value}): "
@@ -1626,11 +1644,18 @@ def _decide_unrecorded_btc_fund(
 
 
 def _unrecorded_fund_too_late_page(
-    record: SwapRecord, obs: Observations, policy: MarginPolicy, safety_window_blocks: int, *, seen: str
+    record: SwapRecord,
+    obs: Observations,
+    policy: MarginPolicy,
+    safety_window_blocks: int,
+    *,
+    seen: str,
+    spent: Decision | None = None,
 ) -> Decision | None:
-    """The #982 page for an unrecorded fund a quorum does not see engaged, or ``None`` while a fund
-    confirming now (or, when a quorum sees it ``d`` deep, that fund) could still be refunded before
-    t_rxd less the safety window (:func:`unrecorded_fund_too_late`)."""
+    """The #982 page for an unrecorded fund, or ``None`` while a fund confirming now (or, when a quorum
+    sees it ``d`` deep, that fund) could still be refunded before t_rxd less the safety window
+    (:func:`unrecorded_fund_too_late`). *spent* is the BTC_LOCKED rules' decision when a source names a
+    spender of the HTLC: the page then leads with that spend."""
     covenant = obs.btc_unrecorded_fund_covenant_confs
     depth = obs.btc_funding_confirmations
     too_late = unrecorded_fund_too_late(
@@ -1673,6 +1698,18 @@ def _unrecorded_fund_too_late_page(
             if unread and deepest is not None
             else f"if the fund is not confirmed, {double_spend}. If sources you trust see it confirmed, {resume}"
         )
+    situation = SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED if confirmed else SITUATION_UNRECORDED_FUND_TOO_LATE
+    if spent is not None:
+        seen += (
+            ", and a source names a spender of its HTLC, so the fund is mined or in a mempool and p may be "
+            "public. The rules for a recorded lock read: " + _sentence(spent.reason).rstrip(".")
+        )
+        action = (
+            "a spender of the HTLC is named: do not double-spend the funding input. Check the spender on "
+            f"sources you trust; run {_STEP_RESUME_FUND} to record the lock, then follow the recorded swap's "
+            "pages (claim the asset with p if the maker revealed it, or taker_refund_btc once t_btc has passed)"
+        )
+        situation = SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT
     return Decision(
         Intent.PAGE_SQUEEZED,
         reason=(
@@ -1683,7 +1720,7 @@ def _unrecorded_fund_too_late_page(
         recommended_action=action,
         deadline_rxd_height=ChainHeight(max(0, int(obs.now_rxd_height) + left)),
         low_corroboration=_corroboration(obs),
-        situation=SITUATION_UNRECORDED_FUND_TOO_LATE,
+        situation=situation,
     )
 
 

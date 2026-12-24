@@ -414,6 +414,48 @@ async def test_an_input_spent_by_a_tx_paying_the_htlc_refuses_whatever_the_input
     await _refused(coord, sink, match="pays the HTLC")
 
 
+class _OneDepthFails(_Source):
+    async def confirmations(self, txid: str) -> int:
+        if txid in self.chain.height:
+            raise NetworkError("tx status: 503")
+        return await super().confirmations(txid)
+
+
+async def test_a_shallow_conflict_with_one_depth_read_failing_is_refused_without_a_retry(tmp_path):
+    """Two good reads already hold the conflict 2 deep, short of the burial: the failed read cannot
+    change that, so a refusal and not "retry once the sources answer" (re-review 2 of #1058, N3)."""
+    terms, _h, funding, chain, _kp, _u = _world(conflict_height=HEAD - 1)
+    sources = [_Source(chain), _Source(chain), _OneDepthFails(chain)]
+    coord, sink = await _coord(tmp_path, terms, funding, sources)
+    await _refused(coord, sink, exc=ValidationError, match="depth 2 of 6")
+
+
+class _FailsFor(_Source):
+    def __init__(self, chain, prevout: bytes) -> None:
+        super().__init__(chain)
+        self.prevout = prevout
+
+    async def outpoint_spender(self, txid: str, vout: int):
+        if t.BtcOutpoint(txid=txid, vout=vout).prevout_bytes() == self.prevout:
+            raise NetworkError("outspend: 503")
+        return await super().outpoint_spender(txid, vout)
+
+
+@pytest.mark.parametrize("order", ["ab", "ba"])
+async def test_a_proof_with_another_input_no_source_answered_is_a_retryable_network_error(tmp_path, order):
+    """Input a is spent elsewhere; input b, which a transaction paying the HTLC spends, reads on no
+    source. A refusal at b is unread, so the proof waits for a retry (re-review 2 of #1058, R4)."""
+    terms = _terms()
+    htlc = htlc_for_terms(terms, network="bcrt")
+    ins = {k: t.BtcOutpoint(txid=os.urandom(32).hex(), vout=0).prevout_bytes() for k in "ab"}
+    funding = _raw_tx([ins[k] for k in order], [(terms.btc_sats, htlc.scriptpubkey)])
+    chain = _Chain()
+    chain.add(_raw_tx([ins["a"]], [(5_000, b"\x00\x14" + b"\x66" * 20)]), height=HEAD - 20)
+    chain.add(_raw_tx([ins["b"]], [(terms.btc_sats, htlc.scriptpubkey)]), height=HEAD - 20)
+    coord, sink = await _coord(tmp_path, terms, funding, [_FailsFor(chain, ins["b"]) for _ in range(3)])
+    await _refused(coord, sink, exc=NetworkError, match="no source answered for the funding input")
+
+
 class _OtherBlock(_Source):
     async def tx_block(self, txid: str):
         h = self.chain.height.get(txid)

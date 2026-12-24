@@ -709,6 +709,8 @@ async def read_btc_funding_conflict(
     proof: BtcFundingConflict | None = None
     # Inputs whose failed reads could still complete the proof (re-review of #1058, N3 and finding 6).
     open_inputs = 0
+    # Inputs no source answered: a refusal there (a spender that pays the HTLC) is unread (re-review 2, R4).
+    unread_inputs: list[str] = []
     for prevout in prevouts:
         txid, vout = _outpoint_of(prevout)
         where = f"{txid}:{vout}"
@@ -755,6 +757,9 @@ async def read_btc_funding_conflict(
                     "HTLC: the swap is funded by that transaction, not by none",
                 )
             named.setdefault(spender_txid, []).append(key)
+        if unanswered == len(readers):
+            unread_inputs.append(where)
+            continue
         if proof is not None:
             continue  # read only for the refusals above
         if unspent:
@@ -781,12 +786,12 @@ async def read_btc_funding_conflict(
             continue
         depths = await _settle(readers, "confirmations", other)
         blocks = await _settle(readers, "tx_block", other)
-        unread = 0
         for key, d, b in zip(keys, depths, blocks, strict=True):
             for what, x in (("depth", d), ("block", b)):
                 if isinstance(x, BaseException):
                     failed[f"{key} {other} {what}"] = _short(x)
-                    unread += 1
+        depth_missing = sum(isinstance(x, BaseException) for x in depths)
+        block_missing = sum(isinstance(x, BaseException) for x in blocks)
         good = [d for x in depths if not isinstance(x, BaseException) and (d := _depth_or_none(x)) is not None]
         confirmations = depth_vouched_by_quorum(good, vouch) if len(good) >= vouch else None
         placed = [_block_or_none(b) for b in blocks if not isinstance(b, BaseException)]
@@ -797,7 +802,19 @@ async def read_btc_funding_conflict(
             else None
         )
         if confirmations is None or confirmations < burial_blocks or block is None:
-            if unread:
+            # Open only if the missing answers, whatever they say, could reach both the burial and an
+            # agreed block (re-review 2 of #1058, N3): a conflict the good answers already hold shallow
+            # waits for blocks, not for a retry.
+            ranked = sorted(good, reverse=True)
+            still = vouch - depth_missing  # good answers the vouched depth would still rest on
+            depth_could = (confirmations is not None and confirmations >= burial_blocks) or (
+                depth_missing > 0 and (still <= 0 or (still <= len(ranked) and ranked[still - 1] >= burial_blocks))
+            )
+            placed_n = sum(isinstance(b, tuple) for b in placed)
+            block_could = block is not None or (
+                block_missing > 0 and len(in_blocks) <= 1 and placed_n + block_missing >= vouch
+            )
+            if depth_could and block_could:
                 open_inputs += 1
             said = "unread" if confirmations is None else f"{confirmations} of {burial_blocks}"
             reasons.append(
@@ -814,8 +831,18 @@ async def read_btc_funding_conflict(
             confirmations=confirmations,
             block=block,
         )
+    if proof is not None and unread_inputs:
+        return answer(
+            False,
+            f"{proof.reason}, but no source answered for the funding input(s) {', '.join(unread_inputs)}, where a "
+            "spender paying the HTLC would fund the swap",
+            retryable=True,
+        )
     if proof is not None:
         return proof
+    if unread_inputs:
+        reasons.extend(f"{where}: no source answered" for where in unread_inputs)
+        open_inputs += len(unread_inputs)  # a retry may prove the conflict at one of them
     return answer(
         False,
         "no input of the funding transaction is shown spent by another, so it can still confirm: " + "; ".join(reasons),

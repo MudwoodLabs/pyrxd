@@ -39,6 +39,8 @@ from pyrxd.gravity.watch.decide import (
     SITUATION_UNRECORDED_FUND_PREFIX,
     SITUATION_UNRECORDED_FUND_STOPPED,
     SITUATION_UNRECORDED_FUND_TOO_LATE,
+    SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED,
+    SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT,
     Intent,
     Observations,
     decide,
@@ -607,7 +609,7 @@ async def test_a_fund_a_quorum_sees_confirmed_is_judged_from_its_own_block(tmp_p
     assert (await w.decide()).intent is Intent.WATCH
     _age_to(w, first)
     d = await w.decide()
-    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED, d.reason
     assert d.recommended_action.startswith(f"the fund is confirmed: run {RESUME} to record the lock")
     assert "double-spend" not in d.recommended_action
 
@@ -650,44 +652,89 @@ async def test_an_engaged_fund_nothing_spends_still_reads_the_quorum_depth(tmp_p
     assert obs.btc_unrecorded_fund_covenant_confs == COV_CONFS and w.rxd.vouched_reads == 1
 
 
-async def test_a_spend_seen_reads_no_quorum_depth(tmp_path):
+async def test_a_spend_seen_still_reads_the_quorum_depth(tmp_path):
+    """One source naming a spender must not stop the too-late rule (re-review 2 of #1058, R1)."""
     w = _quorum_tower(tmp_path, depth=1)
     w.chain.submit(w.chain.claim_tx())
     obs = await w.observe()
     assert obs.maker_has_claimed_btc is True
-    assert obs.btc_unrecorded_fund_covenant_confs is None and w.rxd.vouched_reads == 0
+    assert obs.btc_unrecorded_fund_covenant_confs == COV_CONFS and w.rxd.vouched_reads == 1
 
 
 @pytest.mark.parametrize("depth", [0, 1, 2])
-async def test_a_maker_claim_keeps_the_lock_rules_decision_over_the_too_late_page(tmp_path, depth):
-    """The maker's claim makes p public; the too-late advice (double-spend, or refund "before the maker
-    claims") would hide it (re-review of #1058, N1). Its decision is the recorded-lock rules'."""
+async def test_a_claim_the_lock_rules_only_watch_still_pages_critical_leading_with_the_spend(tmp_path, depth):
+    """The maker's claim is in a mempool and the lock rules only watch ("maker revealed p"). Too late to
+    refund, the tower pages CRITICAL under its own situation, leading with the spend and never advising a
+    double-spend (re-review of #1058, N1; re-review 2, R1)."""
     w = _quorum_tower(tmp_path, depth=max(depth, 1))
     w.chain.submit(w.chain.claim_tx())
     if depth == 0:
         w.chain.at_depth(0)
     _age_to(w, _first_paging_depth(depth) + 2)
-    d = await w.decide()
-    assert d.situation != SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
-    assert "double-spend" not in (d.recommended_action or ""), d.recommended_action
-    assert "revealed p" in d.reason or d.intent is Intent.PAGE_CLAIM, d.reason
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT, d.reason
+    assert "names a spender of its HTLC" in d.reason and "revealed p" in d.reason, d.reason
+    assert d.recommended_action.startswith("a spender of the HTLC is named: do not double-spend")
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
 
 
-@pytest.mark.parametrize("depth", [0, 1, 2])
-async def test_decide_keeps_the_lock_rules_decision_on_a_claim_even_with_a_quorum_covenant_depth(tmp_path, depth):
-    """The observer reads no quorum depth once a spend is seen (above); decide() must not page the too-late
-    advice over a claim either, should an observer hand it one (re-review of #1058, N1)."""
-    w = _quorum_tower(tmp_path, depth=max(depth, 1))
-    w.chain.submit(w.chain.claim_tx())
-    if depth == 0:
-        w.chain.at_depth(0)
-    vouched = _first_paging_depth(depth) + 2
-    _age_to(w, vouched)
-    obs = dataclasses.replace(await w.observe(), btc_unrecorded_fund_covenant_confs=Confirmations(vouched))
-    assert obs.maker_has_claimed_btc is True
+async def test_one_source_naming_an_unrelated_spender_cannot_silence_the_page(tmp_path):
+    """One outspend source names a real but unrelated mempool transaction as the HTLC's spender. The lock
+    rules read a claim with no depth and watch; the too-late page still fires (re-review 2, R1). Driven
+    through decide() with the observation such a source produces: a claim seen, its depth unread."""
+    w = _quorum_tower(tmp_path, depth=0)
+    w.near_t_rxd()
+    w.rxd.vouched = w.rxd.cov_confs
+    obs = dataclasses.replace(await w.observe(), maker_has_claimed_btc=True, btc_claim_confirmations=None)
     d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
-    assert d.situation != SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
-    assert "double-spend" not in (d.recommended_action or ""), d.recommended_action
+    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT, d.reason
+
+
+@pytest.mark.parametrize("fund_depth", [1, 7])
+async def test_a_buried_claim_keeps_its_claim_page_even_when_too_late(tmp_path, fund_depth):
+    """A page of the lock rules other than WATCH or the resume WARN stands when a spend is seen: the
+    claim race is the page that matters (re-review of #1058, N1)."""
+    w = _quorum_tower(tmp_path, depth=1)
+    _mine_claim(w)
+    _age_to(w, _first_paging_depth(fund_depth) + 2)
+    obs = await w.observe()
+    assert obs.btc_unrecorded_fund_covenant_confs is not None
+    d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
+    assert d.intent is Intent.PAGE_CLAIM, d.reason
+    assert d.situation.startswith(SITUATION_UNRECORDED_FUND_PREFIX), d.situation
+
+
+async def test_an_ack_of_the_double_spend_page_does_not_silence_the_confirmed_page(tmp_path):
+    """The advice flips once a quorum sees the fund confirmed, so the situation does too: an ACK given to
+    "double-spend it" must not hold back "record the lock and refund" (re-review 2 of #1058, R2)."""
+    w = _quorum_tower(tmp_path, depth=0)
+    w.near_t_rxd()
+    w.rxd.vouched = w.rxd.cov_confs
+    rec = w.reconciler()
+    (res,) = await rec.tick()
+    assert res.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE
+    assert w.alerter.ack(SWAP, f"{Intent.PAGE_SQUEEZED.value}:{res.decision.situation}") is True
+    await rec.tick()
+    assert len(w.channel.sent) == 1, "the ACK held while the advice was the same"
+    w.chain.at_depth(1)
+    (res,) = await rec.tick()
+    assert res.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED, res.decision.reason
+    assert len(w.channel.sent) == 2 and w.channel.sent[-1].severity is Severity.CRITICAL
+
+
+@pytest.mark.parametrize("left,urgent", [(10, True), (30, False)])
+async def test_a_refund_page_that_falls_due_too_late_is_urgent(tmp_path, left, urgent):
+    """Past t_btc the lock rules page the refund at WARN. While the refund can no longer be buried before
+    t_rxd less the window it is urgent (CRITICAL); with time left it is not (re-review 2 of #1058, R3)."""
+    w = _quorum_tower(tmp_path, depth=w_depth_past_t_btc())
+    _age_to(w, T_RXD - left + 1)
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert d.intent is Intent.PAGE_REFUND, d.reason
+    assert d.urgent is urgent, d.reason
+    assert ("Urgent: the refund can no longer be buried" in d.reason) is urgent
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL if urgent else Severity.WARN]
 
 
 async def test_a_fund_a_quorum_sees_engaged_still_pages_critical_once_too_late(tmp_path):
@@ -701,7 +748,7 @@ async def test_a_fund_a_quorum_sees_engaged_still_pages_critical_once_too_late(t
     _age_to(w, first)
     (res,) = await w.reconciler().tick()
     d = res.decision
-    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED, d.reason
     assert d.recommended_action.startswith(f"the fund is confirmed: run {RESUME} to record the lock")
     assert f"sees it {G} deep" in d.reason and "These bytes are confirmed" in d.reason, d.reason
     assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]

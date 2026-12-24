@@ -18,18 +18,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   deep in a block they agree on, by another transaction that does not pay the HTLC
   (`pyrxd.btc_wallet.disposition.read_btc_funding_conflict`). Any source that names the funding
   transaction as a spender, or reports it mined, or names a spender that pays the HTLC, keeps the
-  refusal, at whichever input it reads that; an input any source holds unspent proves nothing. When
-  the reads that failed could still complete the proof, it raises a retryable `NetworkError`. It
-  cannot see BTC sent to the HTLC by a transaction with other inputs.
+  refusal, at whichever input it reads that; an input any source holds unspent proves nothing, and an
+  input no source answered for holds the proof back. When the reads that failed could still complete
+  the proof, it raises a retryable `NetworkError`. It cannot see BTC sent to the HTLC by a transaction
+  with other inputs.
 
 ### Fixed
 
 - **The watchtower pages an unrecorded BTC fund once it is too late to refund (#982).** A fund that
-  had not engaged was watched in silence even past t_rxd. While nothing spends the HTLC, the tower now
-  pages `PAGE_SQUEEZED`
-  (CRITICAL, situation `unrecorded_fund_too_late`) once a fund confirming now could no longer have its
-  refund mature and buried before t_rxd, less the safety window (crediting the fund's depth where a
-  quorum of BTC sources sees it confirmed). The rule has no margin, and the covenant's age comes from a
+  had not engaged was watched in silence even past t_rxd. The tower now pages `PAGE_SQUEEZED`
+  (CRITICAL; situations `unrecorded_fund_too_late`, `unrecorded_fund_too_late_confirmed` and
+  `unrecorded_fund_too_late_spent`, one per advice) once a fund confirming now could no longer have
+  its refund mature and buried before t_rxd, less the safety window (crediting the fund's depth where
+  a quorum of BTC sources sees it confirmed), wherever the recorded-lock rules would only watch or
+  warn. A refund page that falls due while it is too late is marked urgent. The rule has no margin, and the covenant's age comes from a
   quorum and a majority of the RXD sources
   (`MultiSourceRxdChainSource.covenant_confirmations_by_quorum`), so one source over-reporting cannot
   raise it. A single-source RXD tower, and a tick whose quorum read fails, page nothing here. The page

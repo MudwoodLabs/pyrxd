@@ -327,9 +327,11 @@ class ChainObserver(Observer):
 
         The outpoint is output 0 of the record's own bytes (:func:`unrecorded_btc_fund_locator`; a
         record whose bytes do not pay its HTLC raises, and the reconciler pages it). It is watched as a
-        recorded lock is, over the record viewed at BTC_LOCKED. The covenant is read only once the BTC
-        side gives a reason (:func:`unrecorded_fund_engaged`): before that a healthy fund in flight
-        would turn an RXD source below quorum into a page every tick (Mythos review of #891, F3)."""
+        recorded lock is, over the record viewed at BTC_LOCKED. The covenant's lock height is read only
+        once the BTC side gives a reason (:func:`unrecorded_fund_engaged`): before that a healthy fund in
+        flight would turn an RXD source below quorum into a page every tick (Mythos review of #891, F3).
+        The covenant's depth by quorum, for the too-late rule (#982), is read on every tick, and a
+        failed read of it pages nothing."""
         locator = unrecorded_btc_fund_locator(record, network=self._btc_network)
         view = unrecorded_lock_view(record, locator)
         tip = await self._rxd.tip_height()
@@ -346,11 +348,11 @@ class ChainObserver(Observer):
         vouched: Confirmations | None = None
         if engaged:
             tip, asset_locked = await self._asset_lock(view, tip)
-        # For the too-late rule (#982) whenever nothing spends the HTLC, however deep the fund is: the
-        # deepest source alone must not take the page away (review of #1058, finding 1), and a fund a
-        # quorum sees engaged can still be too late (re-review, finding 3). A failed read pages nothing.
-        if not spend_seen:
-            vouched = await self._covenant_confirmations_by_quorum(view)
+        # For the too-late rule (#982) on every tick, however deep the fund and whatever a source says
+        # spends it: the deepest source alone must not take the page away (review of #1058, finding 1),
+        # a fund a quorum sees engaged can still be too late (re-review, finding 3), and one source naming
+        # a spender must not either (re-review 2, R1). A failed read pages nothing.
+        vouched = await self._covenant_confirmations_by_quorum(view)
         return Observations(
             now_rxd_height=tip,
             asset_locked_at_height=asset_locked,
@@ -363,8 +365,8 @@ class ChainObserver(Observer):
         )
 
     async def _covenant_confirmations_by_quorum(self, record: SwapRecord) -> Confirmations | None:
-        """The covenant's depth as a quorum of RXD sources vouches for it, for an unrecorded fund that
-        nothing spends (#982), or ``None``. Read only through the source's optional
+        """The covenant's depth as a quorum of RXD sources vouches for it, for an unrecorded fund's
+        too-late rule (#982), or ``None``. Read only through the source's optional
         ``covenant_confirmations_by_quorum`` (:class:`~pyrxd.gravity.watch.adapters.MultiSourceRxdChainSource`):
         a single source, or one without it, reads nothing here. A failed read is ``None`` and pages
         nothing: an RXD source below quorum must not page a healthy fund every tick
