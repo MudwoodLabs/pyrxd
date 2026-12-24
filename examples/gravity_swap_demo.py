@@ -82,8 +82,8 @@ from pyrxd.hash import hash160
 
 DRY_RUN: bool = os.environ.get("DRY_RUN", "1") != "0"
 
-# Radiant MAINNET ElectrumX (radiant4people) — the demo is DRY_RUN by default
-RXD_ELECTRUMX_URL: str = os.environ.get("RXD_ELECTRUMX_URL", "wss://electrumx2.radiant4people.com:50022/")
+# Radiant testnet ElectrumX — replace with a real server URL for live runs
+RXD_ELECTRUMX_URL: str = os.environ.get("RXD_ELECTRUMX_URL", "wss://electrumx.radiant4people.com:50012")
 
 # Bitcoin data source — mempool.space testnet by default
 BTC_MEMPOOL_URL: str = os.environ.get("BTC_MEMPOOL_URL", "https://mempool.space/testnet/api")
