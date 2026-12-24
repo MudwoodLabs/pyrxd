@@ -69,12 +69,13 @@ _BASE_FILTER_EXEMPTIONS: dict[str, str] = {}
 #: and again 2026-09-25: the same six, each now bound to the GitHub Actions app (app_id 15368).
 #: 2026-10-07: `test (3.11)` and `test (3.10)` added (app_id 15368); eight in all.
 #: 2026-10-07, later: `counter-leg artifacts rebuild` added (app_id 15368); nine in all.
+#: 2026-12-23: `proof lines` added (app_id 15368); ten in all.
+#: 2026-12-23, later: `test (3.10)` removed when Python 3.10 support was dropped; nine in all.
 #: The workflow that produces each one is NOT written here; it is derived from the workflows' job
 #: names, so a renamed job fails this file rather than silently leaving a check unguarded.
 _REQUIRED_CHECKS = (
     "test (3.12)",
     "test (3.11)",  # added to branch protection 2026-10-07
-    "test (3.10)",  # added to branch protection 2026-10-07
     "lint",
     "Scan for leaked secrets",
     "Analyze (Python)",
@@ -83,6 +84,7 @@ _REQUIRED_CHECKS = (
     # added to branch protection 2026-10-07: counter-leg-artifacts.yml rebuilds
     # tests/fixtures/{EthHtlc,Erc20Htlc}.json from contracts/ and fails on any difference (#846)
     "counter-leg artifacts rebuild",
+    "proof lines",  # added to branch protection 2026-12-23; proof-lines.yml (#1054)
 )
 
 #: A required check whose workflow does not exist on this branch yet, with the file that
@@ -93,7 +95,7 @@ _PENDING_REQUIRED_CHECKS: dict[str, str] = {}
 #: Checks guarded exactly like the required ones (every PR base, no path filter) that branch
 #: protection does NOT require yet. REVIEWED, like `_REQUIRED_CHECKS`. A check that
 #: must run on every PR before it is made required belongs here, then moves up.
-_GUARDED_NOT_YET_REQUIRED: tuple[str, ...] = ("proof lines",)
+_GUARDED_NOT_YET_REQUIRED: tuple[str, ...] = ()
 
 #: A condition that reads the PR's base branch can reintroduce the filter one level down.
 _BASE_REF_IN_CONDITION = re.compile(r"\bbase_ref\b|pull_request\.base\.ref\b")
@@ -283,7 +285,8 @@ _GITHUB_ACTIONS_APP_ID = 15368
 #: field with `gh api repos/MudwoodLabs/pyrxd/branches/main/protection`, read 2026-09-25 after
 #: required signatures were switched off, again 2026-10-07 after the two test checks were added
 #: (every other field unchanged), and again 2026-10-07 after `counter-leg artifacts rebuild` was
-#: added (every other field unchanged). The check list is built from `_REQUIRED_CHECKS`, so the
+#: added (every other field unchanged). `proof lines` was added 2026-12-23; that day only the check
+#: list and its app ids were re-read, not the other fields. The check list is built from `_REQUIRED_CHECKS`, so the
 #: two reviewed copies in this file cannot disagree with each other.
 _LIVE_PROTECTION: dict[str, Any] = {
     "required_status_checks": {

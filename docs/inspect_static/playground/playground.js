@@ -337,7 +337,7 @@ function showExport() {
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 10000);
-      status.textContent = `Saved ${out.filename}: ${out.files.length} files. Unzip it and follow its README.md (it needs Python 3.10+ and docker).`;
+      status.textContent = `Saved ${out.filename}: ${out.files.length} files. Unzip it and follow its README.md (it needs Python 3.11+ and docker).`;
     },
   }, "Download project");
   note.replaceChildren(

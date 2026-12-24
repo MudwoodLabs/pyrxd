@@ -241,7 +241,8 @@ function makeServer(table, requested, hooks) {
 }
 
 async function main() {
-  const spec = JSON.parse(readFileSync(0, "utf8"));
+  // Buffer, then decode: nodejs/node#66341 (issue #1009).
+  const spec = JSON.parse(readFileSync(0).toString("utf8"));
   const requested = [];
   const glueCalls = [];
   const bindingCalls = [];

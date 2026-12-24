@@ -13,7 +13,7 @@ authors = [
 ]
 license = "Apache-2.0"
 readme = "README.md"
-requires-python = ">=3.10,<4.0"
+requires-python = ">=3.11,<4.0"
 keywords = ["radiant", "rxd", "blockchain", "glyph", "nft", "ft", "dmint", "gravity", "atomic-swap", "bip32", "bip39", "bip44", "electrumx"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -21,7 +21,7 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
+    # The oldest version listed here matches `requires-python` above.
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Security :: Cryptography",
@@ -42,9 +42,6 @@ dependencies = [
     # transitive dep in most environments.
     "cryptography>=50.0.2",
     "pycryptodomex>=3.24.2,<4.0.0",
-    # tomllib backport for Python 3.10 (stdlib tomllib lands in 3.11).
-    # pyrxd.cli.config falls back to this when running on 3.10.
-    "tomli>=2.4,<3.0; python_version < '3.11'",
     # Floor deliberately kept at 15.0.1, NOT the newest release. pyrxd uses only the stable
     # websockets API (connect/send/recv/close/WebSocketException), identical from 13 through 16,
     # so a higher floor buys nothing and costs coexistence: `web3` (every 7.x) caps
@@ -321,10 +318,9 @@ test = "pytest -n auto"
 # green. A gate that fails on hundreds of pre-existing errors gets switched off. To widen it,
 # clear a module's errors FIRST, then add its path here.
 #
-# `python_version` below is 3.10 — the floor in `requires-python` — so mypy reports a
-# 3.11+ stdlib symbol as an error (`Module "datetime" has no attribute "UTC"`). Exactly
-# that defect shipped to CI from a 3.12 dev machine and failed only the 3.10 job; it
-# would have been caught here had the file been in scope.
+# `python_version` below is 3.11 — the floor in `requires-python` — so mypy reports a
+# 3.12+ stdlib symbol as an error. That class of defect (an API newer than the floor)
+# has shipped to CI from a 3.12 dev machine and failed only the oldest-version job.
 #
 # `glyph/relationships.py`, `glyph/authority.py` and `glyph/burn.py` were --strict clean
 # and tried here once before; adding them was REVERTED because past some point mypy
@@ -346,7 +342,7 @@ test = "pytest -n auto"
 # call sites accepting `str` where `GlyphRef.__post_init__` expects `Txid` — safe at
 # runtime since that constructor coerces, but not typed correctly; missing generic type
 # args; two return-type annotations; one `typing.assert_never` needing
-# `typing_extensions` on the 3.10 floor; and two Optional mismatches that were traced to
+# `typing_extensions` on the floor of the time; and two Optional mismatches that were traced to
 # unreachable `None`s, not real bugs — see `glyph/burn.py`'s `_is_int` and
 # `glyph/builder.py`'s `prepare_ft_deploy_reveal` for how each was resolved). Fixed on
 # this branch; re-verify with a cold cache before ever reverting this scope again — do
@@ -495,13 +491,9 @@ dev = [
     "gitpython>=3.2.1",
     # Transitive security floor (dev-only): pre-commit -> virtualenv pulls filelock, which had
     # lock-file races and Windows soft-lock recovery bugs patched in 4.3.0 (GHSA-fmp2-7mgr-gp5h,
-    # GHSA-jcf5-mpj4-xfg8 and others; the full list is in ci/poetry-pin.in). filelock 4.2.0+
-    # requires Python >= 3.11, so the floor applies from 3.11 only. Dev-scope only: filelock is
-    # not a pyrxd runtime dependency and never ships in the published package.
-    "filelock>=4.3.0; python_version >= '3.11'",
-    # No patched filelock installs on 3.10. Without this unfloored entry Poetry has no filelock
-    # candidate for 3.10 and the lock fails to resolve.
-    "filelock; python_version < '3.11'",
+    # GHSA-jcf5-mpj4-xfg8 and others; the full list is in ci/poetry-pin.in). Dev-scope only:
+    # filelock is not a pyrxd runtime dependency and never ships in the published package.
+    "filelock>=4.3.0",
 ]
 test = [
     "bandit[toml]>=1.9.4,<2.0.0",
@@ -523,6 +515,13 @@ test = [
 ]
 docs = [
     "furo>=2025.12,<2026.0",
+    # Transitive security floor (docs only): furo -> beautifulsoup4 -> soupsieve.
+    # GHSA-7g44-g9rc-x53w and GHSA-6655-6qjp-jx7x are fixed in 3.0.2; GHSA-mmhr-3c5m-f64f is
+    # fixed only in 4.0.0, which needs Python >= 3.11.5 (so does every release from 3.0.2 on).
+    # No patched release installs on 3.11.0 to 3.11.4: the floor applies from 3.11.5, and the
+    # unfloored entry gives Poetry a candidate for the older patch releases.
+    "soupsieve>=4.0.0; python_full_version >= '3.11.5'",
+    "soupsieve; python_full_version < '3.11.5'",
     "myst-parser>=4.0.1,<5.0.0",
     "sphinx>=8.1.3,<9.0.0",
     "sphinx-autobuild>=2024.10.3,<2025.0.0",
@@ -535,7 +534,7 @@ skips = []
 
 [tool.mypy]
 strict = true
-python_version = "3.10"
+python_version = "3.11"
 exclude = ["tests/"]
 # Resolve `pyrxd` from THIS checkout's src/, never from whatever is installed in the venv.
 # Without it, `mypy scripts/foo.py` on its own resolved the package out of site-packages and
@@ -700,7 +699,7 @@ venv = "env"
 reportMissingImports = true
 reportMissingTypeStubs = false
 
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 pythonPlatform = "Linux"
 
 executionEnvironments = [
