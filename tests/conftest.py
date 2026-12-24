@@ -106,15 +106,13 @@ except ImportError:
 def pytest_collection_modifyitems(config, items):
     """Put every test already marked ``integration`` in one xdist group.
 
-    This marks nothing new (see the note above). It is meant to keep the regtest tests on one
-    worker under ``--dist loadgroup``, but with pytest 9.2 and pytest-xdist 3.8 the group is lost:
-    xdist renames ``item._nodeid`` and pytest 9.2 reads ``item._id``, so every grouped test is
-    spread as under ``load``. Even a static ``xdist_group`` mark is spread. The node-backed suites
-    do not rely on it: each worker names its own containers (tests/_xdist_names.py), and
-    ``pytest_configure`` below refuses ``-n`` for the one kind that cannot, a suite bound to a node it
-    did not start (tests/_node_optins.py). Without xdist nothing is marked (the marker would be unknown).
-    ``tryfirst``: xdist registers its own hook later, so without it xdist reads the groups before
-    this adds them."""
+    This marks nothing new (see the note above). Under ``--dist loadgroup`` it keeps those tests on
+    one worker (pytest-xdist 3.9, pinned in pyproject.toml). It does not replace per-worker
+    container names (tests/_xdist_names.py): ``pytest_configure`` below still refuses ``loadgroup``
+    for the node-backed suites, and refuses ``-n`` altogether for a suite bound to a node it did not
+    start (tests/_node_optins.py). Without xdist nothing is marked (the marker would be unknown).
+    ``tryfirst`` runs this before the other collection hooks; xdist itself reads the marks after all
+    of them, in ``pytest_collection_finish``."""
     if not config.pluginmanager.hasplugin("xdist"):
         return
     for item in items:
@@ -126,9 +124,11 @@ def pytest_collection_modifyitems(config, items):
 # Sharding: `--test-shard K/N` runs the K-th of N slices of whatever was collected.
 #
 # CI (.github/workflows/ci.yml) runs the suite as N shard jobs per Python version and a gate job,
-# named `test (<version>)`, that combines their coverage. Item i goes to shard (i mod N) + 1, in
-# collection order, so the parametrizations of one slow test land in different shards. Every shard
-# collects the WHOLE suite and then deselects, which is what lets two things stay exact:
+# named `test (<version>)`, that combines their coverage. The split balances the shards by recorded
+# duration (tests/test_durations.json), test by test, so the parametrizations of one slow test can
+# land in different shards. It is computed from the collected nodeids and that file alone
+# (tests/_test_shards.py, shard_indices). Every shard collects the WHOLE suite and then deselects,
+# which is what lets two things stay exact:
 #   * the gate compares the union of the ids each shard REPORTED a result for (`--test-shard-ids`)
 #     against its own unsharded collection, so a test in no shard, in two, or selected but never
 #     reported fails the run. That is defence in depth: in CI's xdist runs every early stop seen
@@ -168,9 +168,9 @@ class _ShardSelection:
             _collected_funcs.update(funcs)
         else:
             config.workeroutput["pyrxd_collected_funcs"] = funcs  # type: ignore[attr-defined]
-        from tests._test_shards import shard_indices
+        from tests._test_shards import load_durations, shard_indices
 
-        keep = set(shard_indices(len(items), self.shard, self.shards))
+        keep = set(shard_indices([item.nodeid for item in items], self.shard, self.shards, load_durations()))
         selected = [item for i, item in enumerate(items) if i in keep]
         config.hook.pytest_deselected(items=[item for i, item in enumerate(items) if i not in keep])
         items[:] = selected
@@ -193,11 +193,12 @@ class _ShardSelection:
 def pytest_configure(config: pytest.Config) -> None:
     # The node-backed suites name their node per worker (tests/_xdist_names.py), but a module's tests
     # share that node and some read what an earlier test left behind, so a module must stay on one
-    # worker: `--dist loadfile` or `loadscope`. `load`, and `loadgroup` (which groups nothing with
-    # pytest 9.2, see pytest_collection_modifyitems), spread it. A suite bound to a node it did not
-    # start (XDIST_SERIAL_ONLY) shares that chain with every worker and cannot run under -n at all.
-    # Refuse before any worker starts, for both of xdist's ways to start workers: `-n N` and `--tx`
-    # specs (which run without `-n`).
+    # worker: `--dist loadfile` or `loadscope`. `load` spreads it. `loadgroup` is refused too: it
+    # keeps together only tests carrying an `xdist_group` mark, and this guard does not rely on every
+    # node-backed module carrying one. A suite bound to a node it did not start (XDIST_SERIAL_ONLY)
+    # shares that chain with every worker and cannot run under -n at all. Refuse before any worker
+    # starts, for both of xdist's ways to start workers: `-n N` and `--tx` specs (which run without
+    # `-n`).
     parallel = getattr(config.option, "numprocesses", None) or getattr(config.option, "tx", None)
     if parallel and not hasattr(config, "workerinput"):
         from tests._node_optins import optins_set_in, serial_only_optins_set_in

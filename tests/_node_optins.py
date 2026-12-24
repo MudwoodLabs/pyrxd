@@ -2,9 +2,8 @@
 
 Derived, never typed: a node-backed module skips unless its opt-in is set, and says so with
 ``pytest.skip("<NAME> not set (opt-in ...")``. Those suites start and remove containers by name.
-Each name is suffixed per xdist worker (tests/_xdist_names.py), so they run under ``-n``; nothing
-else would keep them apart, since ``--dist loadgroup`` groups nothing with pytest 9.2 and
-pytest-xdist 3.8 (xdist renames ``item._nodeid``; pytest 9.2 reads ``item._id``).
+Each name is suffixed per xdist worker (tests/_xdist_names.py), so they run under ``-n``; the
+suffix is what keeps one worker's containers apart from another's.
 
 Under ``-n`` they need ``--dist loadfile`` (or ``loadscope``): a module's tests share its node and
 some read what an earlier test left in a module fixture, so a module must stay on one worker.

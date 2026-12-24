@@ -379,9 +379,9 @@ typecheck = """mypy \
   scripts/radiant_mainnet_chainio.py \
   scripts/_dust_swap_shared.py"""
 coverage-security = 'pytest tests/security/ -o "addopts=" --cov=pyrxd.security --cov-fail-under=100'
-# `--dist loadgroup` is meant to keep the `integration` group on one worker, but with pytest 9.2 it
-# groups nothing (tests/conftest.py). The node-backed suites name their containers per worker
-# (tests/_xdist_names.py); tests/conftest.py refuses `-n` only for a suite bound to the operator's node.
+# `--dist loadgroup` keeps the `integration` group on one worker (tests/conftest.py). The
+# node-backed suites name their containers per worker (tests/_xdist_names.py). With a node opt-in
+# set, tests/conftest.py refuses this task's `-n --dist loadgroup`; run those suites under `loadfile`.
 coverage-overall = 'pytest tests/ -o "addopts=" -n auto --dist loadgroup --cov=pyrxd --cov-fail-under=85'
 # `task check-private-links` ensures tracked docs (and staged additions) don't
 # link to gitignored paths. Catches leaks where a public doc references a
@@ -505,7 +505,7 @@ test = [
     "pytest-mock<3.17.1",
     "pytest-runner",
     # `-n auto` for the offline suite in CI (`ci.yml`) and `task test` / `task coverage-overall`.
-    "pytest-xdist==3.8.0",
+    "pytest-xdist==3.9.0",
     "shellcheck-py==0.11.0.1",
     # ETH counter-chain integration suites (tests/test_xchain_eth_*.py) drive a live anvil node
     # through web3. Previously undeclared: the suites were importable only if a developer happened
