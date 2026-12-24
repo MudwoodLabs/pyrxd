@@ -16,14 +16,18 @@ The tower now treats such a record as an UNRECORDED lock:
   ``resume_interrupted_fund``, both autonomy flags False, and its own situation tags;
 * those rules run only once the BTC side gives a reason (:func:`unrecorded_fund_engaged`): a spender
   is seen, or some source reports the funding at least ``min(G, t_btc)`` deep. Before that the record
-  is watched: the BTC reads still run every tick, but the covenant is not read and nothing pages, so a
-  healthy fund pages nothing (Mythos review of #891, F3). The exception is a tick whose outspend
-  sources all fail: that is a reconcile error, as for a recorded lock;
-* a fund not yet engaged that could no longer be refunded before t_rxd if it confirmed now
-  (:func:`unrecorded_fund_too_late`, a rule with no margin, over the covenant's depth as a quorum of RXD
-  sources vouches for it) pages ``PAGE_SQUEEZED`` (CRITICAL, #982): the maker could refund the covenant
-  at t_rxd and still claim the BTC. The page says to double-spend the funding input and then end the
-  record with ``abandon_unfunded`` (#983). That depth is read only from an RXD source with
+  is watched: the BTC reads still run every tick, but the covenant's lock height is not read and
+  nothing pages but the too-late rule below, so a fund in flight pages nothing until that rule is due
+  (Mythos review of #891, F3). The exception is a tick whose outspend sources all fail: that is a
+  reconcile error, as for a recorded lock;
+* a fund that nothing spends and that could no longer be refunded before t_rxd if it confirmed now
+  (or, when a quorum of BTC sources sees it ``d`` deep, from that depth) pages ``PAGE_SQUEEZED``
+  (CRITICAL, #982) over the WATCH or resume WARN of those rules, and over any of their pages when a
+  quorum does not see it engaged (:func:`unrecorded_fund_too_late`, a rule with no margin, over the
+  covenant's depth as a quorum of RXD sources vouches for it): the maker could refund the covenant at
+  t_rxd and still claim the BTC. For an unconfirmed fund the page says to double-spend the funding
+  input and then end the record with ``abandon_unfunded`` (#983); for a confirmed one, to record the
+  lock and refund. A spend seen keeps the BTC_LOCKED decision. That depth is read only from an RXD source with
   ``covenant_confirmations_by_quorum``, and a failed read pages nothing (F3 above), so a single-source
   tower keeps the pre-#982 silence (combined Mythos pass, 1.1);
 * a fund that went quiet (BTC confirmed at least ``G`` deep on some source, nothing else due) pages

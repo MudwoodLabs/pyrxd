@@ -194,8 +194,8 @@ class Observations:
     btc_unrecorded_fund_deepest: Confirmations | None = None
     btc_unrecorded_fund_grace_blocks: int | None = None
     #: The covenant's depth, as a quorum and a majority of the RXD sources vouch for it, read for an
-    #: unrecorded fund that has not engaged (#982). ``None``: not read (a source without the quorum
-    #: read, a failed read, or a fund already engaged), or the covenant is not seen by enough sources.
+    #: unrecorded fund that nothing spends (#982). ``None``: not read (a source without the quorum
+    #: read, a failed read, or a spend seen), or the covenant is not seen by enough sources.
     btc_unrecorded_fund_covenant_confs: Confirmations | None = None
 
     def __post_init__(self) -> None:
@@ -765,8 +765,8 @@ SITUATION_LEGACY_BTC_UNSPENT = "legacy_btc_unspent"
 SITUATION_BTC_REFUND_NEVER_LOCKED = "btc_refund_never_locked"
 #: The PAGE_RESUME_FUND situation: an unrecorded BTC fund some source sees at the grace depth (#842).
 SITUATION_UNRECORDED_FUND_STOPPED = "unrecorded_fund_stopped"
-#: An unrecorded BTC fund that has not engaged, and that could no longer be refunded before t_rxd if it
-#: confirmed now (#982).
+#: An unrecorded BTC fund that nothing spends, and that could no longer be refunded before t_rxd if it
+#: confirmed now, or from the depth a quorum of BTC sources sees it at (#982).
 SITUATION_UNRECORDED_FUND_TOO_LATE = "unrecorded_fund_too_late"
 #: The prefix on every situation of a page decided over an unrecorded fund's BTC_LOCKED view (#842), so
 #: an ACK given before ``resume_interrupted_fund`` never carries over to the recorded swap's page.
@@ -1548,13 +1548,14 @@ def _decide_unrecorded_btc_fund(
             low_corroboration=corr,
         )
     deepest = obs.btc_unrecorded_fund_deepest
+    spend_seen = obs.maker_has_claimed_btc or obs.btc_spenders_named
+    seen = "no source reports it" if deepest is None else f"the deepest source reports {deepest} conf"
     if not unrecorded_fund_engaged(
         record,
-        spend_seen=obs.maker_has_claimed_btc or obs.btc_spenders_named,
+        spend_seen=spend_seen,
         deepest_confirmations=deepest,
         grace_blocks=grace,
     ):
-        seen = "no source reports it" if deepest is None else f"the deepest source reports {deepest} conf"
         late = _unrecorded_fund_too_late_page(record, obs, policy, safety_window_blocks, seen=seen)
         if late is not None:
             return late
@@ -1569,18 +1570,21 @@ def _decide_unrecorded_btc_fund(
         policy=policy,
         safety_window_blocks=safety_window_blocks,
     )
-    # Engaged on the deepest source's word, or on a spender, but not on a quorum's: one lying BTC source
-    # must not turn the too-late page into a WATCH or a resume WARN (review of #1058, finding 1). A
-    # claim or refund page of the BTC_LOCKED rules stands.
-    if inner.intent in (Intent.WATCH, Intent.PAGE_RESUME_FUND) and not unrecorded_fund_engaged(
-        record,
-        spend_seen=False,
-        deepest_confirmations=obs.btc_funding_confirmations,
-        grace_blocks=grace,
-    ):
-        late = _unrecorded_fund_too_late_page(
-            record, obs, policy, safety_window_blocks, seen=f"the deepest source reports {deepest} conf"
+    # With nothing spending the HTLC, a too-late fund pages CRITICAL over the WATCH or resume WARN of the
+    # BTC_LOCKED rules, however deep it is (re-review of #1058, finding 3), and over any of their pages
+    # when a quorum does not see it engaged, so one lying BTC source cannot swap the page for its own
+    # advice (review of #1058, finding 1; re-review N5). A spend seen (the maker's claim, which makes p
+    # public, or any other) keeps the BTC_LOCKED decision: the too-late advice would hide it (N1).
+    if not spend_seen and (
+        inner.intent in (Intent.WATCH, Intent.PAGE_RESUME_FUND)
+        or not unrecorded_fund_engaged(
+            record,
+            spend_seen=False,
+            deepest_confirmations=obs.btc_funding_confirmations,
+            grace_blocks=grace,
         )
+    ):
+        late = _unrecorded_fund_too_late_page(record, obs, policy, safety_window_blocks, seen=seen)
         if late is not None:
             return late
     lead = (
@@ -1643,29 +1647,38 @@ def _unrecorded_fund_too_late_page(
     when = f"t_rxd opens in {left} RXD block(s)" if left > 0 else f"t_rxd opened {-left} RXD block(s) ago"
     deep = int(depth) if depth is not None else 0
     confirmed = deep >= 1
-    fund = (
-        f"a quorum of BTC sources sees it {deep} deep, so its refund is buried in {needed} RXD block(s)"
-        if confirmed
-        else "a fund confirming now has its refund buried in " + str(needed) + " RXD block(s)"
-    )
-    action = (
-        f"the fund is confirmed: run {_STEP_RESUME_FUND} to record the lock (a confirmed fund is recorded, "
-        "not re-sent), then taker_refund_btc once t_btc has passed; the maker can claim first"
-        if confirmed
-        else (
-            "if the fund is not confirmed, double-spend its funding input to your own wallet and do not run "
-            f"{_STEP_RESUME_FUND} (it re-sends the bytes); once that spend is buried, end the record with "
-            f"abandon_unfunded. If sources you trust see it confirmed, run {_STEP_RESUME_FUND} to record the "
-            "lock, then taker_refund_btc once t_btc has passed"
+    deepest = obs.btc_unrecorded_fund_deepest
+    # A source sees it mined but no quorum depth was read: say so, and lead with checking (re-review N2).
+    unread = depth is None and deepest is not None and int(deepest) >= 1
+    if confirmed:
+        fund = f"a quorum of BTC sources sees it {deep} deep, so its refund is buried in {needed} RXD block(s)"
+        risk = "These bytes are confirmed, so the maker can refund the covenant at t_rxd and still claim the BTC."
+        action = (
+            f"the fund is confirmed: run {_STEP_RESUME_FUND} to record the lock (a confirmed fund is recorded, "
+            "not re-sent), then taker_refund_btc once t_btc has passed; the maker can claim first"
         )
-    )
+    else:
+        fund = (
+            "no quorum depth was read for it" if unread else "no quorum of BTC sources sees it confirmed"
+        ) + f", and a fund confirming now has its refund buried in {needed} RXD block(s)"
+        risk = "If these bytes confirm, the maker can refund the covenant at t_rxd and still claim the BTC."
+        double_spend = (
+            f"double-spend its funding input to your own wallet and do not run {_STEP_RESUME_FUND} (it re-sends "
+            "the bytes); once that spend is buried, end the record with abandon_unfunded"
+        )
+        resume = f"run {_STEP_RESUME_FUND} to record the lock, then taker_refund_btc once t_btc has passed"
+        action = (
+            f"a source reports the fund {int(deepest)} deep but no quorum depth was read: check it on sources "
+            f"you trust. If it is confirmed, {resume}; if it is not, {double_spend}"
+            if unread and deepest is not None
+            else f"if the fund is not confirmed, {double_spend}. If sources you trust see it confirmed, {resume}"
+        )
     return Decision(
         Intent.PAGE_SQUEEZED,
         reason=(
             f"{record.state.value} with an unrecorded BTC fund {txid}: {seen}. The covenant is {int(covenant)} conf "
             f"deep (vouched for by a quorum of RXD sources), so {when}; {fund} (t_btc and burial in RXD blocks, "
-            "plus the safety window). If these bytes confirm, the maker can refund the covenant at t_rxd and "
-            "still claim the BTC. Not autonomous."
+            f"plus the safety window). {risk} Not autonomous."
         ),
         recommended_action=action,
         deadline_rxd_height=ChainHeight(max(0, int(obs.now_rxd_height) + left)),

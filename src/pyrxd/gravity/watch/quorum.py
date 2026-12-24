@@ -335,9 +335,10 @@ class ChainObserver(Observer):
         tip = await self._rxd.tip_height()
         deepest = await self._deepest_funding_confirmations(locator.funding_outpoint.txid)
         fields = await self._observe_btc(view, None)
+        spend_seen = bool(fields["maker_has_claimed_btc"] or fields.get("btc_spenders_named", False))
         engaged = unrecorded_fund_engaged(
             record,
-            spend_seen=bool(fields["maker_has_claimed_btc"] or fields.get("btc_spenders_named", False)),
+            spend_seen=spend_seen,
             deepest_confirmations=deepest,
             grace_blocks=self._unrecorded_grace,
         )
@@ -345,14 +346,10 @@ class ChainObserver(Observer):
         vouched: Confirmations | None = None
         if engaged:
             tip, asset_locked = await self._asset_lock(view, tip)
-        # Unless a quorum sees the fund engaged: the deepest source alone must not take the too-late
-        # page away (review of #1058, finding 1).
-        if not unrecorded_fund_engaged(
-            record,
-            spend_seen=False,
-            deepest_confirmations=fields.get("btc_funding_confirmations"),
-            grace_blocks=self._unrecorded_grace,
-        ):
+        # For the too-late rule (#982) whenever nothing spends the HTLC, however deep the fund is: the
+        # deepest source alone must not take the page away (review of #1058, finding 1), and a fund a
+        # quorum sees engaged can still be too late (re-review, finding 3). A failed read pages nothing.
+        if not spend_seen:
             vouched = await self._covenant_confirmations_by_quorum(view)
         return Observations(
             now_rxd_height=tip,
@@ -366,11 +363,11 @@ class ChainObserver(Observer):
         )
 
     async def _covenant_confirmations_by_quorum(self, record: SwapRecord) -> Confirmations | None:
-        """The covenant's depth as a quorum of RXD sources vouches for it, for an unrecorded fund that has
-        not engaged (#982), or ``None``. Read only through the source's optional
+        """The covenant's depth as a quorum of RXD sources vouches for it, for an unrecorded fund that
+        nothing spends (#982), or ``None``. Read only through the source's optional
         ``covenant_confirmations_by_quorum`` (:class:`~pyrxd.gravity.watch.adapters.MultiSourceRxdChainSource`):
         a single source, or one without it, reads nothing here. A failed read is ``None`` and pages
-        nothing: before engagement an RXD source below quorum must not page a healthy fund every tick
+        nothing: an RXD source below quorum must not page a healthy fund every tick
         (Mythos review of #891, F3), so this read can raise a page, never an error."""
         outpoint = record.radiant_covenant_outpoint
         read = getattr(self._rxd, "covenant_confirmations_by_quorum", None)

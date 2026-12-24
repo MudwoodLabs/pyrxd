@@ -17,14 +17,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   regtest or testnet) shows a funding input spent, at least 6 and at least `btc_claim_reorg_depth`
   deep in a block they agree on, by another transaction that does not pay the HTLC
   (`pyrxd.btc_wallet.disposition.read_btc_funding_conflict`). Any source that names the funding
-  transaction as a spender, or reports it mined, keeps the refusal, and an input any source holds
-  unspent proves nothing. A read the sources did not answer raises a retryable `NetworkError`. It
+  transaction as a spender, or reports it mined, or names a spender that pays the HTLC, keeps the
+  refusal, at whichever input it reads that; an input any source holds unspent proves nothing. When
+  the reads that failed could still complete the proof, it raises a retryable `NetworkError`. It
   cannot see BTC sent to the HTLC by a transaction with other inputs.
 
 ### Fixed
 
-- **The watchtower pages an unrecorded BTC fund that has not engaged once it is too late to refund
-  (#982).** Such a fund was watched in silence even past t_rxd. The tower now pages `PAGE_SQUEEZED`
+- **The watchtower pages an unrecorded BTC fund once it is too late to refund (#982).** A fund that
+  had not engaged was watched in silence even past t_rxd. While nothing spends the HTLC, the tower now
+  pages `PAGE_SQUEEZED`
   (CRITICAL, situation `unrecorded_fund_too_late`) once a fund confirming now could no longer have its
   refund mature and buried before t_rxd, less the safety window (crediting the fund's depth where a
   quorum of BTC sources sees it confirmed). The rule has no margin, and the covenant's age comes from a

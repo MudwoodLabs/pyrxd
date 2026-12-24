@@ -642,12 +642,69 @@ async def test_a_young_covenant_pages_nothing(tmp_path):
     assert w.channel.sent == [] and w.rxd.vouched_reads == 3
 
 
-async def test_an_engaged_fund_reads_no_quorum_depth(tmp_path):
-    """Once engaged, the BTC_LOCKED rules decide on the covenant's own read; the quorum read is for a
-    fund not yet engaged only."""
+async def test_an_engaged_fund_nothing_spends_still_reads_the_quorum_depth(tmp_path):
+    """A fund a quorum sees engaged can still be too late (re-review of #1058, finding 3), so the quorum
+    read runs while nothing spends the HTLC; a spend seen stops it (test below)."""
     w = _quorum_tower(tmp_path, depth=G)
     obs = await w.observe()
+    assert obs.btc_unrecorded_fund_covenant_confs == COV_CONFS and w.rxd.vouched_reads == 1
+
+
+async def test_a_spend_seen_reads_no_quorum_depth(tmp_path):
+    w = _quorum_tower(tmp_path, depth=1)
+    w.chain.submit(w.chain.claim_tx())
+    obs = await w.observe()
+    assert obs.maker_has_claimed_btc is True
     assert obs.btc_unrecorded_fund_covenant_confs is None and w.rxd.vouched_reads == 0
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+async def test_a_maker_claim_keeps_the_lock_rules_decision_over_the_too_late_page(tmp_path, depth):
+    """The maker's claim makes p public; the too-late advice (double-spend, or refund "before the maker
+    claims") would hide it (re-review of #1058, N1). Its decision is the recorded-lock rules'."""
+    w = _quorum_tower(tmp_path, depth=max(depth, 1))
+    w.chain.submit(w.chain.claim_tx())
+    if depth == 0:
+        w.chain.at_depth(0)
+    _age_to(w, _first_paging_depth(depth) + 2)
+    d = await w.decide()
+    assert d.situation != SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert "double-spend" not in (d.recommended_action or ""), d.recommended_action
+    assert "revealed p" in d.reason or d.intent is Intent.PAGE_CLAIM, d.reason
+
+
+async def test_a_fund_a_quorum_sees_engaged_still_pages_critical_once_too_late(tmp_path):
+    """At the grace depth a quorum sees the fund engaged, and the lock rules alone give the resume WARN.
+    Once its refund can no longer be buried before t_rxd less the window it pages CRITICAL, with the
+    confirmed fund's advice, and not a block earlier (re-review of #1058, finding 3)."""
+    w = _quorum_tower(tmp_path, depth=G)
+    first = _first_paging_depth(G)
+    _age_to(w, first - 1)
+    assert (await w.decide()).situation != SITUATION_UNRECORDED_FUND_TOO_LATE
+    _age_to(w, first)
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert d.recommended_action.startswith(f"the fund is confirmed: run {RESUME} to record the lock")
+    assert f"sees it {G} deep" in d.reason and "These bytes are confirmed" in d.reason, d.reason
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_one_btc_source_reporting_an_unseen_fund_deep_cannot_swap_the_page_for_a_refund_page(tmp_path, liar):
+    """No honest source sees the fund, so no quorum depth is read, and the lock rules alone page the
+    refund with a resume. The too-late page stands, saying the depth is unread and leading with a check
+    (re-review of #1058, N5 and N2), at index 0 and at a later index."""
+    w = _quorum_tower(tmp_path, depth=0)
+    w.chain.funding_seen = False
+    w.sources[liar].lie_funding_depth = G
+    w.near_t_rxd()
+    w.rxd.vouched = w.rxd.cov_confs
+    d = await w.decide()
+    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert "no quorum depth was read" in d.reason, d.reason
+    assert d.recommended_action.startswith(f"a source reports the fund {G} deep but no quorum depth was read")
+    assert "None conf" not in d.reason
 
 
 class _RxdOne:
