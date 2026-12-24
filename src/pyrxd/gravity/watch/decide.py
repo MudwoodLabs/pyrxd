@@ -194,8 +194,8 @@ class Observations:
     btc_unrecorded_fund_deepest: Confirmations | None = None
     btc_unrecorded_fund_grace_blocks: int | None = None
     #: The covenant's depth, as a quorum and a majority of the RXD sources vouch for it, read for an
-    #: unrecorded fund that nothing spends (#982). ``None``: not read (a source without the quorum
-    #: read, a failed read, or a spend seen), or the covenant is not seen by enough sources.
+    #: unrecorded fund, on every tick (#982). ``None``: not read (a source without the quorum read, or
+    #: a failed read), or the covenant is not seen by enough sources.
     btc_unrecorded_fund_covenant_confs: Confirmations | None = None
 
     def __post_init__(self) -> None:
@@ -765,14 +765,15 @@ SITUATION_LEGACY_BTC_UNSPENT = "legacy_btc_unspent"
 SITUATION_BTC_REFUND_NEVER_LOCKED = "btc_refund_never_locked"
 #: The PAGE_RESUME_FUND situation: an unrecorded BTC fund some source sees at the grace depth (#842).
 SITUATION_UNRECORDED_FUND_STOPPED = "unrecorded_fund_stopped"
-#: An unrecorded BTC fund that nothing spends, and that could no longer be refunded before t_rxd if it
-#: confirmed now, or from the depth a quorum of BTC sources sees it at (#982).
+#: An unrecorded BTC fund no quorum of BTC sources sees confirmed, that could no longer be refunded
+#: before t_rxd if it confirmed now (#982). A tick whose quorum depth read fails pages under this one.
 SITUATION_UNRECORDED_FUND_TOO_LATE = "unrecorded_fund_too_late"
 #: The same page once a quorum of BTC sources sees the fund confirmed: its advice is the opposite (record
 #: the lock and refund, not double-spend), so an ACK of the first must not silence it (re-review 2, R2).
 SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED = "unrecorded_fund_too_late_confirmed"
-#: The same page while a source names a spender of the HTLC and the recorded-lock rules only watch: one
-#: source naming any transaction must not silence it (re-review 2 of #1058, R1).
+#: The same page while a source names a spender of the HTLC, the recorded-lock rules only watch, and no
+#: quorum sees the fund confirmed: one source naming any transaction must not silence it (re-review 2
+#: of #1058, R1). With a quorum seeing it confirmed the page is ``..._CONFIRMED``, with the spend named.
 SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT = "unrecorded_fund_too_late_spent"
 #: The prefix on every situation of a page decided over an unrecorded fund's BTC_LOCKED view (#842), so
 #: an ACK given before ``resume_interrupted_fund`` never carries over to the recorded swap's page.
@@ -1700,16 +1701,26 @@ def _unrecorded_fund_too_late_page(
         )
     situation = SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED if confirmed else SITUATION_UNRECORDED_FUND_TOO_LATE
     if spent is not None:
+        # One source's word until sources the operator trusts confirm it: the advice keeps both branches,
+        # since a lying source must not turn "double-spend it" into "leave it" (re-review 3 of #1058, S1).
         seen += (
-            ", and a source names a spender of its HTLC, so the fund is mined or in a mempool and p may be "
-            "public. The rules for a recorded lock read: " + _sentence(spent.reason).rstrip(".")
+            ", and a source names a spender of its HTLC (one source's word until others show it; if it is "
+            "the maker's claim, p is public). The rules for a recorded lock read: "
+            + _sentence(spent.reason).rstrip(".")
         )
-        action = (
-            "a spender of the HTLC is named: do not double-spend the funding input. Check the spender on "
-            f"sources you trust; run {_STEP_RESUME_FUND} to record the lock, then follow the recorded swap's "
-            "pages (claim the asset with p if the maker revealed it, or taker_refund_btc once t_btc has passed)"
+        follow = (
+            f"run {_STEP_RESUME_FUND} to record the lock, then follow the recorded swap's pages (claim the "
+            "asset with p if the maker revealed it, or taker_refund_btc once t_btc has passed)"
         )
-        situation = SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT
+        if confirmed:
+            action = f"a spender of the HTLC is named and the fund is confirmed: {follow}"
+        else:
+            action = (
+                "a spender of the HTLC is named: check it and the fund on sources you trust. If they show the "
+                f"spender or the fund confirmed, do not double-spend: {follow}. If they show neither, "
+                f"{double_spend}"
+            )
+            situation = SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT
     return Decision(
         Intent.PAGE_SQUEEZED,
         reason=(

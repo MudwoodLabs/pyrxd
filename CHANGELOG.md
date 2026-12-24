@@ -19,7 +19,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`pyrxd.btc_wallet.disposition.read_btc_funding_conflict`). Any source that names the funding
   transaction as a spender, or reports it mined, or names a spender that pays the HTLC, keeps the
   refusal, at whichever input it reads that; an input any source holds unspent proves nothing, and an
-  input no source answered for holds the proof back. When the reads that failed could still complete
+  input fewer than a quorum of sources answered for holds the proof back. When the reads that failed could still complete
   the proof, it raises a retryable `NetworkError`. It cannot see BTC sent to the HTLC by a transaction
   with other inputs.
 

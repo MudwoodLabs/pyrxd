@@ -709,7 +709,8 @@ async def read_btc_funding_conflict(
     proof: BtcFundingConflict | None = None
     # Inputs whose failed reads could still complete the proof (re-review of #1058, N3 and finding 6).
     open_inputs = 0
-    # Inputs no source answered: a refusal there (a spender that pays the HTLC) is unread (re-review 2, R4).
+    # Inputs fewer than a quorum of sources answered for: a refusal there (a spender that pays the HTLC) is
+    # unread, since one lagging or lying "unspent" cannot stand for the rest (re-review 2, R4; re-review 3, S3).
     unread_inputs: list[str] = []
     for prevout in prevouts:
         txid, vout = _outpoint_of(prevout)
@@ -757,7 +758,7 @@ async def read_btc_funding_conflict(
                     "HTLC: the swap is funded by that transaction, not by none",
                 )
             named.setdefault(spender_txid, []).append(key)
-        if unanswered == len(readers):
+        if len(readers) - unanswered < vouch:
             unread_inputs.append(where)
             continue
         if proof is not None:
@@ -834,14 +835,15 @@ async def read_btc_funding_conflict(
     if proof is not None and unread_inputs:
         return answer(
             False,
-            f"{proof.reason}, but no source answered for the funding input(s) {', '.join(unread_inputs)}, where a "
+            f"{proof.reason}, but fewer than {vouch} source(s) answered for the funding input(s) "
+            f"{', '.join(unread_inputs)}, where a "
             "spender paying the HTLC would fund the swap",
             retryable=True,
         )
     if proof is not None:
         return proof
     if unread_inputs:
-        reasons.extend(f"{where}: no source answered" for where in unread_inputs)
+        reasons.extend(f"{where}: fewer than {vouch} source(s) answered" for where in unread_inputs)
         open_inputs += len(unread_inputs)  # a retry may prove the conflict at one of them
     return answer(
         False,

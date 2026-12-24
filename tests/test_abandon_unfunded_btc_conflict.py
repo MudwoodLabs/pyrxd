@@ -453,7 +453,27 @@ async def test_a_proof_with_another_input_no_source_answered_is_a_retryable_netw
     chain.add(_raw_tx([ins["a"]], [(5_000, b"\x00\x14" + b"\x66" * 20)]), height=HEAD - 20)
     chain.add(_raw_tx([ins["b"]], [(terms.btc_sats, htlc.scriptpubkey)]), height=HEAD - 20)
     coord, sink = await _coord(tmp_path, terms, funding, [_FailsFor(chain, ins["b"]) for _ in range(3)])
-    await _refused(coord, sink, exc=NetworkError, match="no source answered for the funding input")
+    await _refused(coord, sink, exc=NetworkError, match="answered for the funding input")
+
+
+@pytest.mark.parametrize("order", ["ab", "ba"])
+async def test_one_unspent_answer_for_another_input_does_not_let_a_proof_through(tmp_path, order):
+    """Two sources fail on input b and the third, lagging or lying, holds it unspent: fewer than a quorum
+    answered for b, so the proof at a waits for a retry (re-review 3 of #1058, S3)."""
+    terms = _terms()
+    htlc = htlc_for_terms(terms, network="bcrt")
+    ins = {k: t.BtcOutpoint(txid=os.urandom(32).hex(), vout=0).prevout_bytes() for k in "ab"}
+    funding = _raw_tx([ins[k] for k in order], [(terms.btc_sats, htlc.scriptpubkey)])
+    chain = _Chain()
+    chain.add(_raw_tx([ins["a"]], [(5_000, b"\x00\x14" + b"\x66" * 20)]), height=HEAD - 20)
+    chain.add(_raw_tx([ins["b"]], [(terms.btc_sats, htlc.scriptpubkey)]), height=HEAD - 20)
+    lagging = _Chain()
+    lagging.add(_raw_tx([ins["a"]], [(5_000, b"\x00\x14" + b"\x66" * 20)]), height=HEAD - 20)
+    lagging.height.update(chain.height)
+    lagging.raws.update(chain.raws)
+    sources = [_FailsFor(chain, ins["b"]), _FailsFor(chain, ins["b"]), _Source(lagging)]
+    coord, sink = await _coord(tmp_path, terms, funding, sources)
+    await _refused(coord, sink, exc=NetworkError, match="fewer than 2 source.s. answered for the funding input")
 
 
 class _OtherBlock(_Source):

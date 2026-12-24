@@ -519,8 +519,8 @@ def _age_to(w: _Tower, confs: int) -> None:
 def _first_paging_depth(funding_depth: int = 0) -> int:
     """The covenant depth from which a fund of this module's terms, *funding_depth* deep by a quorum (0:
     confirming now), could no longer have its refund buried before t_rxd less the safety window, by the
-    rule itself: ``t_btc + burial - d`` BTC blocks at the 2:1 block intervals of ``_policy``, plus 6."""
-    needed = -(-(T_BTC_BLOCKS + BURIAL - funding_depth) * 600 // 300) + 6
+    rule itself: ``max(0, t_btc - d) + burial`` BTC blocks at the 2:1 block intervals of ``_policy``, plus 6."""
+    needed = -(-(max(0, T_BTC_BLOCKS - funding_depth) + BURIAL) * 600 // 300) + 6
     return T_RXD + 2 - needed
 
 
@@ -664,8 +664,9 @@ async def test_a_spend_seen_still_reads_the_quorum_depth(tmp_path):
 @pytest.mark.parametrize("depth", [0, 1, 2])
 async def test_a_claim_the_lock_rules_only_watch_still_pages_critical_leading_with_the_spend(tmp_path, depth):
     """The maker's claim is in a mempool and the lock rules only watch ("maker revealed p"). Too late to
-    refund, the tower pages CRITICAL under its own situation, leading with the spend and never advising a
-    double-spend (re-review of #1058, N1; re-review 2, R1)."""
+    refund, the tower pages CRITICAL, leading with the spend: unconfirmed, the advice checks the spend
+    before any double-spend; confirmed, it follows the recorded swap (re-review N1; re-review 2, R1;
+    re-review 3, S1)."""
     w = _quorum_tower(tmp_path, depth=max(depth, 1))
     w.chain.submit(w.chain.claim_tx())
     if depth == 0:
@@ -673,9 +674,14 @@ async def test_a_claim_the_lock_rules_only_watch_still_pages_critical_leading_wi
     _age_to(w, _first_paging_depth(depth) + 2)
     (res,) = await w.reconciler().tick()
     d = res.decision
-    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT, d.reason
+    want = SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED if depth else SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT
+    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == want, d.reason
     assert "names a spender of its HTLC" in d.reason and "revealed p" in d.reason, d.reason
-    assert d.recommended_action.startswith("a spender of the HTLC is named: do not double-spend")
+    if depth:
+        assert d.recommended_action.startswith("a spender of the HTLC is named and the fund is confirmed: run")
+        assert "double-spend" not in d.recommended_action
+    else:
+        assert d.recommended_action.startswith("a spender of the HTLC is named: check it and the fund")
     assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
 
 
@@ -697,6 +703,9 @@ async def test_one_source_naming_an_unrelated_spender_cannot_silence_the_page(tm
     assert inner.intent is Intent.WATCH, inner.reason  # the premise: the lock rules alone would only watch
     d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
     assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT, d.reason
+    # One source's word must not drop the double-spend (re-review 3 of #1058, S1).
+    assert "one source's word" in d.reason and "mined or in a mempool" not in d.reason, d.reason
+    assert "If they show neither, double-spend its funding input" in d.recommended_action, d.recommended_action
 
 
 @pytest.mark.parametrize("fund_depth", [1, 7])
@@ -731,11 +740,16 @@ async def test_an_ack_of_the_double_spend_page_does_not_silence_the_confirmed_pa
     assert len(w.channel.sent) == 2 and w.channel.sent[-1].severity is Severity.CRITICAL
 
 
-@pytest.mark.parametrize("left,urgent", [(10, True), (30, False)])
-async def test_a_refund_page_that_falls_due_too_late_is_urgent(tmp_path, left, urgent):
+@pytest.mark.parametrize(
+    "depth,left,urgent",
+    [(T_BTC_BLOCKS + 1, 10, True), (T_BTC_BLOCKS + 4, 13, True), (60, 17, True), (T_BTC_BLOCKS + 1, 30, False)],
+)
+async def test_a_refund_page_that_falls_due_too_late_is_urgent(tmp_path, depth, left, urgent):
     """Past t_btc the lock rules page the refund at WARN. While the refund can no longer be buried before
-    t_rxd less the window it is urgent (CRITICAL); with time left it is not (re-review 2 of #1058, R3)."""
-    w = _quorum_tower(tmp_path, depth=w_depth_past_t_btc())
+    t_rxd less the window it is urgent (CRITICAL), however deep the fund: no refund is on the record, so
+    the burial is still owed in full (re-review 2 of #1058, R3; re-review 3, R3). With time left it is not."""
+    assert -(-BURIAL * 600 // 300) + 6 > 17, "every urgent case is one the full burial cannot meet"
+    w = _quorum_tower(tmp_path, depth=depth)
     _age_to(w, T_RXD - left + 1)
     (res,) = await w.reconciler().tick()
     d = res.decision
