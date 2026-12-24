@@ -21,7 +21,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refusal, at whichever input it reads that; an input any source holds unspent proves nothing, and an
   input fewer than a quorum of sources answered for holds the proof back. When the reads that failed might still complete
   the proof, it raises a retryable `NetworkError` (it can also do so where they could not: the safe
-  side). A Bitcoin Core reader cannot read the spender of an input more than 2,016 blocks old. It cannot see BTC sent to the HTLC by a transaction
+  side). A Bitcoin Core reader cannot find a mined spender of an input created more than 2,016 blocks
+  ago. It cannot see BTC sent to the HTLC by a transaction
   with other inputs.
 
 ### Fixed
@@ -36,8 +37,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   quorum and a majority of the RXD sources
   (`MultiSourceRxdChainSource.covenant_confirmations_by_quorum`), so one source over-reporting cannot
   raise it. A tower started with one RXD URL, and a tick whose quorum read fails, page nothing here. A
-  spender one BTC source serves and no quorum knows pages as an unassessable claim with the
-  double-spend check, not as a reconcile error. The page
+  spender one BTC source serves and no quorum knows pages as an unassessable claim, not as a
+  reconcile error; once too late it carries the double-spend check, and an ACK of it holds for one
+  safety window. The page
   is never autonomous.
 
 ## [0.30.0] — 2026-12-23

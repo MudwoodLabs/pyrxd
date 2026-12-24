@@ -35,6 +35,8 @@ from pyrxd.gravity.swap_state import SwapRecord
 from pyrxd.gravity.watch.decide import (
     SITUATION_ARMED_BTC_REFUND,
     SITUATION_CLAIM_RACE,
+    SITUATION_CLAIM_RACE_UNASSESSABLE,
+    SITUATION_UNRECORDED_FUND_PREFIX,
     Decision,
     Intent,
     LegacyCheck,
@@ -527,6 +529,16 @@ class Reconciler:
                         decision,
                         reason=decision.reason + _executor_outcome_note(executed),
                         situation=f"{SITUATION_ARMED_BTC_REFUND}:{executed.value if executed is not None else 'none'}",
+                    )
+                elif (decision.situation or "").startswith(
+                    SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE_UNASSESSABLE
+                ):
+                    # An unrecorded fund's claim whose depth no quorum reads (one source serving a spender
+                    # no other knows) keeps one situation for as long as the source lies, so an ACK of it
+                    # would hold until t_rxd and past it, over the refund pages it pre-empts. Each further
+                    # bound is a new situation, as for an armed claim (final re-review of #1058, 1).
+                    decision = dataclasses.replace(
+                        decision, situation=self._claim_situation(swap_id, decision.situation or "")
                     )
                 delivered = await self._safe_handle(swap_id, decision)
                 return ReconcileResult(swap_id, decision, alert_delivered=delivered, executed=executed)

@@ -1619,7 +1619,8 @@ def _decide_unrecorded_btc_fund(
     elif (
         spend_seen
         and not (obs.btc_funding_confirmations is not None and int(obs.btc_funding_confirmations) >= 1)
-        and _unrecorded_fund_too_late_page(record, obs, policy, safety_window_blocks, seen=seen) is not None
+        and (late_page := _unrecorded_fund_too_late_page(record, obs, policy, safety_window_blocks, seen=seen))
+        is not None
     ):
         # Its own situation, so an ACK of the page before it fell too late does not hold this one back
         # (re-review 5, finding 1); the check leads the action (finding 2).
@@ -1634,6 +1635,10 @@ def _decide_unrecorded_btc_fund(
             + " The spender is named while no quorum of BTC sources sees the fund confirmed, and a fund confirming"
             " now could no longer be refunded before t_rxd less the safety window (#982).",
             situation=(inner.situation or inner.intent.value) + SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX,
+            # The too-late deadline where the inner page has none (an unassessable claim; final re-review, 2).
+            deadline_rxd_height=inner.deadline_rxd_height
+            if inner.deadline_rxd_height is not None
+            else late_page.deadline_rxd_height,
         )
     lead = (
         f"the BTC fund {txid} pays this swap's HTLC but the record never took the lock (it is still "

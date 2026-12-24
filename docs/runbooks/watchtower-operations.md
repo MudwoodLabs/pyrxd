@@ -547,7 +547,7 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
   confirmed, their page leads with a check-then-double-spend step (if trusted sources show neither the
   spender nor the fund confirmed, double-spend as below) and takes the situation of their page plus
   `.too_late`, so an ACK given while there was time left does not hold it back. The page has four
-  situations, one per advice, so an ACK of one does not hold back another. One limit: an ACKed
+  situations, one per advice, so an ACK of one does not hold back another (except as noted below). One limit: an ACKed
   `..._spent`, `..._confirmed_spent` or claim page stays silent when a different spender (the maker's
   real claim, after a false one or after our own refund) takes the first one's place, because the
   situation is the same. The next page may be the `PAGE_SQUEEZED` claim race only a few blocks before
@@ -561,9 +561,10 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
     does not pay the HTLC, and no source reports the funding mined, names it as a spender, or holds
     that input unspent. Until then it refuses (a `NetworkError` when the reads that failed might still
     complete the proof: retry; it can also say so when they could not), and the page repeats. A
-    Bitcoin Core reader searches at most 2,016 blocks for a spender, from the block that created the
-    input to its tip, so a funding input created longer ago than that never reads on it, and the retry
-    never clears: prove the conflict on Esplora sources instead;
+    Bitcoin Core reader searches at most 2,016 blocks for a mined spender, from the block that created
+    the input to its tip, so on a funding input created longer ago than that it fails, and where its
+    answer is needed for the quorum the retry never clears: prove the conflict on Esplora sources
+    instead;
   - if a source reports the fund mined but no quorum depth was read, the page says so: check its
     depth on sources you trust before choosing between the two steps here. This variant shares the
     `unrecorded_fund_too_late` situation, so an ACK of either covers the other;
@@ -587,11 +588,15 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
   only costs time). In the same way, a claim page with the `.too_late`
   step and the plain claim page alternate when the RXD covenant-depth read or the BTC depth read fails
   on some ticks: each change of situation pages again, and a tick whose covenant-depth read failed
-  pages without the check-then-double-spend step (follow the last page that carried it). This is
-  accepted noise: the alternative is a failed read that silences the page.
+  pages without the check-then-double-spend step (follow the last page that carried it). A claim page
+  also switches to its unassessable form, and back, on ticks where the claim's depth read fails. This
+  is accepted noise: the alternative is a failed read that silences the page.
 
   A spender that one source serves and no quorum of sources knows (its depth cannot be read) pages
-  as an unassessable claim race with the same check-then-double-spend step, not as a reconcile error.
+  as an unassessable claim race, not as a reconcile error. Once it is too late and no quorum sees the
+  fund confirmed, the page carries the check-then-double-spend step and the too-late deadline; before
+  that it does not. An ACK of it holds for one safety window, then it pages again, so a source that
+  keeps serving such a spender cannot silence the refund pages it displaces.
 
   Limits: the page needs the default multi-source RXD reader (`MultiSourceRxdChainSource`). A
   tower started with one RXD URL (the CLI then uses that source alone), and a tick whose quorum depth
