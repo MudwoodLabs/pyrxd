@@ -61,6 +61,8 @@ SPOOFS = [
     "\u202eCDSU",  # right-to-left override
     "\u0412\u0422\u0421\u3164",  # Cyrillic ВТС, invisible Hangul filler
     "\u0412\u0422\u0421 \u3164",  # the same, filler as its own word
+    "\u0412\u0422\u0421 stra\u00dfe",  # Cyrillic ВТС beside Latin "straße" (ß has no ASCII skeleton)
+    "\u0412\u0422\u0421\u0451",  # Cyrillic ВТС + ё: NFD splits ё into е and a mark
 ]
 
 # Each carries a letter that reduces to no ASCII, so the whole-string rule cannot

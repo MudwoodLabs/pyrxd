@@ -49,8 +49,7 @@ The check looks for *mimicry*, not for foreign script:
   gives a softer "non-Latin script — verify by txid" advisory.
 * Known, accepted limit: a look-alike word next to a word that does not
   reduce to ASCII is not flagged when a space or punctuation separates them
-  (``"ВТС λ"``). The same holds if the other letter is a Latin one with no
-  ASCII base, such as ``ß``.
+  (``"ВТС λ"``).
 """
 
 from __future__ import annotations
@@ -94,11 +93,11 @@ def looks_confusable_with_latin(s: str) -> bool:
     2. **NFKC compatibility fold.** A non-ASCII character folds to Latin
        letters: Mathematical Bold ``"𝐔𝐒𝐃𝐂"``, fullwidth, circled, Roman
        numerals, ligatures.
-    3. **Whole-string collision** (TR39 whole-script confusable). The string
-       has a look-alike letter, and its skeleton, after NFD and dropping
-       combining marks and the invisible Hangul fillers, has at least one
-       ASCII letter and no non-ASCII Letter: ``"ВТС"`` reads as "BTC",
-       ``"ΤΟΚΕΝ"``, ``"Pay Ра1"``.
+    3. **Whole-string collision** (TR39 whole-script confusable). After NFD,
+       with combining marks and the invisible Hangul fillers dropped, every
+       Letter is common Latin or a look-alike whose skeleton is ASCII, and at
+       least one is such a look-alike: ``"ВТС"`` reads as "BTC", ``"ΤΟΚΕΝ"``,
+       ``"Pay Ра1"``, ``"ВТС straße"``, ``"ВТСё"``.
     4. **Mixed script within a word** (TR39 mixed-script). A word holds a
        look-alike letter and letters from more than one script:
        ``"casіno"``, ``"USDС"``, ``"ВNВ"``, ``"Сafé"``. A word is a run of
@@ -113,9 +112,7 @@ def looks_confusable_with_latin(s: str) -> bool:
 
     Known, accepted limit: a look-alike word next to an honest non-Latin
     word across a space, such as ``"ВТС λ"``, is not flagged. It renders as
-    "BTC λ", which is not identical to any all-Latin string. The same is
-    true when the other letter is one like ``ß`` that does not reduce to
-    ASCII, although "BTC straße" is all Latin.
+    "BTC λ", which is not identical to any all-Latin string.
 
     A True result is a warning signal, not proof of an attack; False is not
     proof that two names cannot be confused.
@@ -184,16 +181,25 @@ def _is_lookalike_letter(ch: str) -> bool:
 
 
 def _collides_with_latin(s: str) -> bool:
-    """True if the skeleton of *s*, marks and Hangul fillers dropped, has an
-    ASCII letter and no non-ASCII Letter."""
-    reduced = [
-        c
-        for c in unicodedata.normalize("NFD", skeleton(s))
-        if not unicodedata.category(c).startswith("M") and ord(c) not in _INVISIBLE_LETTERS
-    ]
-    return any(c.isascii() and c.isalpha() for c in reduced) and all(
-        c.isascii() or not unicodedata.category(c).startswith("L") for c in reduced
-    )
+    """True if *s* reads as an all-Latin string: after NFD, every Letter is either
+    common Latin or a look-alike whose skeleton is ASCII, and at least one is such a
+    look-alike. Combining marks and the invisible Hangul fillers are skipped.
+
+    Judged per character on the original letters, so a common-Latin letter that TR39
+    does not reduce (``ß``) does not hide a look-alike next to it (``"ВТС straße"``),
+    while a look-alike whose skeleton is not ASCII (Greek κ → ĸ) does not count
+    (``"κακο"`` is not flagged)."""
+    lookalikes = 0
+    for c in unicodedata.normalize("NFD", s):
+        if unicodedata.category(c).startswith("M") or ord(c) in _INVISIBLE_LETTERS:
+            continue
+        if not unicodedata.category(c).startswith("L") or _is_common_latin_letter(c):
+            continue
+        if _is_lookalike_letter(c) and all(x.isascii() for x in skeleton(c) if unicodedata.category(x).startswith("L")):
+            lookalikes += 1
+            continue
+        return False
+    return lookalikes > 0
 
 
 def _words(s: str) -> list[str]:
