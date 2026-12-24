@@ -913,16 +913,15 @@ code rather than assumed:
    like `トークン` or `中文` is not flagged — a warning that fires on
    every legitimate Japanese token is the false positive that trains a
    reader to ignore the real one.
-   Honest Cyrillic, Greek, Hebrew and Arabic names are no longer flagged
-   for their script alone. Each word is read on its own: a word whose
-   look-alike letters sit beside Latin or another script ("casіno"), or
-   one made only of look-alikes ("ВТС"), is flagged; "москва" is not. A
-   short honest word made only of look-alikes ("его") is still flagged in
-   a name or ticker; the description is read as prose, where such a word
-   passes beside words that show their script. Known limits: in a
-   description a look-alike word beside an honest word of its script
-   passes ("ВТС (биткоин)"), and small-capital look-alikes such as Greek
-   "τ" are not read as Latin.
+   Most honest Cyrillic, Greek, Hebrew and Arabic names are no longer
+   flagged for their script alone. Each word is read on its own: a word
+   whose look-alike letters sit beside Latin or another script ("casіno"),
+   or one with no letter that shows it is not Latin ("ВТС", "Віпапсе"), is
+   flagged; "москва" is not. An honest word with no such letter ("его",
+   "токен", "Україна") is still flagged in a name or ticker; the
+   description is read as prose, where such a word passes beside a word
+   that shows its script. Known limit: in a description a look-alike word
+   beside an honest word of its script passes ("ВТС (биткоин)").
 
    This paragraph described the check as live while
    `looks_confusable_with_latin` had **no production caller** — a

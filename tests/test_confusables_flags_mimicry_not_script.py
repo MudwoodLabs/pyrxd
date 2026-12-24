@@ -15,7 +15,14 @@ import pytest
 
 from pyrxd.glyph._confusables import _CONFUSABLE_MAP
 from pyrxd.glyph._inspect_core import _classify_raw_tx
-from pyrxd.glyph.confusables import _INVISIBLE_LETTERS, _is_latin_letter, _script, looks_confusable_with_latin
+from pyrxd.glyph.confusables import (
+    _DISTINCTIVE_LETTERS,
+    _INVISIBLE_LETTERS,
+    _is_latin_letter,
+    _reads_as_ascii,
+    _script,
+    looks_confusable_with_latin,
+)
 from pyrxd.glyph.types import GlyphMetadata, GlyphProtocol
 from tests.test_inspect_core_classification import _build_reveal_tx
 
@@ -34,15 +41,29 @@ HONEST = [
     "Łódź",
     "Café",
     "USD-Доллар",
-    "Токен BTC для всех",
     "Azərbaycan",  # ə is a Latin letter with no ASCII look, not a homoglyph
-    "\u0442\u043e\u043a\u0435\u043d",  # Russian токен: small-capital т and н are not read as Latin
+    "USD+Доллар",  # a symbol splits words, so "USD" and "Доллар" are read apart
+    "Ελλάδα",
+    "Αθήνα",  # θ reduces to O with an overlay stroke, which does not read as O
+    "Беларусь",
+    "Србија",
+    "Привет мир",
     "שלום עולם",
     "مرحبا بالعالم",
     # Ukrainian spells its apostrophe U+02BC, a modifier letter shared by all scripts.
     "п\u02bcять",
     "пам\u02bcять",
     "об\u02bcєкт",
+]
+
+# Honest, but flagged: every letter reads as Latin, or is one a reader can take for
+# Latin (т, н, г, п), so nothing shows the word is not Latin. The cost of closing the
+# bypasses the reviews found; pinned so a change to it is a decision.
+HONEST_BUT_FLAGGED = [
+    "\u0442\u043e\u043a\u0435\u043d",  # токен
+    "\u0423\u043a\u0440\u0430\u0457\u043d\u0430",  # Україна
+    "\u041c\u0430\u0440\u043e\u043a\u043a\u043e",  # Марокко
+    "\u0435\u0433\u043e",  # его
 ]
 
 # Running text with a short word made only of look-alikes ("его", "а", "ο", "Το").
@@ -100,6 +121,26 @@ SPOOFS = [
     "USD-\u0421 \u0442\u043e\u043a\u0435\u043d",  # hyphen splits off С
     "USD\u0001\u0421 \u0442\u043e\u043a\u0435\u043d",  # control character splits off С
     "\u0412\u0422\u0421 \u044c",  # Cyrillic ВТС beside a lone soft sign
+    # Found by the round-3 review: a letter TR39 does not map, but that passes for
+    # Latin, must not excuse the look-alikes around it.
+    "\u0420\u0430\u0443\u048e\u0430\u04cf",  # РауҎаӏ, "PayPal": Ҏ is P with a tick
+    "\u048e\u0415\u048e\u0415",  # ҎЕҎЕ, "PEPE"
+    "\u0415\u0422\u04a4",  # ЕТҤ, "ETH"
+    "\ua646\u041e\u0422\u0410",  # ꙆОТА, "IOTA"
+    "\u0410\u0440\u043e\u04cf\u04cf\u1c82",  # Ароӏӏᲂ, "Apollo": ᲂ is a narrow o
+    "\u0412\u0456\u043f\u0430\u043f\u0441\u0435",  # Віпапсе, "Binance": п passes for n
+    "\u0421\u043e\u0456\u043f\u044c\u0430\u0455\u0435",  # Соіпьаѕе, "Coinbase"
+    "\u1d1c\ua731\u1d05\u1d04",  # Latin small capitals ᴜꜱᴅᴄ, "USDC"
+    "\u0299\u1d1b\u1d04",  # ʙᴛᴄ, "BTC"
+    "\u144c\u1515\u15ea\u1455",  # Canadian syllabics, "USDC"
+    "\u2c88\u2ca6\u2c8e",  # Coptic, "ETH"
+    "SOL\u039bN\u039b",  # Latin with Greek Λ, "SOLANA"
+    "\u03b2TC",  # Greek β with Latin, "BTC"
+    "Bitc\u1c82in",  # Latin with Cyrillic narrow o
+    "\u051aNT",  # Cyrillic Ԛ with Latin, "QNT"
+    "\u057folana",  # Armenian տ with Latin, "solana"
+    "\u03c4\u03bf\u03ba\u03b5\u03b7",  # Greek τοκεη, "token"
+    "\u0412\u0422\u0421\u03bb",  # one word, Cyrillic look-alikes and Greek λ
 ]
 
 # Mixed words beside text that does not read as Latin.
@@ -137,9 +178,6 @@ def test_prose_excuses_a_short_look_alike_word_and_a_name_does_not(text: str) ->
 # flagged as prose too.
 PROSE_EXCUSED = {
     "USD\u200a\u0421 \u043c\u043e\u0441\u043a\u0432\u0430",
-    "USD-\u0421 \u0442\u043e\u043a\u0435\u043d",
-    "USD\u0001\u0421 \u0442\u043e\u043a\u0435\u043d",
-    "\u0412\u0422\u0421 \u044c",
 }
 
 
@@ -157,11 +195,31 @@ def test_known_accepted_limit_prose_excuses_a_look_alike_word_beside_its_script(
     assert looks_confusable_with_latin(text)
 
 
-def test_known_accepted_limit_small_capital_look_alikes_are_not_read_as_latin() -> None:
-    """Known, accepted limit (#727): Greek τ and ε reduce to small capital T and a
-    barred c, not ASCII, so "τοκεη" passes. Reading small capitals as Latin would
-    flag the honest Russian "токен" (т and н reduce to small capitals too)."""
-    assert not looks_confusable_with_latin("\u03c4\u03bf\u03ba\u03b5\u03b7")
+@pytest.mark.parametrize("name", HONEST_BUT_FLAGGED, ids=ascii)
+def test_an_honest_word_with_nothing_that_shows_its_script_is_still_flagged(name: str) -> None:
+    assert looks_confusable_with_latin(name)
+
+
+def test_only_a_reviewed_letter_excuses_a_look_alike_word() -> None:
+    """Every Cyrillic and Greek letter, derived from the Unicode database, appended to
+    a word of look-alikes: the word passes only when the letter is one of the reviewed
+    distinctive letters. An unmapped letter that passes for Latin cannot excuse it."""
+    letters = [
+        chr(cp)
+        for cp in range(0x0370, 0x0530)
+        if unicodedata.category(chr(cp)).startswith("L") and _script(chr(cp)) in ("CYRILLIC", "GREEK")
+    ]
+    assert len(letters) > 200, len(letters)
+    assert _DISTINCTIVE_LETTERS and not [c for c in _DISTINCTIVE_LETTERS if _reads_as_ascii(c)]
+    base = {"CYRILLIC": "\u0412\u0422\u0421", "GREEK": "\u03a4\u039f\u039a"}  # ВТС, ΤΟΚ
+    wrong = [
+        ascii(c)
+        for c in letters
+        if looks_confusable_with_latin(base[_script(c)] + c) == (c in _DISTINCTIVE_LETTERS)
+        and not _reads_as_ascii(c)
+        and len(unicodedata.normalize("NFD", c)) == 1
+    ]
+    assert not wrong, wrong
 
 
 def test_no_modifier_letter_hides_a_word_that_reads_as_ascii() -> None:

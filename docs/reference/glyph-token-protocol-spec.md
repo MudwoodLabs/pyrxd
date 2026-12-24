@@ -910,7 +910,7 @@ envelope carries more type information than the chain does.
 
 `src/pyrxd/glyph/_inspect_core.py:1078-1250` is the dispatch order pyrxd uses — NFT, FT,
 container-legacy, MUT, commit-NFT, commit-FT, in that order — and
-`src/pyrxd/glyph/_inspect_core.py:1425-1489` is the envelope-side classification, which returns
+`src/pyrxd/glyph/_inspect_core.py:1428-1492` is the envelope-side classification, which returns
 the highest-specificity marker present.
 
 (Both pointers were re-derived, not shifted. The previous pair named lines 210-322 and 325-369,

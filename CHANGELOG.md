@@ -13,14 +13,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `pyrxd new` requires Python 3.11 too.
 - **The look-alike check now flags mimicry, not script.** `looks_confusable_with_latin`, and with it
   the `pyrxd glyph inspect` warning, reads each word on its own and flags a word whose look-alike
-  letters sit beside Latin or another script ("casіno"), a word that reads as ASCII ("ВТС"), styled
-  Latin and bidi controls. Honest Cyrillic, Greek, Hebrew and Arabic words ("москва", "σοφία",
-  "שלום", "مرحبا") are no longer flagged. A short word made only of look-alikes ("его", "СССР")
-  still is, except in a description, which is now read with the new `prose=True` mode. This loosens
-  a public security check: a caller that relied on it to refuse every such name must add its own
-  script rule. Known limits: in prose mode a look-alike word beside an honest word of its script
-  passes ("ВТС (биткоин)"), and small-capital look-alikes such as Greek "τ" are not read as Latin.
-  Closes #727.
+  letters sit beside Latin or another script ("casіno"), Latin beside a Latin-like script ("SOLΛNΛ"),
+  a word with nothing that shows it is not Latin ("ВТС", "Віпапсе"), styled Latin and bidi controls.
+  Most honest Cyrillic, Greek, Hebrew and Arabic words ("москва", "σοφία", "שלום", "مرحبا") are no
+  longer flagged; a word with no letter that shows its script, long or short ("его", "токен",
+  "Україна"), still is, except in a description, which is now read with the new `prose=True` mode.
+  This loosens a public security check: a caller that relied on it to refuse every such name must
+  add its own script rule. Known limit: in a description a look-alike word beside an honest word of
+  its script passes ("ВТС (биткоин)"). Closes #727.
 
 ## [0.30.0] — 2026-12-23
 
