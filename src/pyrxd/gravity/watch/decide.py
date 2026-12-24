@@ -782,7 +782,8 @@ SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED_SPENT = "unrecorded_fund_too_late_c
 #: The prefix on every situation of a page decided over an unrecorded fund's BTC_LOCKED view (#842), so
 #: an ACK given before ``resume_interrupted_fund`` never carries over to the recorded swap's page.
 SITUATION_UNRECORDED_FUND_PREFIX = "unrecorded_fund."
-#: Appended to the situation of a claim page that, too late to refund (#982), carries the double-spend step.
+#: Appended to the situation of a page (claim, refund, reconcile) that, too late to refund (#982), carries
+#: the check-then-double-spend step.
 SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX = ".too_late"
 SITUATION_ETH_REFUND_TIMEOUT_PASSED = "eth_refund_timeout_passed"
 SITUATION_MAKER_REFUND_AFTER_TAKER_REFUND = "maker_refund_after_taker_refund"
@@ -1624,8 +1625,8 @@ def _decide_unrecorded_btc_fund(
         # (re-review 5, finding 1); the check leads the action (finding 2).
         late_check = (
             "First check the spender and the fund on sources you trust: if they show neither the spender nor "
-            f"the fund confirmed, the spender is one source's word, so {_double_spend_advice()} instead of the "
-            "steps that follow. Otherwise: "
+            f"the fund confirmed, the spender is one source's word: skip the steps below and {_double_spend_advice()}. "
+            "Otherwise: "
         )
         inner = dataclasses.replace(
             inner,

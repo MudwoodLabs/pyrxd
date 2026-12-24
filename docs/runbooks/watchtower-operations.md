@@ -548,9 +548,11 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
   spender nor the fund confirmed, double-spend as below) and takes the situation of their page plus
   `.too_late`, so an ACK given while there was time left does not hold it back. The page has four
   situations, one per advice, so an ACK of one does not hold back another. One limit: an ACKed
-  `..._spent` or `..._confirmed_spent` page stays silent when a different spender (the maker's real
-  claim, after a false one or after our own refund) takes the first one's place, because the advice
-  text is the same; the claim race still pages. When it pages:
+  `..._spent`, `..._confirmed_spent` or claim page stays silent when a different spender (the maker's
+  real claim, after a false one or after our own refund) takes the first one's place, because the
+  situation is the same. The next page may be the `PAGE_SQUEEZED` claim race only a few blocks before
+  `t_rxd`, so do not ACK a page whose spender you could not confirm; check the HTLC's outspend on
+  sources you trust instead. When it pages:
   - `unrecorded_fund_too_late`: if the fund is unconfirmed or was never sent, double-spend its funding input to your own wallet
     and do not run `resume_interrupted_fund`, which re-sends the bytes whenever its margin gate
     passes. Once that double-spend is buried, end the record with `abandon_unfunded` (#983): it
@@ -574,7 +576,10 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
   A tick whose BTC depth reads fail for a confirmed fund pages under `unrecorded_fund_too_late` (or
   `unrecorded_fund_too_late_spent` with a spender named), so an ACK of the confirmed page does not
   cover it. Its text says no quorum depth was read when some source reports the fund mined, and "no
-  source reports it" when every depth read failed. This is
+  source reports it" when every depth read failed. In the same way, a claim page with the `.too_late`
+  step and the plain claim page alternate when the RXD covenant-depth read or the BTC depth read fails
+  on some ticks: each change of situation pages again, and a tick whose covenant-depth read failed
+  pages without the check-then-double-spend step (follow the last page that carried it). This is
   accepted noise: the alternative is a failed read that silences the page.
 
   Limits: the page needs the default multi-source RXD reader (`MultiSourceRxdChainSource`). A

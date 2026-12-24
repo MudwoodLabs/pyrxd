@@ -727,7 +727,7 @@ async def test_a_buried_spender_one_source_names_keeps_the_double_spend_branch(t
     d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
     assert d.intent in (Intent.PAGE_CLAIM, Intent.PAGE_SQUEEZED), d.reason
     assert d.situation.startswith(SITUATION_UNRECORDED_FUND_PREFIX), d.situation
-    branch = "the spender is one source's word, so double-spend its funding input"
+    branch = "the spender is one source's word: skip the steps below and double-spend its funding input"
     assert (branch in (d.recommended_action or "")) is (quorum_depth is None), d.recommended_action
     # The check leads the action, and the step has its own situation (re-review 5 of #1058, findings 1, 2).
     late = quorum_depth is None
