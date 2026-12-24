@@ -684,8 +684,7 @@ async def test_one_source_naming_an_unrelated_spender_cannot_silence_the_page(tm
     rules read a claim 0 deep and watch; the too-late page still fires (re-review 2, R1). Driven through
     decide() with the observation such a source produces: a claim seen, 0 deep."""
     w = _quorum_tower(tmp_path, depth=0)
-    w.near_t_rxd()
-    w.rxd.vouched = w.rxd.cov_confs
+    _age_to(w, _first_paging_depth(0) + 2)  # too late, but before the claim race's own window
     # A real mempool transaction: every source reads it 0 deep, so the lock rules watch for its burial. A
     # spend seen engages the fund, so the observer reads the covenant's lock height too.
     obs = dataclasses.replace(
