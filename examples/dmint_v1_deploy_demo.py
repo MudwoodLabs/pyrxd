@@ -93,7 +93,7 @@ from pyrxd.transaction.transaction import Transaction, TransactionInput, Transac
 # Config
 # ---------------------------------------------------------------------------
 
-ELECTRUMX_WS_URL = os.environ.get("PYRXD_ELECTRUMX", "wss://electrumx.radiant4people.com:50022/")
+ELECTRUMX_WS_URL = os.environ.get("PYRXD_ELECTRUMX", "wss://electrumx2.radiant4people.com:50022/")
 DRY_RUN: bool = os.environ.get("DRY_RUN", "1") != "0"
 I_UNDERSTAND: bool = os.environ.get("I_UNDERSTAND_THIS_IS_REAL", "").strip().lower() == "yes"
 

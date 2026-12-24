@@ -132,7 +132,7 @@ async def main():
     print(f"address: {addr}")
 
     sh = script_hash_for_address(addr)
-    async with ElectrumXClient(["wss://electrumx.radiant4people.com:50022/"]) as client:
+    async with ElectrumXClient(["wss://electrumx2.radiant4people.com:50022/"]) as client:
         confirmed, unconfirmed = await client.get_balance(sh)
         print(f"balance: {confirmed:,} photons confirmed, {unconfirmed:,} unconfirmed")
 

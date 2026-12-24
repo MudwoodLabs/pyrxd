@@ -54,10 +54,10 @@
 // so an endpoint change without a network change makes every page here
 // report attestations against the wrong chain.
 //
-// electrumx2 is radiant4people's second mainnet server (pyrxd.network.registry lists
-// both under one operator). The pages moved to it because, as measured on 2026-12-24,
-// electrumx.radiant4people.com presents a certificate (valid from 2026-12-16) that names only
-// electrumx2.radiant4people.com, so a browser refuses the old host.
+// electrumx2 is radiant4people's other hostname (pyrxd.network.registry lists both under
+// one operator). As measured on 2026-12-24, electrumx.radiant4people.com presents a
+// certificate (valid from 2026-12-16) that covers only electrumx2.radiant4people.com and
+// *.electrumx2.radiant4people.com, so a browser refuses the old host.
 const ELECTRUMX_WSS_URL = "wss://electrumx2.radiant4people.com:50022";
 
 // Per-fetch timeout. Real ElectrumX servers respond in <1s; 10 seconds
