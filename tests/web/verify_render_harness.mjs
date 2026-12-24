@@ -425,8 +425,9 @@ async function driveCheck(renderer, spec) {
 
 async function main() {
   const payloadPath = process.argv[2];
+  // Buffer, then decode: nodejs/node#66341 (issue #1009).
   const raw = !payloadPath || payloadPath === "-"
-    ? readFileSync(0, "utf8")
+    ? readFileSync(0).toString("utf8")
     : readFileSync(payloadPath, "utf8");
   const cases = JSON.parse(raw);
   const renderer = loadRenderer();

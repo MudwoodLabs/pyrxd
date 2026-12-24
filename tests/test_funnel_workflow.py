@@ -28,6 +28,13 @@ def test_no_expression_inside_a_run_block() -> None:
     assert not offenders, offenders
 
 
+def test_review_tier_step_takes_the_author_from_the_event() -> None:
+    """N5 exempts Dependabot by PR_AUTHOR, so only that step gets it, and only from the event."""
+    holders = [s for _, s in _steps() if "PR_AUTHOR" in s.get("env", {})]
+    assert [s["run"].split()[1] for s in holders] == ["scripts/funnel/review_tier.py"]
+    assert holders[0]["env"]["PR_AUTHOR"] == "${{ github.event.pull_request.user.login }}"
+
+
 def test_every_script_the_workflow_runs_exists_and_every_pr_script_is_wired() -> None:
     called = {m for _, s in _steps() for m in re.findall(r"scripts/funnel/(\w+\.py)", s.get("run", ""))}
     assert called, "the workflow runs no funnel script"

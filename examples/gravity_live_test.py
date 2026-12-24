@@ -78,7 +78,7 @@ from pyrxd.hash import hash160
 DRY_RUN: bool = os.environ.get("DRY_RUN", "1") != "0"
 
 # RXD mainnet ElectrumX (the only live RXD network — no testnet exists)
-RXD_ELECTRUMX_URL: str = os.environ.get("RXD_ELECTRUMX_URL", "wss://electrumx.radiant4people.com:50022/")
+RXD_ELECTRUMX_URL: str = os.environ.get("RXD_ELECTRUMX_URL", "wss://electrumx2.radiant4people.com:50022/")
 
 # BTC testnet3 — we default to blockstream.info because its /merkle-proof
 # endpoint returns JSON with the `{merkle, pos, ...}` shape the SDK's
