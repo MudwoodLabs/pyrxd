@@ -49,6 +49,7 @@ PROSE = [
     "\u043c\u0438\u0440 \u043e \u043b\u044e\u0431\u0432\u0438",  # мир о любви
     "\u0422\u043e\u043a\u0435\u043d \u0441 \u0438\u0441\u0442\u043e\u0440\u0438\u0435\u0439",  # Токен с историей
     "\u03bf \u03ba\u03cc\u03c3\u03bc\u03bf\u03c2",  # ο κόσμος
+    "\u043c\u0438\u0440\u00a0\u043e\u00a0\u043b\u044e\u0431\u0432\u0438",  # мир о любви, no-break spaces
 ]
 
 # Signs of imitation: the mimicry reason.
@@ -56,6 +57,10 @@ MIMICRY = [
     "cas\u0456no",  # Cyrillic і in "casino"
     "USD\u0421",  # Cyrillic С
     "\u0412\u0422\u0421",  # Cyrillic ВТС, every letter a Latin look-alike
+    "\u0412\u0422\u0421\u30fc\u043c\u043e\u0441\u043a\u0432\u0430",  # ВТС, a modifier-letter dash, москва
+    "\u0412\u0422\u0421\u02d0\u043c\u043e\u0441\u043a\u0432\u0430",  # ВТС, a modifier-letter colon, москва
+    "\u0412\u0422\u0421\u0903\u043c\u043e\u0441\u043a\u0432\u0430",  # ВТС, a spacing mark, москва
+    "\u043c\u043e\u0441\u043a\u0432\u0430 \u1d2e\u1d40\u1d9c",  # москва, modifier letters ᴮᵀᶜ
     "\u03a4\u039f\u039a\u0395\u039d",  # Greek ΤΟΚΕΝ
     "\U0001d414\U0001d412\U0001d403\U0001d402",  # Mathematical Bold "USDC"
     "\uff54\uff4f\uff4b\uff45\uff4e",  # fullwidth "token"
@@ -157,6 +162,11 @@ def test_prose_does_not_excuse_a_word_whose_script_nothing_shows() -> None:
         "\u0422 \u00b7 \u041e \u00b7 \u041a \u00b7 \u0415 \u00b7 \u041d",  # Т · О · К · Е · Н
         "\u0412\u0422\u200a\u200b\u200a\u0421",  # an invisible token between hair spaces
         "\u0412\u0422\u200a\u115f\u200a\u0421",  # a Hangul filler between hair spaces
+        "\u0412\u0422\u200a\U0001f74c",  # ВТ, then an alchemical symbol shaped like C
+        "\u0412\u0422\u200a\u531a",  # ВТ, then a CJK radical shaped like C
+        "\u2229\u200a\u0405",  # a set symbol shaped like U, then Ѕ
+        "\u0412\u0422\x1c\u531a",  # a control character between the pieces
+        "\u0412\u0422\u2282",  # ВТ⊂: the short word is cut out of its token
     ],
     ids=ascii,
 )
@@ -166,10 +176,11 @@ def test_prose_does_not_excuse_a_look_alike_word_cut_into_pieces(text: str) -> N
 
 
 def test_prose_excuses_at_most_one_short_word() -> None:
-    """A second short look-alike word is mimicry even in honest text, so no word can
-    be let through in pieces: "мир о любви и с ней"."""
+    """A second short look-alike word is mimicry even in honest text: "мир о любви
+    и с ней"; and a short word is not excused with nothing beside it: "о"."""
     text = "\u043c\u0438\u0440 \u043e \u043b\u044e\u0431\u0432\u0438 \u0438 \u0441 \u043d\u0435\u0439"
     assert lookalike_reason(text, prose=True) == MIMICRY_REASON
+    assert lookalike_reason("\u043e", prose=True) == MIMICRY_REASON
 
 
 def test_prose_excuses_a_two_letter_word_counted_in_letters() -> None:
@@ -191,10 +202,11 @@ def test_a_word_the_check_does_not_flag_is_not_judged() -> None:
     assert lookalike_reason("\u043c\u043e\u0441\u043a\u0432\u0430 \u0417") == ALPHABET_REASON
 
 
-def test_an_invisible_format_or_unassigned_character_joins_a_word() -> None:
-    assert _letter_runs("\u0412\u0422\u0421\u2065\u044f") == ["\u0412\u0422\u0421\u2065\u044f"]
-    assert _letter_runs("\u0412\u0422\u0421\u200b\u044f") == ["\u0412\u0422\u0421\u200b\u044f"]
-    assert _letter_runs("\u0412\u0422 \u0421-\u044f") == ["\u0412\u0422", "\u0421", "\u044f"]
+def test_only_letters_and_non_spacing_marks_join_a_word() -> None:
+    v, t, c, ya = "\u0412", "\u0422", "\u0421", "\u044f"
+    assert _letter_runs(v + t + c + "\u0301" + ya) == [v + t + c + "\u0301" + ya]
+    for sep in ("\u2065", "\u200b", "\u30fc", "\u02d0", "\u0903", " ", "-"):
+        assert _letter_runs(v + t + c + sep + ya) == [v + t + c, ya], ascii(sep)
 
 
 def test_prose_excuses_only_a_one_or_two_letter_word() -> None:

@@ -926,7 +926,8 @@ code rather than assumed:
    as "рука" or "Αθήνα", or honest text with "№" or "™") are reported as
    mimicry. The description is read as prose: one word of one or two
    letters standing alone between spaces, such as "о" in "мир о любви",
-   does not make it mimicry when other words show the same alphabet; a
+   does not make it mimicry when the words beside it show the same
+   alphabet; a
    second such word does. Loosening the check so honest names are not
    flagged at all was tried and dropped (#727): every looser rule let some
    spoof through with no warning.

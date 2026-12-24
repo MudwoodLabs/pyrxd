@@ -240,9 +240,9 @@ def looks_confusable_with_latin(s: str) -> bool:
 #: word made only of Latin look-alikes. :func:`lookalike_reason` returns it.
 MIMICRY_REASON = "characters that mimic Latin letters (possible look-alike name)"
 
-#: Reason for a flagged string with no Latin letter whose every flagged word is one
-#: non-Latin alphabet and holds a letter TR39 does not reduce to common Latin (see
-#: :func:`lookalike_reason`): how an honest Cyrillic, Greek, Hebrew or Arabic name
+#: Reason for a flagged string with no Latin letter whose every flagged word (but at
+#: most one short word in prose) is one non-Latin alphabet and holds a letter TR39
+#: does not reduce to common Latin (see :func:`lookalike_reason`): how an honest Cyrillic, Greek, Hebrew or Arabic name
 #: reads, and also how some spoofs read. A caution, not an all-clear.
 ALPHABET_REASON = (
     "letters shaped like Latin ones, in a word written in another alphabet "
@@ -263,20 +263,23 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
     * the string holds no bidi control and no Latin letter anywhere (judged
       after NFD, so ``"USD москва"``, ``"ʙᴛ мо"`` and ``"\\u202eмосква"`` are
       mimicry);
-    * each word (a run of letters and marks; any space, punctuation, digit or
-      symbol ends it) that the check flags is unchanged by NFKC, written in one
+    * each word (a run of letters and non-spacing marks; anything else, a
+      modifier letter such as ``ー`` and an invisible character included, ends it)
+      that the check flags is unchanged by NFKC, written in one
       script, and holds a letter whose TR39 skeleton holds a letter that is not
       common Latin, judged after NFD with marks dropped: Cyrillic ``м`` (→ ʍ)
       shows its script; ``З`` (→ 3) and accented ``Ѐ`` (judged as ``Е``) do
       not, so ``"ԜЕВЗ"`` (skeleton ``WEB3``) and ``"ЀТН"`` are mimicry;
-    * no character outside the words (a styled symbol such as ``Ⓤ`` or ``Ⅹ``) is
-      flagged on its own, and at least one flagged word was judged;
+    * no character outside the words (a styled symbol such as ``Ⓤ`` or ``Ⅹ``, a
+      modifier letter such as ``ᵀ``) is flagged on its own, and at least one flagged word was judged;
     * with ``prose=True`` (running text), ONE flagged word of one or two letters
-      that fails only the alphabet test and stands alone between spaces is
-      excused when another word of the same script passes it, so the ``"о"`` in
-      ``"мир о любви"`` does not make the sentence mimicry. Only one such word is
-      excused per text: ``"ВТС"``, ``"ВТ-С"``, ``"ВТ - С"``, ``"Т О К Е Н"`` and
-      honest ``"мир о любви и с ней"`` are mimicry.
+      that fails only the alphabet test and is a whole whitespace-separated
+      token is excused when every neighbouring token holds a word of the same
+      script that passes it, so the ``"о"`` in ``"мир о любви"`` does not make
+      the sentence mimicry. Only one such word is excused per text:
+      ``"ВТС"``, ``"ВТ-С"``, ``"ВТ - С"``, ``"ВТ ⊂"``, ``"Т О К Е Н"`` and honest
+      ``"мир о любви и с ней"`` are mimicry; a two-letter look-alike at the end
+      of a description (``"Официальный ВТ"``) is excused.
 
     Examples: ``"москва"``, ``"σοφία"``, ``"שלום"``, ``"مرحبا"`` get the alphabet
     reason; ``"casіno"``, ``"ВТС"``, ``"ԜЕВЗ"``, ``"𝐔𝐒𝐃𝐂"`` get mimicry. Some spoofs
@@ -292,15 +295,15 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
         return MIMICRY_REASON
     if any(_is_latin_letter(ch) for ch in unicodedata.normalize("NFD", s)):
         return MIMICRY_REASON
-    # A styled symbol that folds to Latin (Ⓤ, 🄱, Ⅹ) is flagged by the check but is no
-    # letter, so no word below would judge it.
-    if any(not unicodedata.category(ch).startswith(("L", "M")) and looks_confusable_with_latin(ch) for ch in s):
+    # A character that is no part of a word (see _letter_runs) is judged here, alone:
+    # a styled symbol (Ⓤ, 🄱, Ⅹ) or a modifier letter (ᴮ, ᵀ) that folds to Latin is
+    # flagged by the check, and no word below would judge it.
+    if any(not _joins_word(ch) and looks_confusable_with_latin(ch) for ch in s):
         return MIMICRY_REASON
-    words = _letter_runs(s)
-    shown = {script for w in words for script in [_shown_script(w)] if script}
+    tokens = s.split()
     judged = 0
     excused_once = False
-    for token in s.split():
+    for i, token in enumerate(tokens):
         for word in _letter_runs(token):
             if not looks_confusable_with_latin(word):
                 continue
@@ -310,12 +313,19 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
                 return MIMICRY_REASON
             if shows:
                 continue
-            # Prose excuses ONE short word that stands alone between spaces ("о" in
-            # "мир о любви"), never one cut out of a longer one ("ВТ-С", "В.Т.С.").
-            # One per text, because anything between two pieces ("ВТ - С",
-            # "Т · О · К · Е · Н", an invisible character) would otherwise let a
-            # look-alike word through in pieces.
-            if prose and word == token and _letter_count(word) <= 2 and script in shown and not excused_once:
+            # Prose excuses ONE short word that is a whole token ("о" in "мир о любви"),
+            # never one cut out of a longer one ("ВТ-С", "ВТ⊂"), and only when every
+            # neighbouring token holds a word showing the same script, so nothing that
+            # is not such a word ("ВТ - С", "ВТ 匚", "Т · О · К") can sit beside it.
+            neighbours = tokens[max(i - 1, 0) : i] + tokens[i + 1 : i + 2]
+            if (
+                prose
+                and word == token
+                and _letter_count(word) <= 2
+                and not excused_once
+                and neighbours
+                and all(_shows_script(n, script) for n in neighbours)
+            ):
                 excused_once = True
                 continue
             return MIMICRY_REASON
@@ -323,14 +333,15 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
 
 
 def _letter_runs(s: str) -> list[str]:
-    """*s* split at every character that is not a letter, a mark or an invisible
-    format or unassigned character: a space of any kind, punctuation, a digit, a
-    symbol or a control. A format or unassigned character (U+200B, U+2065) joins,
-    as it shows nothing."""
+    """*s* split at every character that is not a letter or a non-spacing mark.
+    A modifier letter (``ー``, ``ː``, ``ʼ``), a spacing mark, an invisible format
+    or unassigned character (U+200B, U+2065), a space of any kind, punctuation, a
+    digit, a symbol and a control all end a word, so each side is judged on its
+    own: ``"ВТСーмосква"`` and ``"ВТ\u2065С"`` are read as two words."""
     runs: list[str] = []
     current: list[str] = []
     for ch in s:
-        if unicodedata.category(ch)[0] in "LM" or unicodedata.category(ch) in ("Cf", "Cn"):
+        if _joins_word(ch):
             current.append(ch)
         elif current:
             runs.append("".join(current))
@@ -338,6 +349,12 @@ def _letter_runs(s: str) -> list[str]:
     if current:
         runs.append("".join(current))
     return runs
+
+
+def _joins_word(ch: str) -> bool:
+    """A letter other than a modifier letter, or a non-spacing or enclosing mark."""
+    cat = unicodedata.category(ch)
+    return (cat[0] == "L" and cat != "Lm") or cat in ("Mn", "Me")
 
 
 def _letter_count(word: str) -> int:
@@ -372,6 +389,11 @@ def _foreign_word_reading(word: str) -> tuple[str | None, bool]:
     if len(scripts) != 1:
         return None, False
     return scripts.pop(), shows
+
+
+def _shows_script(token: str, script: str) -> bool:
+    """Whether a word of *token* is a one-script foreign word that shows *script*."""
+    return any(_shown_script(w) == script for w in _letter_runs(token))
 
 
 def _shown_script(word: str) -> str | None:

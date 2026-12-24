@@ -18,7 +18,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   honest words such as "рука" and accented ones such as "Αθήνα", and honest text with a symbol
   that folds to Latin, such as "№" or "™"). A description is read as prose: one word of one or two
   letters that stands alone between spaces, such as "о" in "мир о любви", does not make it mimicry
-  when other words show the same alphabet; a second such word does ("мир о любви и с ней"). Some
+  when the words beside it show the same alphabet; a second such word does ("мир о любви и с ней"). Some
   spoofs get the softer reason ("ьпь"); it is still a warning. What is flagged has not changed: `looks_confusable_with_latin` is untouched, and the new
   `lookalike_reason` only picks the reason. Loosening the check itself was tried and dropped,
   because each of four hostile reviews found spoofs a looser rule let through unwarned. Closes #727
