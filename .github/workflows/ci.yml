@@ -31,13 +31,12 @@ jobs:
   # spent nearly all of its time in one pytest step: 988-1996 s of it, against 59-98 s for all
   # the other steps together, in the nine jobs of three green runs on 2026-12-09.
   #
-  # A shard runs `--test-shard K/N` (tests/conftest.py: the collection is split into N parts
-  # balanced by the durations recorded in tests/test_durations.json) and uploads two files only if
-  # every step passed: its coverage data and the ids of the tests that reported a result. The gate
-  # downloads its version's artifacts and fails unless (a) there are exactly N, so a failed,
-  # cancelled or skipped shard of THIS version is named, (b) their ids are disjoint and their union
-  # is the gate's own collection, (c) the combined coverage is at least 85%, and (d) every shard job
-  # of every version succeeded.
+  # A shard runs `--test-shard K/N` (tests/conftest.py: item i of the collection goes to shard
+  # (i mod N) + 1) and uploads two files only if every step passed: its coverage data and the ids
+  # of the tests that reported a result. The gate downloads its version's artifacts and fails
+  # unless (a) there are exactly N, so a failed, cancelled or skipped shard of THIS version is
+  # named, (b) their ids are disjoint and their union is the gate's own collection, (c) the
+  # combined coverage is at least 85%, and (d) every shard job of every version succeeded.
   # tests/test_ci_test_shards.py pins this shape.
   test-shard:
     runs-on: ubuntu-latest

@@ -12,8 +12,7 @@ the split, and nothing else looks at either:
 * the gate's count of shard artifacts, or its `needs`, stops covering every shard;
 * the split drops or repeats a test.
 
-The split is by recorded duration (tests/test_durations.json); it is tested below as a function and
-through the option. The workflow checks read the YAML. The split is checked twice: here, through the real
+The workflow checks read the YAML. The split is checked twice: here, through the real
 `--test-shard` option on a real directory of this suite, and at run time by the gate itself
 (`scripts/check_test_shards.py`, against the gate's own collection), which is the check that sees
 the actual runners. The helper's refusals are tested below with an honest case beside each.
@@ -21,7 +20,6 @@ the actual runners. The helper's refusals are tested below with an honest case b
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -36,7 +34,7 @@ _CI = _ROOT / ".github" / "workflows" / "ci.yml"
 sys.path.insert(0, str(_ROOT / "scripts"))
 from check_test_shards import check
 
-from tests._test_shards import DEFAULT_SECONDS, load_durations, shard_indices, strip_xdist_group
+from tests._test_shards import shard_indices, strip_xdist_group
 
 
 def _ci() -> dict[str, Any]:
@@ -155,97 +153,8 @@ def test_the_once_per_version_checks_run_once_per_version(name: str, condition: 
 @pytest.mark.parametrize("shards", [1, 2, 3, 4, 7])
 @pytest.mark.parametrize("count", [0, 1, 2, 3, 10, 23506])
 def test_the_split_puts_every_index_in_exactly_one_shard(count: int, shards: int) -> None:
-    ids = [f"t{i}" for i in range(count)]
-    # Some long, some recorded as 0.0, most ties, and every third test not recorded at all.
-    durations = {n: float(i % 5) for i, n in enumerate(ids) if i % 3}
-    for recorded in ({}, durations):
-        taken = [i for k in range(1, shards + 1) for i in shard_indices(ids, k, shards, recorded)]
-        assert sorted(taken) == list(range(count))
-
-
-def _split(ids: list[str], shards: int, durations: dict[str, float]) -> list[list[str]]:
-    return [[ids[i] for i in shard_indices(ids, k, shards, durations)] for k in range(1, shards + 1)]
-
-
-def test_the_longest_test_goes_first_to_the_lightest_shard() -> None:
-    durations = {"a": 3.0, "b": 3.0, "c": 5.0, "d": 4.0, "e": 3.0}
-    # c (5) to shard 1, d (4) to shard 2, then a, b, e in collection order to whichever is lighter.
-    assert _split(list("abcde"), 2, durations) == [["b", "c"], ["a", "d", "e"]]
-
-
-def test_a_test_with_no_recorded_duration_weighs_the_default() -> None:
-    known = {"a": 3 * DEFAULT_SECONDS}
-    ids = ["a", "new1", "new2", "new3", "new4", "new5"]
-    spelled_out = {**known, **dict.fromkeys(ids[1:], DEFAULT_SECONDS)}
-    # `a` weighs as much as three unlisted tests, so its shard gets one of them to the other's four.
-    assert _split(ids, 2, known) == _split(ids, 2, spelled_out) == [["a", "new4"], ["new1", "new2", "new3", "new5"]]
-
-
-def test_the_split_does_not_depend_on_hash_or_dict_order() -> None:
-    """Every shard job and xdist worker is its own process with its own string hashing."""
-    ids = [f"tests/t.py::test_{i}" for i in range(60)]
-    durations = {n: float(i % 2) for i, n in enumerate(ids)}
-    assert _split(ids, 3, durations) == _split(ids, 3, dict(reversed(durations.items())))
-    code = (
-        "import json, sys\n"
-        "from tests._test_shards import shard_indices\n"
-        "ids, durations = json.load(sys.stdin)\n"
-        "print(json.dumps([shard_indices(ids, k, 3, durations) for k in (1, 2, 3)]))\n"
-    )
-    seen = set()
-    for seed in ("1", "2", "3"):
-        env = {**os.environ, "PYTHONHASHSEED": seed}
-        r = subprocess.run(
-            [sys.executable, "-c", code],
-            input=json.dumps([ids, durations]),
-            cwd=_ROOT,
-            env=env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        seen.add(r.stdout)
-    assert len(seen) == 1, "two processes split the same collection differently"
-
-
-@pytest.mark.parametrize(
-    "content",
-    [
-        None,
-        b"",
-        b"{",
-        b"\xff\xfe",
-        b"[1, 2]",
-        b"null",
-        b"[" * 100_000,
-        b'{"t0": "3", "t1": -1, "t2": NaN, "t3": Infinity, "t4": true, "t5": null}',
-    ],
-    ids=["missing", "empty", "truncated", "not-utf8", "list", "null", "too-deep", "bad-values"],
-)
-def test_a_durations_file_with_nothing_usable_still_splits_everything(content: bytes | None, tmp_path: Path) -> None:
-    path = tmp_path / "durations.json"
-    if content is not None:
-        path.write_bytes(content)
-    durations = load_durations(path)
-    assert durations == {}
-    ids = [f"t{i}" for i in range(8)]
-    assert [shard_indices(ids, k, 3, durations) for k in (1, 2, 3)] == [[0, 3, 6], [1, 4, 7], [2, 5]]
-
-
-def test_a_bad_entry_costs_only_itself(tmp_path: Path) -> None:
-    path = tmp_path / "durations.json"
-    path.write_text('{"a": 2.5, "b": "x", "c": 0}', encoding="utf-8")
-    assert load_durations(path) == {"a": 2.5, "c": 0.0}
-
-
-def test_the_committed_durations_balance_the_shards() -> None:
-    """Over the recorded tests themselves: CI's own times differ, and a stale file costs balance
-    only, so this says the split uses what is recorded, not that the jobs finish together."""
-    durations = load_durations()
-    assert len(durations) > 1000, "tests/test_durations.json is missing or nearly empty"
-    totals = [sum(durations[n] for n in part) for part in _split(sorted(durations), _shards(), durations)]
-    mean = sum(totals) / len(totals)
-    assert max(totals) <= 1.02 * mean, f"shard totals {totals}"
+    taken = [i for k in range(1, shards + 1) for i in shard_indices(count, k, shards)]
+    assert sorted(taken) == list(range(count))
 
 
 def _collect(*extra: str, ids: Path) -> list[str]:
@@ -265,8 +174,6 @@ def test_the_shard_option_partitions_a_real_collection(tmp_path: Path) -> None:
     union = [i for part in parts for i in part]
     assert len(union) == len(set(union)), "a test is in more than one shard"
     assert set(union) == set(whole)
-    # The option splits by the committed durations, not by some other rule.
-    assert parts == _split(whole, n, load_durations())
 
 
 @pytest.mark.parametrize("dist", [["-n", "2"], ["-p", "no:xdist"]], ids=["xdist", "no-xdist"])
@@ -361,7 +268,7 @@ def _write_shards(root: Path, version: str, parts: dict[int, list[str]]) -> Path
 
 
 def _honest(n: int = 3) -> dict[int, list[str]]:
-    return dict(enumerate(_split(_SUITE, n, {}), start=1))
+    return {k: [_SUITE[i] for i in shard_indices(len(_SUITE), k, n)] for k in range(1, n + 1)}
 
 
 def test_complete_exact_shards_pass(tmp_path: Path) -> None:
