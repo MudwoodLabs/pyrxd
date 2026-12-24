@@ -15,7 +15,14 @@ from pathlib import Path
 import pytest
 
 import pyrxd.hash as pyrxd_hash
-from pyrxd.hash import radiant_block_hash, remembered_block_hashes
+from pyrxd.hash import radiant_block_hash
+
+
+def remembered_block_hashes(memo):
+    """Looked up at call time, so on a pyrxd without it each test FAILS rather than the module
+    erroring at collection (the funnel's fails-on-base check counts failures, not errors)."""
+    return pyrxd_hash.remembered_block_hashes(memo)
+
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "mark_block_fixtures_2026-09-30.json"
 

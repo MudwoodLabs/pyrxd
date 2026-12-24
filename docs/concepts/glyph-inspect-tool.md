@@ -143,7 +143,7 @@ verification then looks those hashes up. That function takes headers,
 never hashes, and a header it was not given is hashed during the
 verification, so the answer is the same. The work is not always the
 same: a reply the verification goes on to refuse has been hashed first,
-up to the function's cap (just over the 4,032 headers a proof can link).
+up to the headers that request asked for (at most 2,016).
 The server's confirmation count is shown beside the proved depth,
 labelled as the server's.
 
