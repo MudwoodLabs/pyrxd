@@ -681,12 +681,13 @@ async def test_a_claim_the_lock_rules_only_watch_still_pages_critical_leading_wi
 
 async def test_one_source_naming_an_unrelated_spender_cannot_silence_the_page(tmp_path):
     """One outspend source names a real but unrelated mempool transaction as the HTLC's spender. The lock
-    rules read a claim with no depth and watch; the too-late page still fires (re-review 2, R1). Driven
-    through decide() with the observation such a source produces: a claim seen, its depth unread."""
+    rules read a claim 0 deep and watch; the too-late page still fires (re-review 2, R1). Driven through
+    decide() with the observation such a source produces: a claim seen, 0 deep."""
     w = _quorum_tower(tmp_path, depth=0)
     w.near_t_rxd()
     w.rxd.vouched = w.rxd.cov_confs
-    obs = dataclasses.replace(await w.observe(), maker_has_claimed_btc=True, btc_claim_confirmations=None)
+    # A real mempool transaction: every source reads it 0 deep, so the lock rules watch for its burial.
+    obs = dataclasses.replace(await w.observe(), maker_has_claimed_btc=True, btc_claim_confirmations=Confirmations(0))
     d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
     assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT, d.reason
 
