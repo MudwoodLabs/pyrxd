@@ -35,6 +35,16 @@ HONEST_ALPHABET = [
     "\u0645\u0631\u062d\u0628\u0627",  # مرحبا
     "\u05e9\u05dc\u05d5\u05dd \u05e2\u05d5\u05dc\u05dd",  # שלום עולם
     "\u043f\u02bc\u044f\u0442\u044c",  # Ukrainian пʼять, with the modifier apostrophe U+02BC
+    "\u043c\u043e\u0438\u0306",  # мой written decomposed (NFD)
+    "\u30c8\u30fc\u30af\u30f3 \u043c\u043e\u0441\u043a\u0432\u0430",  # トークン москва: only москва is flagged
+]
+
+# Running text with a one-letter word made only of look-alikes. As a description
+# (prose) it gets the softer reason; as a name, mimicry.
+PROSE = [
+    "\u043c\u0438\u0440 \u043e \u043b\u044e\u0431\u0432\u0438",  # мир о любви
+    "\u0422\u043e\u043a\u0435\u043d \u0441 \u0438\u0441\u0442\u043e\u0440\u0438\u0435\u0439",  # Токен с историей
+    "\u03bf \u03ba\u03cc\u03c3\u03bc\u03bf\u03c2",  # ο κόσμος
 ]
 
 # Signs of imitation: the mimicry reason.
@@ -51,6 +61,14 @@ MIMICRY = [
     "\u0412\u0422\u0421 \u03bb",  # the same, as two words: ВТС is all look-alikes
     "Pay \u0420\u04301",  # Cyrillic Р а beside Latin
     "So\u026bana",  # Latin ɫ (l with a middle tilde) in "Solana"
+    # Found by the review of this change:
+    "\u051c\u0415\u0412\u0417",  # ԜЕВЗ, skeleton "WEB3": З reduces to a digit, which shows nothing
+    "\u0405\u041d\u0410\u0417",  # ЅНАЗ, "SHA3"
+    "\u0425\u0415\u0421\u0417",  # ХЕСЗ, "XEC3"
+    "Bi\u200a\u0442\u0441\u043e\u0456\u200an",  # hair spaces do not split a word
+    "USD \u043c\u043e\u0441\u043a\u0432\u0430",  # Latin anywhere in the field
+    "\u00e9\u043c\u043e\u0441\u043a\u0432\u0430",  # Latin é inside the word
+    "\u202e\u043c\u043e\u0441\u043a\u0432\u0430",  # bidi override before an honest word
     "B\u0268tcoin",  # Latin ɨ (i with a stroke) in "Bitcoin"
     "\u0412\u0422\u0421 (\u0431\u0438\u0442\u043a\u043e\u0438\u043d)",  # look-alike word beside an honest one
 ]
@@ -96,6 +114,19 @@ def test_imitation_gets_the_mimicry_reason(name: str) -> None:
     assert lookalike_reason(name) == MIMICRY_REASON
 
 
+@pytest.mark.parametrize("text", PROSE, ids=ascii)
+def test_a_description_is_read_as_prose_and_a_name_is_not(text: str) -> None:
+    assert lookalike_reason(text, prose=True) == ALPHABET_REASON
+    assert lookalike_reason(text) == MIMICRY_REASON
+
+
+def test_prose_does_not_excuse_a_word_whose_script_nothing_shows() -> None:
+    """The excuse needs another word that shows the same alphabet: a lone look-alike
+    word stays mimicry in a description too."""
+    assert lookalike_reason("\u0412\u0422\u0421", prose=True) == MIMICRY_REASON
+    assert lookalike_reason("\u0412\u0422\u0421 \u03c3\u03bf\u03c6\u03af\u03b1", prose=True) == MIMICRY_REASON
+
+
 @pytest.mark.parametrize("name", REVIEW_SPOOFS, ids=ascii)
 def test_every_spoof_the_reviews_found_still_gets_a_warning(name: str) -> None:
     assert lookalike_reason(name) in (MIMICRY_REASON, ALPHABET_REASON)
@@ -130,6 +161,12 @@ def test_the_inspect_path_gives_an_honest_cyrillic_name_the_alphabet_reason() ->
     assert warnings == {"name": ALPHABET_REASON}, warnings
 
 
+def test_the_inspect_path_reads_the_description_as_prose() -> None:
+    text = "\u043c\u0438\u0440 \u043e \u043b\u044e\u0431\u0432\u0438"  # мир о любви
+    warnings = _metadata(name=text, description=text).get("display_warnings", {})
+    assert warnings == {"name": MIMICRY_REASON, "description": ALPHABET_REASON}, warnings
+
+
 def test_the_inspect_path_gives_a_mixed_script_name_the_mimicry_reason() -> None:
     warnings = _metadata(name="cas\u0456no", ticker="\u0412\u0422\u0421").get("display_warnings", {})
     assert warnings == {"name": MIMICRY_REASON, "ticker": MIMICRY_REASON}, warnings
@@ -150,5 +187,5 @@ def test_the_cli_still_prints_a_warning_for_the_alphabet_reason() -> None:
             "metadata": metadata,
         }
     )
-    assert "*** WARNING: name contains letters of a non-Latin alphabet" in text, text
+    assert "*** WARNING: name contains letters shaped like Latin ones" in text, text
     assert text.index("WARNING") < text.index("name:"), "the warning must precede the name"

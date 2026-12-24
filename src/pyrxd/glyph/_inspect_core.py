@@ -1423,7 +1423,9 @@ def _confusable_warnings(metadata) -> dict[str, str]:
     out: dict[str, str] = {}
     for field in ("name", "ticker", "description"):
         value = getattr(metadata, field, "") or ""
-        reason = lookalike_reason(value) if value else None
+        # The description is running text: a one-letter word such as "о" beside words
+        # that show their alphabet does not turn it into a mimicry warning.
+        reason = lookalike_reason(value, prose=field == "description") if value else None
         if reason:
             out[field] = reason
     return out

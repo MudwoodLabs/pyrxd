@@ -245,71 +245,87 @@ MIMICRY_REASON = "characters that mimic Latin letters (possible look-alike name)
 #: Greek, Hebrew or Arabic name reads, and also how some spoofs read. A caution, not
 #: an all-clear.
 ALPHABET_REASON = (
-    "letters of a non-Latin alphabet, some shaped like Latin letters "
+    "letters shaped like Latin ones, in a word written in another alphabet "
     "(an honest name or a look-alike: identify the token by its txid, not its name)"
 )
 
 
-def lookalike_reason(s: str) -> str | None:
+def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
     """Why *s* may be a look-alike, or None when :func:`looks_confusable_with_latin`
     does not flag it.
 
     This never decides WHETHER to warn: that stays with
     :func:`looks_confusable_with_latin`, unchanged, so everything it flags still gets
-    a warning (issue #727). It only picks which of two reasons to give:
+    a warning (issue #727). It only picks which of two reasons to give.
+    :data:`ALPHABET_REASON` is given only when all of these hold, and
+    :data:`MIMICRY_REASON` otherwise:
 
-    * :data:`ALPHABET_REASON` when every whitespace-separated word that the check
-      flags is written in one non-Latin alphabet, contains no ASCII or other common
-      Latin letter, is unchanged by NFKC, and has at least one letter that does not
-      reduce to Latin (``"москва"``, ``"σοφία"``, ``"שלום"``, ``"مرحبا"``), and the
-      string holds no bidi control.
-    * :data:`MIMICRY_REASON` for everything else (``"casіno"``, ``"ВТС"``,
-      ``"𝐔𝐒𝐃𝐂"``, ``"\\u202eCDSU"``). When in doubt it is this one.
+    * the string holds no bidi control and no common Latin letter (below U+0250)
+      anywhere, so ``"USD москва"`` and ``"\\u202eмосква"`` are mimicry;
+    * each word (split at ASCII spaces only, so a hair space does not split one)
+      that the check flags is, after NFC, unchanged by NFKC, written in one
+      script, and holds a letter whose TR39 skeleton holds a letter that is not
+      common Latin: Cyrillic ``м`` (→ ʍ) shows its script, ``З`` (→ 3) does not,
+      so ``"ԜЕВЗ"``, whose skeleton is ``WEB3``, is mimicry;
+    * with ``prose=True`` (running text), a flagged word that fails only that
+      last test is excused when another word of the same script passes it, so
+      the ``"о"`` in ``"мир о любви"`` does not make the sentence mimicry.
 
-    Some spoofs get the alphabet reason (a word with one letter TR39 does not map,
-    such as ``"ьпь"``); that reason still tells the reader to identify the token by
-    its txid.
+    Examples: ``"москва"``, ``"σοφία"``, ``"שלום"``, ``"مرحبا"`` get the alphabet
+    reason; ``"casіno"``, ``"ВТС"``, ``"ԜЕВЗ"``, ``"𝐔𝐒𝐃𝐂"`` get mimicry. Some spoofs
+    get the alphabet reason, where TR39 leaves a letter unmapped or maps it to a
+    small capital (``"ьпь"``, ``"втс"``); that reason still tells the reader a
+    look-alike is possible and to identify the token by its txid.
     """
     if not looks_confusable_with_latin(s):
         return None
     if any(ord(ch) in _BIDI_FORMAT_CONTROLS for ch in s):
         return MIMICRY_REASON
-    flagged = [word for word in s.split() if looks_confusable_with_latin(word)]
-    if flagged and all(_reads_as_one_foreign_alphabet(word) for word in flagged):
-        return ALPHABET_REASON
-    return MIMICRY_REASON
+    if any(_is_latin_letter(ch) and ord(ch) < 0x0250 for ch in unicodedata.normalize("NFC", s)):
+        return MIMICRY_REASON
+    words = [unicodedata.normalize("NFC", w) for w in s.split(" ") if w]
+    readings = [(w, _foreign_word_reading(w)) for w in words if looks_confusable_with_latin(w)]
+    shown = {script for w in words for script in [_shown_script(w)] if script}
+    for _, (script, shows) in readings:
+        if script is None:
+            return MIMICRY_REASON
+        if not shows and not (prose and script in shown):
+            return MIMICRY_REASON
+    return ALPHABET_REASON
 
 
-def _reads_as_one_foreign_alphabet(word: str) -> bool:
-    """True when *word* is one non-Latin script, unchanged by NFKC, and holds at least
-    one letter whose TR39 skeleton does not reduce to common Latin."""
+def _foreign_word_reading(word: str) -> tuple[str | None, bool]:
+    """``(script, shows_its_script)`` for a word in one non-Latin script that NFKC
+    leaves unchanged, else ``(None, False)``. *shows_its_script* is True when some
+    letter's TR39 skeleton holds a letter that is not common Latin."""
     if unicodedata.normalize("NFKC", word) != word:
-        return False
+        return None, False
     scripts: set[str] = set()
-    shows_its_script = False
+    shows = False
     for ch in word:
         cat = unicodedata.category(ch)
         if not cat.startswith("L") or cat == "Lm":
             continue
         if _is_latin_letter(ch):
-            return False
+            return None, False
         try:
             scripts.add(unicodedata.name(ch).split(" ")[0])
         except ValueError:
-            return False
-        if not _reduces_to_common_latin(ch):
-            shows_its_script = True
-    return len(scripts) == 1 and shows_its_script
+            return None, False
+        if any(
+            unicodedata.category(c).startswith("L") and not (_is_latin_letter(c) and ord(c) < 0x0250)
+            for c in skeleton(ch)
+        ):
+            shows = True
+    if len(scripts) != 1:
+        return None, False
+    return scripts.pop(), shows
 
 
-def _reduces_to_common_latin(ch: str) -> bool:
-    """The per-letter test inside :func:`looks_confusable_with_latin`: the TR39
-    skeleton differs from *ch* and its letters are all Latin below U+0250."""
-    skel = skeleton(ch)
-    if skel == ch:
-        return False
-    letters = [c for c in skel if unicodedata.category(c).startswith("L")]
-    return bool(letters) and all(_is_latin_letter(c) and ord(c) < 0x0250 for c in letters)
+def _shown_script(word: str) -> str | None:
+    """The script of *word* when it is a one-script foreign word that shows it."""
+    script, shows = _foreign_word_reading(unicodedata.normalize("NFC", word))
+    return script if shows else None
 
 
 def _is_latin_letter(ch: str) -> bool:
