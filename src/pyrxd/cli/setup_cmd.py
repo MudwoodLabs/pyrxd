@@ -78,7 +78,7 @@ async def _first_reachable(urls: list[str]) -> str | None:
     """The first of *urls*, in order, that passes :func:`_probe_electrumx`, or ``None``.
 
     The first is asked alone. Only if it fails are the others asked, all at once, so several
-    unresponsive servers cost one more connect timeout rather than one each.
+    unresponsive servers are waited for together rather than one after another.
     """
     if not urls:
         return None

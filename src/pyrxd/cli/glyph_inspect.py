@@ -847,10 +847,14 @@ async def verify_anchor_block(
 
     ``fallbacks(label)`` gives the other endpoints of that endpoint's source. When a fetch ends with
     no usable reply (:func:`~pyrxd.security.errors.is_transport_failure`), the whole proof is asked
-    again of the next of them, and the returned label names the one the outcome came from. A server
-    that answered, with anything, is not replaced.
+    again of the next of them, and the returned label names the one the outcome came from. One such
+    fetch is enough, even from a server that served the fetches before it (unlike the anchor lookup,
+    which keeps a server that served any header). A server is not replaced when the fetch that
+    failed got an error reply or a reply pyrxd refused. A final NOT VERIFIED also carries the
+    reasons from the servers asked before.
     """
     from contextlib import AsyncExitStack
+    from dataclasses import replace
 
     from ..glyph.mark_block import NOT_VERIFIED, BlockFetch, BlockVerification, verify_with_fetched
     from ..security.errors import is_transport_failure
@@ -887,6 +891,7 @@ async def verify_anchor_block(
 
     client, label = endpoint()
     others: list[tuple[Callable[[], object], str]] | None = None
+    earlier: list[str] = []  # why each server asked before this one did not finish the proof
     already_open = client_is_open
     async with AsyncExitStack() as stack:
         while True:  # one endpoint per turn
@@ -913,14 +918,17 @@ async def verify_anchor_block(
                 except Exception as exc:
                     failed[need.key] = str(exc) or type(exc).__name__
                     unheard = unheard or is_transport_failure(exc)
-            if not unheard or need.state != NOT_VERIFIED:
-                return need, label
-            if others is None:
-                others = list(fallbacks(label)) if fallbacks is not None else []
-            if not others:
-                return need, label
-            make, label = others.pop(0)
-            client, already_open = make(), False
+            if unheard and need.state == NOT_VERIFIED:
+                if others is None:
+                    others = list(fallbacks(label)) if fallbacks is not None else []
+                if others:
+                    earlier.append(str(need.reason))
+                    make, label = others.pop(0)
+                    client, already_open = make(), False
+                    continue
+            if earlier and need.state == NOT_VERIFIED:
+                need = replace(need, reason=f"{need.reason}; before that, {'; '.join(earlier)}")
+            return need, label
 
 
 def block_verification_could_not_run(exc: BaseException, height: object) -> BlockVerification:

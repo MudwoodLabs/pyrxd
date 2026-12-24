@@ -1299,7 +1299,7 @@ def _anchor_of(ctx: CliContext, payload: dict, *, min_confirmations: int, prefer
         if len(failures) == 1:
             raise failures[0][1]
         raise NetworkError(
-            "no endpoint of this operator could be reached: "
+            "no endpoint of this operator gave a usable reply: "
             + "; ".join(f"{redacted_url(label)}: {exc}" for label, exc in failures)
         ) from failures[-1][1]
 
@@ -1346,6 +1346,12 @@ def _anchor_of(ctx: CliContext, payload: dict, *, min_confirmations: int, prefer
             fix = (
                 f"the read from {redacted_url(asked[-1])} failed (see the cause) — re-run in a moment, "
                 "or ask another server with --electrumx URL"
+            )
+        elif failures:
+            # A server may have been reached and then dropped: not "check that it is reachable".
+            fix = (
+                f"no usable reply from {' or '.join(redacted_url(u) for u in asked)} — re-run in a moment, "
+                "or ask another server with --electrumx URL; without a block there is no mark claim to check"
             )
         else:
             tried = asked if len(asked) > 1 else [ctx.electrumx_url]
