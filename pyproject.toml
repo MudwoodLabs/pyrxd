@@ -98,7 +98,7 @@ eth = [
     "web3>=8.0.0,<9.0.0",
     "eth-account>=0.14.0,<1.0.0",
     "eth-keys>=0.8.0,<1.0.0",
-    "urllib3>=2.8.0",
+    "urllib3>=2.8.1",
 ]
 
 [project.urls]
@@ -470,7 +470,7 @@ dev = [
     "mypy>=2.4.1,<3.0.0",
     "pip-audit>=2.10.1,<3.0.0",
     "pytest-asyncio>=1.5.0",
-    "ruff>=0.17.4,<0.18.0",
+    "ruff>=0.17.8,<0.18.0",
     "taskipy>=1.14.1,<2.0.0",
     # Transitive security floor (dev-only): pip-audit -> cachecontrol pulls msgpack, which had an
     # out-of-bounds-read / crash on Unpacker reuse after a caught error in <= 1.2.0
@@ -498,7 +498,7 @@ dev = [
 test = [
     "bandit[toml]>=1.9.4,<2.0.0",
     "check-manifest==0.51",
-    "pre-commit==4.6.2",
+    "pre-commit==4.7.0",
     "pytest>=9.2.0",
     "pytest-cov==7.1.0",
     "pytest-github-actions-annotate-failures",
@@ -506,7 +506,7 @@ test = [
     "pytest-runner",
     # `-n auto` for the offline suite in CI (`ci.yml`) and `task test` / `task coverage-overall`.
     "pytest-xdist==3.9.0",
-    "shellcheck-py==0.11.0.1",
+    "shellcheck-py==0.12.0.1",
     # ETH counter-chain integration suites (tests/test_xchain_eth_*.py) drive a live anvil node
     # through web3. Previously undeclared: the suites were importable only if a developer happened
     # to have web3 installed, so they silently skipped. web3 caps websockets<16.0.0 — see the
