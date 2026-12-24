@@ -75,11 +75,25 @@ def _configured_urls(ctx: CliContext) -> list[str]:
 
 
 async def _first_reachable(urls: list[str]) -> str | None:
-    """The first of *urls* that answers :func:`_probe_electrumx`, or ``None``."""
-    for url in urls:
-        if await _probe_electrumx(url):
-            return url
-    return None
+    """The first of *urls*, in order, that passes :func:`_probe_electrumx`, or ``None``.
+
+    The first is asked alone. Only if it fails are the others asked, all at once, so several
+    unresponsive servers cost one more connect timeout rather than one each.
+    """
+    if not urls:
+        return None
+    if await _probe_electrumx(urls[0]):
+        return urls[0]
+    probes = [asyncio.ensure_future(_probe_electrumx(url)) for url in urls[1:]]
+    try:
+        for url, probe in zip(urls[1:], probes):
+            if await probe:
+                return url
+        return None
+    finally:
+        for probe in probes:
+            probe.cancel()
+        await asyncio.gather(*probes, return_exceptions=True)
 
 
 # --coin-type choices, mapped to the wallet each value is for (Avian-UI
@@ -198,7 +212,7 @@ def setup_cmd(ctx: CliContext, no_interactive: bool, coin_type: str | None) -> N
         click.echo(f"  electrumx: {tried} NOT reachable")
     else:
         passed = ", ".join(redacted_url(u) for u in urls[: urls.index(answered)])
-        note = f" (no answer from {passed})" if passed else ""
+        note = f" (skipped {passed}: no usable reply to the probe)" if passed else ""
         click.echo(f"  electrumx: {redacted_url(answered)} reachable{note}")
     click.echo(f"  wallet:    {wallet_path} {'(exists)' if has_wallet else '(missing)'}")
     click.echo(f"  coin type: {coin_type_int}  (new wallets derive at m/44'/{coin_type_int}'/0')")

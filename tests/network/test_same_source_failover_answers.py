@@ -95,7 +95,7 @@ async def test_silence_from_the_first_url_still_fails_over(silence):
     assert second.calls == 1
 
 
-def test_every_public_network_error_subclass_is_classified_as_an_answer():
+def test_every_public_network_error_subclass_is_classified_as_an_answer_or_as_silence():
     """Derived from the type: a new verdict class added to security.errors must be classified, as an
     answer or as silence, and not both."""
     misclassified = [

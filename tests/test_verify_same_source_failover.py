@@ -6,9 +6,10 @@ every connection to it failed, while the same operator's second server (the thir
 URL and reported ElectrumX unreachable.
 
 WHAT IS FAKED: the websocket and the JSON-RPC replies of the servers that are up. The command, the
-config loader, ``_endpoint_pair``, ``FailoverElectrumXClient`` and ``ElectrumXClient`` (its
-connect, send and reader loop) are the shipped code, so a dead endpoint raises whatever the shipped
-client really raises for it.
+config loader, ``_endpoint_pair`` and ``FailoverElectrumXClient`` are the shipped code. For a
+server that is down, ``ElectrumXClient``'s connect, send and reader loop are too, so it raises
+whatever the shipped client really raises. For a server that is up, ``_ensure_connected`` and
+``_call`` are replaced, so none of that transport runs; ``assert_chain`` is replaced for both.
 """
 
 from __future__ import annotations

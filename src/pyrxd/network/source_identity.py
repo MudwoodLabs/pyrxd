@@ -624,7 +624,7 @@ def group_by_source(urls: Iterable[str]) -> list[tuple[SourceKey, list[str]]]:
 #: next URL of one source until it says something more convenient is not failover.
 _UNREACHABLE = (NetworkError, OSError, TimeoutError)
 
-#: :class:`NetworkError` subclasses that say the server was NOT heard from. They fail over, as their
+#: :class:`NetworkError` subclasses that say no usable reply was received. They fail over, as their
 #: base class does; listed so that every public subclass is classified one way or the other.
 _SILENCE: tuple[type[NetworkError], ...] = (TransportError,)
 

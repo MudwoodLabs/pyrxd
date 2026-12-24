@@ -61,7 +61,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from pyrxd.security.errors import NetworkError, ValidationError
+from pyrxd.security.errors import NetworkError, ValidationError, is_transport_failure
 from pyrxd.security.json_guards import nonneg_int
 
 #: Text attached to every anchor. Deliberately not optional and deliberately blunt: the whole
@@ -125,13 +125,25 @@ class AnchorBindingError(NetworkError):
       review, round 2: an honest chain whose request for the mark's own header went unanswered).
     * both empty — the endpoint named no block to bind to at all.
 
-    ``served`` and ``unserved`` are the heights, in the order they were tried.
+    ``served`` and ``unserved`` are the heights, in the order they were tried. ``unheard`` is True
+    when no header was served and every header request ended with no usable reply
+    (:func:`~pyrxd.security.errors.is_transport_failure`): the endpoint answered the transaction
+    lookup and then nothing usable about headers, so a caller may ask another URL of the same
+    source. One served header, or one error reply, makes it False.
     """
 
-    def __init__(self, message: str, *, served: tuple[int, ...] = (), unserved: tuple[int, ...] = ()) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        served: tuple[int, ...] = (),
+        unserved: tuple[int, ...] = (),
+        unheard: bool = False,
+    ) -> None:
         super().__init__(message)
         self.served = tuple(served)
         self.unserved = tuple(unserved)
+        self.unheard = unheard
 
     @property
     def disagrees(self) -> bool:
@@ -343,6 +355,7 @@ async def _bind_to_block(
     served: list[int] = []
     unserved: list[int] = []
     unreadable: list[str] = []
+    no_reply: list[BaseException] = []
     for candidate in (derived + offset for offset in offsets):
         if candidate < 0:
             continue
@@ -352,6 +365,8 @@ async def _bind_to_block(
         except (NetworkError, ValidationError, TypeError, ValueError) as exc:
             unserved.append(candidate)
             unreadable.append(f"{candidate}: {exc}")
+            if is_transport_failure(exc):
+                no_reply.append(exc)
             continue
         if observed == want:
             return candidate
@@ -362,7 +377,14 @@ async def _bind_to_block(
     # match — so the message then names what was not served instead of accusing the endpoint.
     if unserved:
         could_not = f"(headers it could not serve: {'; '.join(unreadable)})"
-        if served:
+        unheard = not served and len(no_reply) == len(unserved)
+        if unheard:
+            message = (
+                f"no usable reply was received to any request for the block headers at heights "
+                f"{', '.join(map(str, sorted(unserved)))} ({'; '.join(unreadable)}), so which block holds "
+                f"{txid} ({want[:16]}…) could not be checked. {tail}"
+            )
+        elif served:
             message = (
                 f"the endpoint answered, but it did not serve a usable header at heights "
                 f"{', '.join(map(str, sorted(unserved)))} {could_not}, and none of the headers it did "
@@ -375,7 +397,9 @@ async def _bind_to_block(
                 f"{', '.join(map(str, sorted(unserved)))} {could_not}, so which block holds {txid} "
                 f"({want[:16]}…) could not be checked. {tail}"
             )
-        raise AnchorBindingError(message, served=tuple(served), unserved=tuple(unserved))
+        raise AnchorBindingError(message, served=tuple(served), unserved=tuple(unserved), unheard=unheard) from (
+            no_reply[-1] if unheard else None
+        )
     lo, hi = max(derived - MAX_INDEX_LAG_BLOCKS, 0), derived + MAX_INDEX_LAG_BLOCKS
     raise AnchorBindingError(
         f"the endpoint answered, but the block it says holds {txid} ({want[:16]}…) is not its header "

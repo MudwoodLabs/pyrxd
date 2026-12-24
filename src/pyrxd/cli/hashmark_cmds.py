@@ -1193,11 +1193,13 @@ def _with_verified_block(
         # whoever really served the proof. Any endpoint may serve it (the trust is in the
         # checkpoint); the label is recorded, not relied on.
         client_a, label_a, _client_b, _label_b = _inspect._endpoint_pair(ctx)
-        # The anchor may have come from another endpoint of the same source, the pinned one being
-        # unreachable: ask that one for the proof.
-        for make, label in _inspect._same_source_fallbacks(ctx, label_a):
-            if label == anchor.get("source"):
-                return make(), label
+        # The anchor may have come from another endpoint of the same source, the pinned one giving
+        # no usable reply: ask that one for the proof. `source` in the dict is the sanitised URL.
+        source = anchor.get("source")
+        if _sanitize_display_string(label_a) != source:
+            for make, label in _inspect._same_source_fallbacks(ctx, label_a):
+                if _sanitize_display_string(label) == source:
+                    return make(), label
         return client_a, label_a
 
     try:
@@ -1210,6 +1212,7 @@ def _with_verified_block(
                 raw_tx=raw_tx,
                 network=ctx.network,
                 min_confirmations=min_confirmations,
+                fallbacks=lambda label: _inspect._same_source_fallbacks(ctx, label),
             )
         )
     except Exception as exc:  # the helper is total over server data; this is pyrxd's own failure
@@ -1263,6 +1266,7 @@ def _anchor_of(ctx: CliContext, payload: dict, *, min_confirmations: int, prefer
     txid = payload.get("txid")
 
     asked: list[str] = []  # the endpoints `_do` asked, in order, for an error that names them
+    failures: list[tuple[str, NetworkError]] = []  # those that gave no usable reply
 
     async def _do() -> dict:
         # Through the MODULE, not a from-import. `_endpoint_pair` is the one seam both this
@@ -1275,10 +1279,9 @@ def _anchor_of(ctx: CliContext, payload: dict, *, min_confirmations: int, prefer
         # across endpoints, so the label it carries would name the configured primary rather
         # than whoever actually answered, and `MarkAnchor.source` is the field the independence
         # rule is checked against. A source label that is a guess is worse than no label.
-        # A URL that cannot be heard from is followed by the next URL of the SAME source, never
-        # another's. A server that answered, with anything, ends it.
+        # A URL that gives no usable reply is followed by the next URL of the SAME source, never
+        # another's. An error reply, or any other reply matched to a request, ends it.
         client_a, label_a, _client_b, _label_b = _inspect._endpoint_pair(ctx)
-        failures: list[tuple[str, NetworkError]] = []
         for make, label in [(lambda: client_a, label_a), *_inspect._same_source_fallbacks(ctx, label_a)]:
             asked.append(label)
             client = make()
@@ -1300,6 +1303,14 @@ def _anchor_of(ctx: CliContext, payload: dict, *, min_confirmations: int, prefer
             + "; ".join(f"{redacted_url(label)}: {exc}" for label, exc in failures)
         ) from failures[-1][1]
 
+    def cause_of(exc: NetworkError) -> str:
+        """*exc*, and before it the endpoints that gave no usable reply; redacted."""
+        text = str(exc)
+        earlier = [f"{redacted_url(label)}: {e}" for label, e in failures if e is not exc]
+        if earlier and len(asked) > len(failures):  # the last one asked DID reply
+            text += f" (before it, no usable reply from {'; '.join(earlier)})"
+        return str(redact_endpoints_in(text, _inspect._endpoint_urls(ctx)))
+
     try:
         return asyncio.run(_do())
     except AnchorBindingError as exc:
@@ -1310,7 +1321,9 @@ def _anchor_of(ctx: CliContext, payload: dict, *, min_confirmations: int, prefer
         # sentence would accuse an honest server (0.25.0 review, round 2).
         where = redacted_url(asked[-1] if asked else ctx.electrumx_url)
         retry = "re-run in a moment, or ask another server with --electrumx URL"
-        if exc.disagrees:
+        if exc.unheard:
+            fix = f"no usable reply from {where} for the block headers — {retry}"
+        elif exc.disagrees:
             fix = (
                 f"{where} answered, but its index and its node disagree about the mark's block — re-run in "
                 "a moment (a new block usually settles it), or ask another server with --electrumx URL"
@@ -1325,15 +1338,23 @@ def _anchor_of(ctx: CliContext, payload: dict, *, min_confirmations: int, prefer
             fix = f"{where} answered, but named no block for the mark's transaction — {retry}"
         raise NetworkBoundaryError(
             "could not establish which block the mark is in",
-            cause=str(redact_endpoints_in(str(exc), _inspect._endpoint_urls(ctx))),
+            cause=cause_of(exc),
             fix=fix,
         ) from exc
     except NetworkError as exc:
-        tried = asked if len(asked) > 1 else [ctx.electrumx_url]
+        if failures and len(asked) > len(failures):
+            fix = (
+                f"the read from {redacted_url(asked[-1])} failed (see the cause) — re-run in a moment, "
+                "or ask another server with --electrumx URL"
+            )
+        else:
+            tried = asked if len(asked) > 1 else [ctx.electrumx_url]
+            fix = (
+                f"check that {' or '.join(redacted_url(u) for u in tried)} is reachable; "
+                "without a block there is no mark claim to check"
+            )
         raise NetworkBoundaryError(
-            "could not establish which block the mark is in",
-            cause=str(redact_endpoints_in(str(exc), _inspect._endpoint_urls(ctx))),
-            fix=f"check that {' or '.join(redacted_url(u) for u in tried)} is reachable; without a block there is no mark claim to check",
+            "could not establish which block the mark is in", cause=cause_of(exc), fix=fix
         ) from exc
 
 

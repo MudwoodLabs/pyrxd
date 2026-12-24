@@ -820,6 +820,7 @@ async def verify_anchor_block(
     network: str,
     min_confirmations: int,
     client_is_open: bool = False,
+    fallbacks: Callable[[str], list[tuple[Callable[[], object], str]]] | None = None,
 ) -> tuple[BlockVerification, str | None]:
     """Verify the block an anchor names — ``(outcome, label of the endpoint whose data was checked)``.
 
@@ -843,10 +844,16 @@ async def verify_anchor_block(
     ``client_is_open``: the client *endpoint* returns is already connected, inside a caller's own
     ``async with`` (the form-2 name lookup, which verifies the anchor it just fetched with the
     client that fetched it), so it is used as it is and not closed here.
+
+    ``fallbacks(label)`` gives the other endpoints of that endpoint's source. When a fetch ends with
+    no usable reply (:func:`~pyrxd.security.errors.is_transport_failure`), the whole proof is asked
+    again of the next of them, and the returned label names the one the outcome came from. A server
+    that answered, with anything, is not replaced.
     """
     from contextlib import AsyncExitStack
 
-    from ..glyph.mark_block import BlockFetch, BlockVerification, verify_with_fetched
+    from ..glyph.mark_block import NOT_VERIFIED, BlockFetch, BlockVerification, verify_with_fetched
+    from ..security.errors import is_transport_failure
     from ..spv.radiant_checkpoints import CHECKPOINTS
     from .header_store import load as load_header_cache
 
@@ -879,24 +886,41 @@ async def verify_anchor_block(
         return first, None  # the verifier states the reason; nothing to fetch, no connection opened
 
     client, label = endpoint()
-    # The client's own methods, so every reply crosses the readers the pages use too
-    # (`pyrxd.spv.radiant.*_from_reply`). `id_from_pos`'s third parameter (verbose) is the client's.
-    calls: dict[str, Callable[..., Any]] = {
-        "blockchain.transaction.get_merkle": client.get_transaction_merkle_branch,  # type: ignore[attr-defined]
-        "blockchain.transaction.id_from_pos": lambda h, pos, _verbose: client.get_transaction_id_from_pos(h, pos),  # type: ignore[attr-defined]
-        "blockchain.block.headers": client.get_block_headers,  # type: ignore[attr-defined]
-    }
+    others: list[tuple[Callable[[], object], str]] | None = None
+    already_open = client_is_open
     async with AsyncExitStack() as stack:
-        if not client_is_open:
-            await stack.enter_async_context(client)  # type: ignore[arg-type]
-        while True:
-            need = step(label)
-            if isinstance(need, BlockVerification):
+        while True:  # one endpoint per turn
+            fetched.clear()
+            failed.clear()
+            unheard = False
+            # The client's own methods, so every reply crosses the readers the pages use too
+            # (`pyrxd.spv.radiant.*_from_reply`). `id_from_pos`'s third parameter (verbose) is the client's.
+            calls: dict[str, Callable[..., Any]] = {
+                "blockchain.transaction.get_merkle": client.get_transaction_merkle_branch,  # type: ignore[attr-defined]
+                "blockchain.transaction.id_from_pos": lambda h, pos, _verbose, c=client: c.get_transaction_id_from_pos(
+                    h, pos
+                ),  # type: ignore[attr-defined]
+                "blockchain.block.headers": client.get_block_headers,  # type: ignore[attr-defined]
+            }
+            if not already_open:
+                await stack.enter_async_context(client)  # type: ignore[arg-type]
+            while True:
+                need = step(label)
+                if isinstance(need, BlockVerification):
+                    break
+                try:
+                    fetched[need.key] = await calls[need.method](*need.params)
+                except Exception as exc:
+                    failed[need.key] = str(exc) or type(exc).__name__
+                    unheard = unheard or is_transport_failure(exc)
+            if not unheard or need.state != NOT_VERIFIED:
                 return need, label
-            try:
-                fetched[need.key] = await calls[need.method](*need.params)
-            except Exception as exc:
-                failed[need.key] = str(exc) or type(exc).__name__
+            if others is None:
+                others = list(fallbacks(label)) if fallbacks is not None else []
+            if not others:
+                return need, label
+            make, label = others.pop(0)
+            client, already_open = make(), False
 
 
 def block_verification_could_not_run(exc: BaseException, height: object) -> BlockVerification:
@@ -1184,7 +1208,9 @@ def _endpoint_pair(ctx: CliContext) -> tuple[object, str, object, str]:
     operators, as the config declares them — :meth:`~pyrxd.cli.config.Config.declared_operators`,
     handed to both — or by registered domain), so a label must name the endpoint that really
     answers: one endpoint must never carry two labels. With ONE configured operator both clients are
-    one endpoint and both labels are equal, so each of those rules degrades with its reason — which
+    one endpoint and both labels are equal here, so each of those rules degrades with its reason
+    (a failover in :func:`_name_at_mark` may then give the two sides different URLs of that one
+    operator; the rules compare by source, so they degrade all the same) — which
     is the truth of a single-operator configuration (``--electrumx URL``, ``PYRXD_ELECTRUMX``, or a
     config naming one operator's servers). That is NOT the shipped mainnet default:
     ``network/registry.py`` ships endpoints of two operators, so with no configuration at all these
@@ -1227,11 +1253,11 @@ def _pinned_client(profile: NetworkProfile, endpoint: Endpoint) -> FailoverElect
 def _same_source_fallbacks(ctx: CliContext, url: str) -> list[tuple[Callable[[], object], str]]:
     """``(make_client, label)`` for every OTHER configured endpoint of *url*'s source, in config order.
 
-    What a read pinned to *url* may try when *url* cannot be heard from
+    What a read pinned to *url* may try when *url* gives no usable reply
     (:func:`_is_transport_failure`). Each client is pinned to its own URL, and all have the same
     ``Endpoint.source`` as *url*, so trying one changes the label but not who is being counted.
-    No client is built until one is asked for. Empty with a ``client_factory``, with no usable configuration, when *url* is not a configured
-    endpoint, and when its source has no other.
+    No client is built until one is asked for. Empty with a ``client_factory``, with no usable
+    configuration, when *url* is not a configured endpoint, and when its source has no other.
     """
     config = getattr(ctx, "config", None)
     if ctx.client_factory is not None or config is None or config.endpoint_gap is not None:
@@ -1248,12 +1274,16 @@ def _same_source_fallbacks(ctx: CliContext, url: str) -> list[tuple[Callable[[],
 
 
 def _is_transport_failure(exc: BaseException) -> bool:
-    """Was the server not heard from at all? An answer of any kind, including an error, is False."""
-    from ..security.errors import NetworkError, TransportError
+    """May another URL of the same source be asked? True when no usable reply was received.
 
-    # A pinned `FailoverElectrumXClient` reports "failed on all 1 endpoint(s)", a plain
-    # NetworkError raised from its one member's error. An `AnchorBindingError` is a verdict.
-    return isinstance(exc, TransportError) or (type(exc) is NetworkError and isinstance(exc.__cause__, TransportError))
+    False for an error reply and for anything else matched to a request. See
+    :class:`~pyrxd.security.errors.TransportError` for what "no usable reply" can include.
+    """
+    from ..glyph.mark_anchor import AnchorBindingError
+    from ..security.errors import is_transport_failure
+
+    # An `AnchorBindingError` is a verdict, unless every header request went unanswered.
+    return is_transport_failure(exc) or (isinstance(exc, AnchorBindingError) and exc.unheard)
 
 
 def _declared_operators(ctx: CliContext) -> dict[str, str]:
@@ -1435,7 +1465,7 @@ async def _name_at_mark(
 
         async def _heard_from(client: object, label: str) -> tuple[object, str]:
             """Enter this side's client. If its source has other endpoints, use the first of them
-            that can be heard from; with none that can, keep the pinned one and let it fail below."""
+            that gives a usable reply; with none that does, keep the pinned one and let it fail below."""
             await stack.enter_async_context(client)  # type: ignore[arg-type]
             fallbacks = _same_source_fallbacks(ctx, label)
             if not fallbacks:
@@ -1446,7 +1476,7 @@ async def _name_at_mark(
                     await stack.enter_async_context(candidate)  # type: ignore[arg-type]
                 try:
                     await candidate.get_tip_height()  # type: ignore[attr-defined]
-                except Exception as exc:  # anything it SAID keeps this server; the reads below report it
+                except Exception as exc:  # any reply to it keeps this server; the reads below report it
                     if _is_transport_failure(exc):
                         continue
                 return candidate, url

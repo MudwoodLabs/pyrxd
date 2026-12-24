@@ -18,16 +18,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unreachable.** With the shipped mainnet list, a certificate problem on the first server made
   `verify` exit 2 ("could not establish which block the mark is in") and `setup` report ElectrumX
   "NOT reachable", although the other servers answered. `verify` reads that are labelled with the
-  server that answered were pinned to one URL, and `setup` probed only the first. Now, when a pinned
-  server cannot be connected to, or the connection is lost or times out before its reply, `verify`
-  (with or without `--wave-name`) asks the next configured URL of the **same operator** and records
-  that URL. It never moves to another operator, and a server that answered, even with an error, is
-  not replaced. With `--wave-name` the server for each side is chosen before the lookup, so a
-  connection that drops part-way through the lookup is still not retried. `setup` probes the
-  configured endpoints in order, names the one that answered, and adds `electrumx_answered_url` to
-  its JSON. A saved config needs no change.
+  server that answered were pinned to one URL, and `setup` probed only the first. Now, when no
+  usable reply is received from a pinned server (it cannot be connected to, the connection is lost,
+  or the wait times out), `verify` and `glyph inspect --wave-name` ask the next configured URL of
+  the **same operator** and record that URL. They never move to another operator. A server whose
+  error reply was received is not replaced, nor is one that served some of the block headers for
+  the mark's height and then stopped. Without `--wave-name` this covers the block lookup and the
+  block proof; with it, the server for each side is chosen before the name lookup, and a connection
+  that drops part-way through that lookup is not retried (a drop during its block proof reads
+  NOT VERIFIED). `setup` asks the first configured endpoint, then the others if it fails, names the
+  first in configured order that replied, and adds `electrumx_answered_url` to its JSON.
+  `electrumx_reachable` now means that some configured endpoint replied, so it can be true while
+  the one in `electrumx_url` (still the first configured) is down. A saved config needs no change.
 - New `TransportError`, a subclass of `NetworkError`, in `pyrxd.security.errors`: the
-  `ElectrumXClient` raises it when the server was not heard from.
+  `ElectrumXClient` raises it when no usable reply to a request was received (connection failure,
+  lost connection or timeout, which may follow a reply pyrxd could not use).
 
 ## [0.30.0] — 2026-12-23
 
