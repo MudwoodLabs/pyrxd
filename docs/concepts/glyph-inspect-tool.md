@@ -921,9 +921,9 @@ code rather than assumed:
    that shows that alphabet ("москва") gets a softer reason that still
    says to identify the token by its txid, because some spoofs read that
    way too ("ьпь"). A Latin letter anywhere in the field, mixed scripts
-   within a word, styled or reordered text, and a word with nothing that
+   within a word or a space-free stretch, styled or reordered text, and a word with nothing that
    shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН", and some honest words such
-   as "рука" or "Αθήνα", or honest text with "№" or "™") are reported as
+   as "рука", "обʼєкт" or "Αθήνα", or honest text with "№" or "™") are reported as
    mimicry. The description is read as prose: one word of one or two
    letters standing alone between spaces, such as "о" in "мир о любви",
    does not make it mimicry when the words beside it show the same

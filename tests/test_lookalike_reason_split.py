@@ -61,6 +61,8 @@ MIMICRY = [
     "\u0412\u0422\u0421\u02d0\u043c\u043e\u0441\u043a\u0432\u0430",  # ВТС, a modifier-letter colon, москва
     "\u0412\u0422\u0421\u0903\u043c\u043e\u0441\u043a\u0432\u0430",  # ВТС, a spacing mark, москва
     "\u043c\u043e\u0441\u043a\u0432\u0430 \u1d2e\u1d40\u1d9c",  # москва, modifier letters ᴮᵀᶜ
+    "\u0412\u0456\u043f\u0430\u043f\u200b\u03c2\u03b5",  # Віпап, a zero-width space, Greek ςε
+    "\u03c4\u03bf\u03ba\u200b\u0435\u043f",  # Greek τοκ, a zero-width space, Cyrillic еп
     "\u03a4\u039f\u039a\u0395\u039d",  # Greek ΤΟΚΕΝ
     "\U0001d414\U0001d412\U0001d403\U0001d402",  # Mathematical Bold "USDC"
     "\uff54\uff4f\uff4b\uff45\uff4e",  # fullwidth "token"
@@ -167,6 +169,9 @@ def test_prose_does_not_excuse_a_word_whose_script_nothing_shows() -> None:
         "\u2229\u200a\u0405",  # a set symbol shaped like U, then Ѕ
         "\u0412\u0422\x1c\u531a",  # a control character between the pieces
         "\u0412\u0422\u2282",  # ВТ⊂: the short word is cut out of its token
+        "\u0412\u0422\u200a\u2282-\u0442\u043e\u043a\u0435\u043d",  # ВТ ⊂-токен: neighbour not one word
+        "\u0412\u0422\u200a\u531a(\u0442\u043e\u043a\u0435\u043d)",  # ВТ 匚(токен)
+        "\u222a\u200a\u0405 \u0442\u043e\u043a\u0435\u043d",  # ∪ Ѕ токен: the left neighbour is a symbol
     ],
     ids=ascii,
 )
@@ -205,8 +210,17 @@ def test_a_word_the_check_does_not_flag_is_not_judged() -> None:
 def test_only_letters_and_non_spacing_marks_join_a_word() -> None:
     v, t, c, ya = "\u0412", "\u0422", "\u0421", "\u044f"
     assert _letter_runs(v + t + c + "\u0301" + ya) == [v + t + c + "\u0301" + ya]
+    assert _letter_runs(v + t + c + "\u20dd" + ya) == [v + t + c + "\u20dd" + ya]
     for sep in ("\u2065", "\u200b", "\u30fc", "\u02d0", "\u0903", " ", "-"):
         assert _letter_runs(v + t + c + sep + ya) == [v + t + c, ya], ascii(sep)
+
+
+def test_prose_excuses_a_two_letter_word_at_the_end_of_a_description() -> None:
+    """The accepted cost of prose mode, pinned so a change to it is deliberate:
+    "Официальный ВТ" gets the softer reason in a description, mimicry as a name."""
+    text = "\u041e\u0444\u0438\u0446\u0438\u0430\u043b\u044c\u043d\u044b\u0439 \u0412\u0422"
+    assert lookalike_reason(text, prose=True) == ALPHABET_REASON
+    assert lookalike_reason(text) == MIMICRY_REASON
 
 
 def test_prose_excuses_only_a_one_or_two_letter_word() -> None:

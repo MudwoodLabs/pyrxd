@@ -265,8 +265,9 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
       mimicry);
     * each word (a run of letters and non-spacing marks; anything else, a
       modifier letter such as ``ー`` and an invisible character included, ends it)
-      that the check flags is unchanged by NFKC, written in one
-      script, and holds a letter whose TR39 skeleton holds a letter that is not
+      that the check flags is unchanged by NFKC, written in one script that every
+      word of its whitespace-separated token shares (so ``"Віпап\\u200bςε"`` is
+      mimicry), and holds a letter whose TR39 skeleton holds a letter that is not
       common Latin, judged after NFD with marks dropped: Cyrillic ``м`` (→ ʍ)
       shows its script; ``З`` (→ 3) and accented ``Ѐ`` (judged as ``Е``) do
       not, so ``"ԜЕВЗ"`` (skeleton ``WEB3``) and ``"ЀТН"`` are mimicry;
@@ -304,7 +305,12 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
     judged = 0
     excused_once = False
     for i, token in enumerate(tokens):
-        for word in _letter_runs(token):
+        runs = _letter_runs(token)
+        # Words of one token that something invisible or a spacing mark divides
+        # ("Віпап\u200bςε") are read together: two scripts there is mimicry.
+        if any(looks_confusable_with_latin(w) for w in runs) and len({_foreign_word_reading(w)[0] for w in runs}) > 1:
+            return MIMICRY_REASON
+        for word in runs:
             if not looks_confusable_with_latin(word):
                 continue
             judged += 1
@@ -315,8 +321,8 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
                 continue
             # Prose excuses ONE short word that is a whole token ("о" in "мир о любви"),
             # never one cut out of a longer one ("ВТ-С", "ВТ⊂"), and only when every
-            # neighbouring token holds a word showing the same script, so nothing that
-            # is not such a word ("ВТ - С", "ВТ 匚", "Т · О · К") can sit beside it.
+            # neighbouring token is itself one word showing the same script, so a
+            # piece of a look-alike ("ВТ - С", "ВТ 匚", "ВТ ⊂-токен") cannot sit beside it.
             neighbours = tokens[max(i - 1, 0) : i] + tokens[i + 1 : i + 2]
             if (
                 prose
@@ -392,8 +398,8 @@ def _foreign_word_reading(word: str) -> tuple[str | None, bool]:
 
 
 def _shows_script(token: str, script: str) -> bool:
-    """Whether a word of *token* is a one-script foreign word that shows *script*."""
-    return any(_shown_script(w) == script for w in _letter_runs(token))
+    """Whether *token* is one word, a one-script foreign word that shows *script*."""
+    return _letter_runs(token) == [token] and _shown_script(token) == script
 
 
 def _shown_script(word: str) -> str | None:

@@ -13,9 +13,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Greek, Hebrew or Arabic name ("москва", "σοφία", "שלום", "مرحبا") read as an accusation. A word in
   one non-Latin alphabet with a letter that shows that alphabet now gets a softer reason, which
   still says a look-alike is possible and to identify the token by its txid. Everything else keeps
-  the mimicry reason: a Latin letter anywhere in the field, mixed scripts within a word, styled or
+  the mimicry reason: a Latin letter anywhere in the field, mixed scripts within a word or a space-free stretch, styled or
   reordered text, and a word with nothing that shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН"; also some
-  honest words such as "рука" and accented ones such as "Αθήνα", and honest text with a symbol
+  honest words such as "рука", "обʼєкт" (its apostrophe is a modifier letter that splits the word) and accented ones such as "Αθήνα", and honest text with a symbol
   that folds to Latin, such as "№" or "™"). A description is read as prose: one word of one or two
   letters that stands alone between spaces, such as "о" in "мир о любви", does not make it mimicry
   when the words beside it show the same alphabet; a second such word does ("мир о любви и с ней"). Some
