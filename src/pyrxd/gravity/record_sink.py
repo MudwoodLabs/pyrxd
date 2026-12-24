@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -23,6 +24,13 @@ from pyrxd.security.errors import NetworkError, ValidationError
 logger = logging.getLogger(__name__)
 
 __all__ = ["FileFundLock", "JsonFileRecordSink", "swap_record_path", "swap_record_sink"]
+
+#: First element of the JSON list a migration leaves at a swap's old record path (``<beside>.swaprec.json``)
+#: once its record has moved to ``<beside>.<H>.swaprec.json``. pyrxd 0.30 and earlier load only a JSON
+#: object there, so they refuse the file rather than read it as "no record".
+MOVED_RECORD_MARKER = "pyrxd swap record moved"
+
+_HEX_32 = re.compile(r"[0-9a-fA-F]{64}")
 
 
 class JsonFileRecordSink:
@@ -60,66 +68,85 @@ class JsonFileRecordSink:
 
     def _legacy_record_of_this_swap(self) -> dict[str, Any] | None:
         """The record at :attr:`legacy_path` when it is THIS swap's (its hashlock is this sink's),
-        else ``None``: absent, or another swap's, which this sink never reads, writes or moves
-        (#504 item 3: one ``--keys-out`` may now hold several swaps, each in its own file). A legacy
-        file that cannot be read, or names no hashlock, fails closed: whose it is cannot be told,
-        and it may be the only trace of a contract that holds value."""
+        else ``None``: absent, another swap's (parsed only to read its hashlock; never written or
+        moved, #504 item 3: one ``--keys-out`` may now hold several swaps, each in its own file), or
+        the marker a migration leaves there (:data:`MOVED_RECORD_MARKER`). A legacy file that cannot
+        be read, or whose hashlock is not 32 bytes of plain hex, fails closed: whose it is cannot be
+        told, and it may be the only trace of a contract that holds value."""
         if self._legacy_path is None or not self._legacy_path.exists():
             return None
-        legacy = _load_record_file(self._legacy_path)
-        terms = legacy.get("terms") if legacy is not None else None
+        raw = _read_json_file(self._legacy_path)
+        if raw is None:
+            return None
+        if isinstance(raw, list) and raw and raw[0] == MOVED_RECORD_MARKER:
+            return None  # moved: the record of the swap it names is at that swap's own path
+        if not isinstance(raw, dict):
+            raise ValidationError(f"the swap record at {self._legacy_path} is a {type(raw).__name__}, not an object")
+        terms = raw.get("terms")
         legacy_h = terms.get("hashlock") if isinstance(terms, dict) else None
-        if legacy is None or not isinstance(legacy_h, str) or not legacy_h:
+        if not isinstance(legacy_h, str) or _HEX_32.fullmatch(legacy_h) is None:
             raise ValidationError(
-                f"the swap record at {self._legacy_path} names no hashlock, so it cannot be told whether it is the "
-                f"record of this swap ({str(self._hashlock_hex)[:16]}…). Inspect it by hand: the contract it "
-                "references may hold real value."
+                f"the swap record at {self._legacy_path} names no readable hashlock (32 bytes of hex), so whether it "
+                f"is this swap's ({str(self._hashlock_hex)[:16]}…) cannot be told. Inspect it by hand: its contract "
+                "may hold real value."
             )
-        return legacy if legacy_h.lower() == self._hashlock_hex else None
+        return raw if legacy_h.lower() == self._hashlock_hex else None
 
     def _move_the_legacy_record_here(self) -> None:
         """Move this swap's record from :attr:`legacy_path` to :attr:`path`, before the first write.
 
-        In three steps, each of which leaves a state :meth:`load` reads as the same record: (1) the
-        legacy bytes are copied to :attr:`path` unchanged (atomic write; both files now hold one
-        record), (2) its abandon note is copied beside the new path when there is one and none is
-        there, (3) the legacy file is renamed to ``<legacy>.migrated-<H>``, a name no reader looks
-        for. A crash between steps leaves two identical files (read as one) or the new file alone.
-        The legacy file is renamed rather than deleted: nothing a swap wrote is removed."""
+        Four steps, each leaving a state :meth:`load` reads as the same record:
+
+        1. the legacy bytes are copied to :attr:`path`, created EXCLUSIVELY (a hard link from a
+           temporary file, which fails if the file exists), so two first writers cannot put the
+           legacy bytes over a record the other has already advanced;
+        2. its abandon note is copied beside the new path when there is one and none is there;
+        3. the legacy bytes are copied to ``<legacy>.migrated-<H>`` (``-2``, ``-3`` … when taken,
+           so an earlier copy is never replaced);
+        4. the legacy file is replaced by a marker, a JSON list that this sink reads as "moved" and
+           that pyrxd 0.30 and earlier refuse to load (their sink accepts only a JSON object), so an
+           older runner refuses instead of reading "no record" and acting as if nothing was funded.
+
+        A crash before step 4 leaves the legacy record and an identical new one (read as one). The
+        legacy path never goes missing, so a reader that reads it first, then :attr:`path`, never
+        finds neither while a migration runs. Nothing a swap wrote is deleted."""
         legacy = self._legacy_record_of_this_swap()
         if legacy is None or self._legacy_path is None:
             return
-        if not self._path.exists():
-            self._atomic_replace(self._path, self._legacy_path.read_bytes(), what="the swap record")
-        elif _load_record_file(self._path) != legacy:
-            # load() refuses this already; reached only by a caller that wrote without reading.
-            raise ValidationError(self._two_records_disagree())
+        legacy_bytes = self._legacy_path.read_bytes()
+        try:
+            self._atomic_create(self._path, legacy_bytes, what="the swap record")
+        except FileExistsError:
+            if _load_record_file(self._path) != legacy:
+                raise ValidationError(self._two_records_disagree()) from None
         legacy_note = self._legacy_path.with_name(self._legacy_path.name + ".abort-note")
         if legacy_note.exists() and not self.abort_note_path.exists():
-            self._atomic_replace(self.abort_note_path, legacy_note.read_bytes(), what="the abandon note")
-        moved = self._legacy_path.with_name(f"{self._legacy_path.name}.migrated-{self._hashlock_hex}")
-        try:
-            os.replace(self._legacy_path, moved)
-            if legacy_note.exists():
-                os.replace(legacy_note, moved.with_name(moved.name + ".abort-note"))
-            dir_fd = os.open(str(self._legacy_path.parent), os.O_RDONLY)
+            with contextlib.suppress(FileExistsError):
+                self._atomic_create(self.abort_note_path, legacy_note.read_bytes(), what="the abandon note")
+        stem = f"{self._legacy_path.name}.migrated-{self._hashlock_hex}"
+        kept = None
+        for n in range(1, 1000):
+            candidate = self._legacy_path.with_name(stem if n == 1 else f"{stem}-{n}")
             try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError as exc:
-            raise NetworkError(
-                f"could not move the swap record {self._legacy_path} aside after copying it to {self._path}: {exc}"
-            ) from exc
-        logger.info("swap record: moved %s to %s (kept the old file as %s)", self._legacy_path, self._path, moved)
+                self._atomic_create(candidate, legacy_bytes, what="the kept copy of the swap record")
+            except FileExistsError:
+                continue
+            kept = candidate
+            break
+        if kept is None:
+            raise NetworkError(f"could not keep a copy of {self._legacy_path}: every {stem}-N name is taken")
+        marker = [
+            MOVED_RECORD_MARKER,
+            {"hashlock": self._hashlock_hex, "moved_to": self._path.name, "kept_as": kept.name},
+        ]
+        self._atomic_replace(self._legacy_path, json.dumps(marker, indent=2).encode(), what="the moved-record marker")
+        logger.info("swap record: moved %s to %s (its old bytes kept as %s)", self._legacy_path, self._path, kept)
 
     def _two_records_disagree(self) -> str:
         return (
-            f"this swap ({str(self._hashlock_hex)[:16]}…) has two different records: {self._path} and the one an "
-            f"older pyrxd wrote at {self._legacy_path}. Refusing to pick one: either may hold the later state (an "
-            "older pyrxd run after a newer one writes only the old path), and a record that loses its reveal or "
-            "claim can send a refund after the counter leg was claimed. Compare the two by hand, keep the one "
-            "that describes the swap, and move the other aside."
+            f"swap {str(self._hashlock_hex)[:16]}… has two different records, {self._path} and {self._legacy_path} "
+            "(an older pyrxd's). Refusing to pick one: either may be the later. Keep the one that describes "
+            "the swap and move the other aside."
         )
 
     def _refuse_to_clobber_a_different_swap(self, incoming: dict[str, Any]) -> dict[str, Any] | None:
@@ -153,7 +180,7 @@ class JsonFileRecordSink:
             return None
         prior_h = (prior.get("terms") or {}).get("hashlock")
         incoming_h = (incoming.get("terms") or {}).get("hashlock")
-        if prior_h and incoming_h and prior_h != incoming_h:
+        if prior_h and incoming_h and str(prior_h).lower() != str(incoming_h).lower():
             raise ValidationError(
                 f"the swap record at {self._path} belongs to a DIFFERENT swap "
                 f"(hashlock {prior_h[:16]}…, this one is {incoming_h[:16]}…). Refusing to "
@@ -325,6 +352,32 @@ class JsonFileRecordSink:
                     os.unlink(tmp)
             raise NetworkError(f"could not persist {what} to {target}: {exc}") from exc
 
+    @staticmethod
+    def _atomic_create(target: Path, payload: bytes, *, what: str) -> None:
+        """Write *payload* to *target* only if *target* does not exist (``FileExistsError`` if it
+        does), durably and mode 600: a temporary file, fsynced, then hard-linked into place."""
+        fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".swaprec-", suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.link(tmp, target)
+            except FileExistsError:
+                raise
+            except OSError as exc:
+                raise NetworkError(f"could not persist {what} to {target}: {exc}") from exc
+            dir_fd = os.open(str(target.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+
     def load(self) -> dict | None:
         """Read the raw record dict back, or None if it was never written.
 
@@ -337,8 +390,8 @@ class JsonFileRecordSink:
         when :attr:`path` holds none (a record an older pyrxd saved). When both hold one they must
         be the same record, or this refuses: neither is assumed to be the later one.
         """
+        legacy = self._legacy_record_of_this_swap()  # first: a migration replaces it only after the copy
         new = _load_record_file(self._path)
-        legacy = self._legacy_record_of_this_swap()
         if legacy is None:
             return new
         if new is None:
@@ -375,6 +428,14 @@ class JsonFileRecordSink:
 def _load_record_file(path: Path) -> dict | None:
     """The raw record dict in *path*, or None when there is no file; fails closed (see
     :meth:`JsonFileRecordSink.load`)."""
+    loaded = _read_json_file(path)
+    if loaded is not None and not isinstance(loaded, dict):
+        raise ValidationError(f"the swap record at {path} is a {type(loaded).__name__}, not an object")
+    return loaded
+
+
+def _read_json_file(path: Path) -> Any:
+    """The JSON value in *path*, or None when there is no file; fails closed on anything unreadable."""
     if not path.exists():
         return None
     try:
@@ -406,8 +467,6 @@ def _load_record_file(path: Path) -> dict | None:
             f"the swap record at {path} could not be decoded ({type(exc).__name__}); this sink never "
             "writes such a file. Inspect it by hand: the contract it referenced may hold real value."
         ) from None
-    if not isinstance(loaded, dict):
-        raise ValidationError(f"the swap record at {path} is a {type(loaded).__name__}, not an object")
     return loaded
 
 

@@ -611,7 +611,7 @@ def swap_build_eth_refund_cmd(
     """
     from ..eth_wallet.htlc_leg import load_artifact
     from .swap_recovery import load_recovery_json, redact_endpoint_secrets
-    from .swap_recovery_cmds import _load, _run
+    from .swap_recovery_cmds import _hashlock, _load, _run
 
     facts, _extras = _load(swap_file)
     if facts.counter_chain != "eth":
@@ -622,7 +622,7 @@ def swap_build_eth_refund_cmd(
     from ..gravity.record_sink import swap_record_sink
 
     record_file = (
-        record_path if record_path is not None else swap_record_sink(swap_file, bytes.fromhex(str(facts.hashlock_hex)))
+        record_path if record_path is not None else swap_record_sink(swap_file, _hashlock(facts))
     )
     try:
         record, locator = load_eth_locator(record_file, facts)
