@@ -38,8 +38,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`MultiSourceRxdChainSource.covenant_confirmations_by_quorum`), so one source over-reporting cannot
   raise it. A tower started with one RXD URL, and a tick whose quorum read fails, page nothing here. A
   spender one BTC source serves and no quorum knows pages as an unassessable claim, not as a
-  reconcile error; once too late it carries the double-spend check, and an ACK of it holds for one
-  safety window. The page
+  reconcile error; once too late, with no quorum seeing the fund confirmed, it carries the
+  double-spend check. An ACK of an unrecorded fund's claim page holds for at most one safety window.
+  The page
   is never autonomous.
 
 ## [0.30.0] — 2026-12-23

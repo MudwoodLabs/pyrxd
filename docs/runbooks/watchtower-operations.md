@@ -595,8 +595,10 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
   A spender that one source serves and no quorum of sources knows (its depth cannot be read) pages
   as an unassessable claim race, not as a reconcile error. Once it is too late and no quorum sees the
   fund confirmed, the page carries the check-then-double-spend step and the too-late deadline; before
-  that it does not. An ACK of it holds for one safety window, then it pages again, so a source that
-  keeps serving such a spender cannot silence the refund pages it displaces.
+  that it does not. An ACK of an unrecorded fund's claim page, assessable or not, holds for at most
+  one safety window (counted from when the page first appeared), then it pages again, so a source
+  that keeps naming a spender keeps the swap paging CRITICAL; those pages carry the claim advice, not
+  the refund advice they displace.
 
   Limits: the page needs the default multi-source RXD reader (`MultiSourceRxdChainSource`). A
   tower started with one RXD URL (the CLI then uses that source alone), and a tick whose quorum depth
