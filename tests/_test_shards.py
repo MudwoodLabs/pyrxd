@@ -29,9 +29,10 @@ _XDIST_GROUP_SUFFIX = re.compile(r"@[^/:\[\]@]+$")
 
 
 def strip_xdist_group(nodeid: str) -> str:
-    """`path::test@group` -> `path::test`. xdist's `loadgroup` appends `@<xdist_group>` to a grouped
-    item's nodeid, which the gate's collection (no xdist) never has. With pytest 9.2 and
-    pytest-xdist 3.8 the rename is a no-op (xdist sets `item._nodeid`, pytest reads `item._id`), so
-    this changes nothing today; it keeps the gate from refusing every integration test the day the
-    rename works again. A `@` inside parametrize brackets is left alone."""
+    """`path::test@group` -> `path::test`. The gate's collection (no xdist) never has the suffix.
+
+    pytest-xdist 3.9 leaves a test's own nodeid alone and appends `@<xdist_group>` only in the
+    scheduler's copy of the collection. One report is built from that copy: the failure xdist writes
+    for a test whose worker crashed. This turns it back into the test's id. A `@` inside
+    parametrize brackets is left alone."""
     return _XDIST_GROUP_SUFFIX.sub("", nodeid)

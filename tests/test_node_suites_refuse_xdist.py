@@ -3,8 +3,8 @@
 The suites that start their own node name it per worker (tests/_xdist_names.py) and run under
 ``-n --dist loadfile``; plain ``-n`` would spread a module whose tests share state. One that binds
 to the operator's node (``XDIST_SERIAL_ONLY``) would share that chain with every worker, so it
-cannot run under ``-n`` at all; ``--dist loadgroup`` cannot keep it on one worker, since with
-pytest 9.2 and pytest-xdist 3.8 it groups nothing. tests/conftest.py refuses both; these tests pin
+cannot run under ``-n`` at all. ``--dist loadgroup`` is refused too: it keeps together only tests
+carrying an ``xdist_group`` mark. tests/conftest.py refuses both; these tests pin
 the refusals, the honest paths beside them, and that every node-backed module names an opt-in.
 """
 
