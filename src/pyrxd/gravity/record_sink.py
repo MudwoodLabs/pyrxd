@@ -138,9 +138,9 @@ class JsonFileRecordSink:
         3. the legacy bytes are copied to ``<legacy>.migrated-<H>`` (``-2``, ``-3`` … when taken, so an
            earlier copy is never replaced);
         4. the old file is re-read, and replaced by the marker only if it still holds those bytes; a
-           record written there meanwhile (a pyrxd 0.30 run of the same swap) refuses instead. The
-           re-read and the replace are two steps, so running two pyrxd versions on one swap at the
-           same moment is still unsupported.
+           record written there before the re-read (a pyrxd 0.30 run of the same swap) refuses
+           instead. A write between the re-read and the replace is still lost, so running two pyrxd
+           versions on one swap at the same moment is unsupported.
 
         A crash before step 4 leaves the legacy record and an identical new one (read as one). The
         legacy path never goes missing, so a reader that reads it first, then :attr:`path`, never
@@ -149,15 +149,23 @@ class JsonFileRecordSink:
             return
         kind, legacy, legacy_bytes = self._read_legacy()
         if kind == "absent":
-            with contextlib.suppress(FileExistsError):
+            try:
                 self._atomic_create(self._legacy_path, self._marker(kept=None), what="the moved-record marker")
-            return
+                return
+            except FileExistsError:
+                # Something landed there since the read (another writer's marker, or an older pyrxd's
+                # record of this swap, which must be moved and merged, not ignored): judge it once more.
+                kind, legacy, legacy_bytes = self._read_legacy()
+                if kind == "absent":
+                    raise NetworkError(f"{self._legacy_path} appeared and vanished during this write; retry") from None
         if kind != "this" or legacy is None:
             return
         try:
             self._atomic_create(self._path, legacy_bytes, what="the swap record")
         except FileExistsError:
             if _load_record_file(self._path) != legacy:
+                if self._read_legacy()[0] == "marker":
+                    return  # another first writer finished this move after this one read the old file
                 raise ValidationError(self._two_records_disagree()) from None
         legacy_note = self._legacy_path.with_name(self._legacy_path.name + ".abort-note")
         if not self.abort_note_path.exists():
@@ -407,8 +415,8 @@ class JsonFileRecordSink:
     def _atomic_create(target: Path, payload: bytes, *, what: str) -> None:
         """Write *payload* to *target* only if *target* does not exist (``FileExistsError`` if it
         does), durably and mode 600: a temporary file, fsynced, then hard-linked into place. Where
-        the filesystem has no hard links, an ``O_EXCL`` create written in place instead (a crash
-        mid-write can then leave a torn file, which every read refuses). Other errors are
+        the filesystem has no hard links, an ``O_EXCL`` create written in place instead: a failed
+        write removes it, but a crash mid-write can leave a torn file, which every read refuses. Other errors are
         ``NetworkError``, as :meth:`_atomic_replace` raises."""
         tmp = None
         try:
@@ -426,10 +434,16 @@ class JsonFileRecordSink:
                 if exc.errno not in _NO_HARD_LINKS:
                     raise
                 xfd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(xfd, "wb") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
+                try:
+                    with os.fdopen(xfd, "wb") as fh:
+                        fh.write(payload)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                except BaseException:
+                    # This call created the file, so a failed write must not leave it behind, torn.
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(target)
+                    raise
             dir_fd = os.open(str(target.parent), os.O_RDONLY)
             try:
                 os.fsync(dir_fd)

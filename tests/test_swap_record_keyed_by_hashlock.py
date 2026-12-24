@@ -250,9 +250,12 @@ def test_a_first_writer_racing_another_does_not_put_the_old_bytes_over_the_newer
         return real_create(target, payload, what=what)
 
     monkeypatch.setattr(JsonFileRecordSink, "_atomic_create", staticmethod(a_runs_first))
-    with pytest.raises(ValidationError, match="two different records"):
-        asyncio.run(b(_rec(H_A, nonce=56)))
-    assert raced and a.load_record().state is SwapState.SECRET_REVEALED
+    asyncio.run(b(_rec(H_A, nonce=56)))  # A finished the move: B writes over A's record, through the guards
+    assert raced
+    back = a.load_record()
+    assert back.state is SwapState.SECRET_REVEALED, "the reveal A recorded is kept"
+    assert back.pending_push_nonce == 56
+    assert _kept(beside).read_bytes() != b"" and not _kept(beside, 2).exists()
 
 
 def test_a_reader_during_a_move_never_finds_no_record(tmp_path: Path, monkeypatch) -> None:
@@ -339,6 +342,68 @@ def test_a_filesystem_without_hard_links_still_moves_the_record(tmp_path: Path, 
     asyncio.run(sink(_rec(H_A, nonce=56)))
     assert sink.load_record().pending_push_nonce == 56
     assert _kept(beside).read_bytes() == original
+    assert json.loads(_legacy(beside).read_text())[0] == MOVED_RECORD_MARKER
+
+
+def test_a_failed_write_without_hard_links_leaves_no_torn_file(tmp_path: Path, monkeypatch) -> None:
+    beside = tmp_path / "run.json"
+    original = _write_legacy(beside, _rec(H_A, nonce=55))
+    real_fdopen = os.fdopen
+    opened: list[int] = []
+
+    def no_links(src, dst, *a, **k):
+        raise OSError(errno.EPERM, "hard links not supported")
+
+    class _Full:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+            return False
+
+        def write(self, data):
+            raise OSError(errno.ENOSPC, "no space left")
+
+    def fdopen(fd, *a, **k):
+        fh = real_fdopen(fd, *a, **k)
+        opened.append(fd)
+        return _Full(fh) if len(opened) == 2 else fh  # the second open is the in-place O_EXCL copy
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    sink = swap_record_sink(beside, H_A)
+    with pytest.raises(NetworkError, match="no space left"):
+        asyncio.run(sink(_rec(H_A, nonce=56)))
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
+    assert not sink.path.exists(), "the failed copy must not stay behind, torn"
+    assert _legacy(beside).read_bytes() == original
+    assert sink.load_record().pending_push_nonce == 55
+    asyncio.run(sink(_rec(H_A, nonce=56)))  # once space is back, the move completes
+    assert sink.load_record().pending_push_nonce == 56
+
+
+def test_an_old_record_landing_just_before_the_fresh_marker_is_moved_and_merged(tmp_path: Path, monkeypatch) -> None:
+    """An older pyrxd writes this swap's reveal at the old path between this write's read (nothing
+    there) and its marker: the reveal is moved and kept, not ignored."""
+    beside = tmp_path / "run.json"
+    sink = swap_record_sink(beside, H_A)
+    real_create = JsonFileRecordSink._atomic_create
+    landed: list[bool] = []
+
+    def the_old_record_lands_first(target, payload, *, what):
+        if Path(target) == _legacy(beside) and not landed:
+            landed.append(True)
+            _legacy(beside).write_text(json.dumps(_rec(H_A, state=SwapState.SECRET_REVEALED).to_dict()))
+        return real_create(target, payload, what=what)
+
+    monkeypatch.setattr(JsonFileRecordSink, "_atomic_create", staticmethod(the_old_record_lands_first))
+    asyncio.run(sink(_rec(H_A, state=SwapState.NEGOTIATED)))
+    assert landed
+    assert sink.load_record().state is SwapState.SECRET_REVEALED
     assert json.loads(_legacy(beside).read_text())[0] == MOVED_RECORD_MARKER
 
 
