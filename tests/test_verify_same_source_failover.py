@@ -15,6 +15,7 @@ whatever the shipped client really raises. For a server that is up, ``_ensure_co
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import ssl
 from typing import Any
@@ -228,6 +229,23 @@ def test_when_every_server_of_the_operator_is_down_each_is_named(monkeypatch, tm
     assert r.exit_code == 2, r.output
     assert redacted_url(FIRST) in r.output and redacted_url(SECOND) in r.output, r.output
     assert "blockchain.headers.subscribe" not in net.asked(OTHER_OPERATOR)
+
+
+@pytest.mark.parametrize(
+    "lost",
+    ["blockchain.block.header", "blockchain.headers.subscribe"],
+    ids=["header-reads", "tip-read"],
+)
+def test_servers_that_were_reached_are_not_called_unreachable(monkeypatch, tmp_path, lost: str) -> None:
+    drop = {lost: TransportError("ElectrumX connection lost")}
+    Net(monkeypatch, up={FIRST: _mark_answers(**drop), SECOND: _mark_answers(**drop)}, down={})
+    r = _verify(tmp_path, json_out=False)
+    assert r.exit_code == 2, r.output
+    flat = " ".join(r.output.split())
+    assert "no endpoint of this operator gave a usable reply" in flat, flat
+    assert f"no usable reply from {redacted_url(FIRST)} or {redacted_url(SECOND)}" in flat, flat
+    assert "could be reached" not in flat and "is reachable" not in flat, flat
+    assert "--electrumx URL" in flat
 
 
 def test_a_credential_in_a_fallback_url_is_not_printed(monkeypatch, tmp_path) -> None:
@@ -475,6 +493,137 @@ def test_the_proof_goes_to_a_fallback_whose_url_is_changed_by_sanitising(monkeyp
     assert "blockchain.transaction.get_merkle" not in net.asked(FIRST)
 
 
+THIRD = "wss://electrumx3.radiant4people.com:50022/"
+
+
+def _three_of_one_operator(monkeypatch, *, first: dict, second: dict) -> Net:
+    _checkpoint(monkeypatch, MARK, MARK.tip)
+    return Net(
+        monkeypatch,
+        up={FIRST: _mark_answers(**first), SECOND: _mark_answers(**second), THIRD: _mark_answers()},
+        down={},
+    )
+
+
+def _proof(tmp_path) -> dict:
+    r = _verify(tmp_path, config=_servers_config(FIRST, SECOND, THIRD))
+    assert r.exit_code == 0, r.output
+    return json.loads(r.output)["mark_anchor"]["block_verification"]
+
+
+_PROOF_METHODS = [
+    "blockchain.transaction.get_merkle",
+    "blockchain.transaction.id_from_pos",
+    "blockchain.block.headers",
+]
+
+
+def test_a_failed_over_proof_takes_nothing_from_the_first_server(monkeypatch, tmp_path) -> None:
+    net = _two_of_one_operator(monkeypatch, **{_PROOF_METHODS[-1]: _lost()})
+    r = _verify(tmp_path)
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.output)["mark_anchor"]["block_verification"]["source"] == redacted_url(SECOND)
+    assert [m for m in net.asked(SECOND) if m in _PROOF_METHODS] == _PROOF_METHODS, "every part, asked again"
+
+
+def test_an_error_reply_among_lost_header_reads_is_an_answer(monkeypatch, tmp_path) -> None:
+    count: list[int] = []
+
+    def header(params: list) -> str:
+        count.append(1)
+        raise _rpc_error(-32603, "internal error") if len(count) == 1 else _lost()
+
+    net = _two_of_one_operator(monkeypatch, **{"blockchain.block.header": header})
+    r = _verify(tmp_path, json_out=False)
+    assert r.exit_code == 2, r.output
+    assert "the endpoint answered" in r.output and len(count) > 1
+    assert net.asked(SECOND) == []
+
+
+def test_the_proof_tries_every_server_of_the_operator(monkeypatch, tmp_path) -> None:
+    drop = {"blockchain.transaction.get_merkle": _lost()}
+    _three_of_one_operator(monkeypatch, first=drop, second=drop)
+    proof = _proof(tmp_path)
+    assert proof["state"] == "VERIFIED", proof["reason"]
+    assert proof["source"] == redacted_url(THIRD)
+
+
+def test_one_servers_silence_is_not_carried_to_the_next(monkeypatch, tmp_path) -> None:
+    method = "blockchain.transaction.get_merkle"
+    net = _three_of_one_operator(
+        monkeypatch, first={method: _lost()}, second={method: _rpc_error(-32603, "internal error")}
+    )
+    proof = _proof(tmp_path)
+    assert proof["state"] == "NOT VERIFIED" and proof["source"] == redacted_url(SECOND)
+    assert net.asked(THIRD) == []
+    assert redacted_url(FIRST) in proof["reason"], "the first server's failure is still named"
+
+
+def test_the_final_reason_names_every_server_the_proof_was_asked_of(monkeypatch, tmp_path) -> None:
+    # The anchor comes from SECOND, whose proof drops; the proof then goes back to FIRST, which
+    # drops too. The reason must not hide SECOND's failure.
+    method = "blockchain.transaction.get_merkle"
+    _checkpoint(monkeypatch, MARK, MARK.tip)
+    first = _mark_answers(**{"blockchain.headers.subscribe": _lost(), method: _lost()})
+    Net(monkeypatch, up={FIRST: first, SECOND: _mark_answers(**{method: _lost()})}, down={})
+    r = _verify(tmp_path)
+    assert r.exit_code == 0, r.output
+    proof = json.loads(r.output)["mark_anchor"]["block_verification"]
+    assert proof["state"] == "NOT VERIFIED" and proof["source"] == redacted_url(FIRST)
+    assert redacted_url(FIRST) in proof["reason"] and redacted_url(SECOND) in proof["reason"], proof["reason"]
+
+
+def _bad_branch() -> dict:
+    wrong = copy.deepcopy(MARK.merkle)
+    wrong["merkle"][0] = "11" * 32
+    return wrong
+
+
+def test_a_contradicting_proof_from_a_fallback_blames_no_single_server(monkeypatch, tmp_path) -> None:
+    method = "blockchain.transaction.get_merkle"
+    _checkpoint(monkeypatch, MARK, MARK.tip)
+    Net(
+        monkeypatch,
+        up={FIRST: _mark_answers(**{method: _lost()}), SECOND: _mark_answers(**{method: lambda p: _bad_branch()})},
+        down={},
+    )
+    r = _verify(tmp_path, config=_servers_config(FIRST, SECOND), json_out=False)
+    assert r.exit_code == 2, r.output
+    flat = " ".join(r.output.split())
+    assert f"the block proof {redacted_url(SECOND)} served contradicts" in flat, flat
+    assert "server's own proof" not in flat and "it reported" not in flat, flat
+
+
+def test_a_contradicting_proof_is_not_replaced(monkeypatch, tmp_path) -> None:
+    net = _two_of_one_operator(monkeypatch, **{"blockchain.transaction.get_merkle": lambda p: _bad_branch()})
+    r = _verify(tmp_path, json_out=False)
+    assert r.exit_code == 2, r.output
+    assert "could not establish which block" in r.output
+    assert net.asked(SECOND) == []
+
+
+def test_only_a_not_verified_outcome_is_replaced(monkeypatch, tmp_path) -> None:
+    """The verifier today answers a failed fetch with NOT VERIFIED only, so another outcome is
+    manufactured here: whatever it says after a lost request, nobody else is asked."""
+    from dataclasses import replace
+
+    from pyrxd.glyph import mark_block
+
+    real = mark_block.verify_with_fetched
+
+    def verify(**k: Any):
+        got = real(**k)
+        if k["failed"] and isinstance(got, mark_block.BlockVerification):
+            return replace(got, state=mark_block.CONTRADICTED)
+        return got
+
+    monkeypatch.setattr(mark_block, "verify_with_fetched", verify)
+    net = _two_of_one_operator(monkeypatch, **{"blockchain.transaction.get_merkle": _lost()})
+    r = _verify(tmp_path, json_out=False)
+    assert r.exit_code == 2, r.output
+    assert net.asked(SECOND) == []
+
+
 # ── which URLs may be a fallback ────────────────────────────────────────────────────────────
 
 
@@ -500,27 +649,42 @@ def test_two_domains_declared_one_operator_do_fail_over(monkeypatch, tmp_path) -
     assert json.loads(r.output)["mark_anchor"]["source"] == redacted_url(two)
 
 
+def _track_created(monkeypatch) -> list[FailoverElectrumXClient]:
+    """Every client from the moment it is BUILT, so one that is used but never entered is seen."""
+    created: list[FailoverElectrumXClient] = []
+    real_init = FailoverElectrumXClient.__init__
+
+    def init(self, *a: Any, **k: Any) -> None:
+        real_init(self, *a, **k)
+        created.append(self)
+
+    monkeypatch.setattr(FailoverElectrumXClient, "__init__", init)
+    return created
+
+
+def _still_connected(created: list[FailoverElectrumXClient]) -> list[list[str]]:
+    """The URLs of the clients that still hold a member client; ``close`` drops them all."""
+    return [[e.url for e in c._profile.endpoints] for c in created if c._clients]
+
+
 def test_wave_name_closes_every_client_it_opens(monkeypatch, tmp_path) -> None:
     answers, run = _name_case(monkeypatch, tmp_path)
     Net(monkeypatch, up={SECOND: answers(), OTHER_OPERATOR: answers()}, down={FIRST: "tls"})
-    entered: list[object] = []
-    exited: list[object] = []
-    real_enter, real_exit = FailoverElectrumXClient.__aenter__, FailoverElectrumXClient.__aexit__
-
-    async def enter(self):
-        entered.append(self)
-        return await real_enter(self)
-
-    async def leave(self, *a):
-        exited.append(self)
-        return await real_exit(self, *a)
-
-    monkeypatch.setattr(FailoverElectrumXClient, "__aenter__", enter)
-    monkeypatch.setattr(FailoverElectrumXClient, "__aexit__", leave)
+    created = _track_created(monkeypatch)
     r = run()
     assert r.exit_code == 0, r.output
-    assert len(entered) >= 3
-    assert {id(c) for c in entered} == {id(c) for c in exited}
+    assert len(created) >= 3
+    assert _still_connected(created) == []
+
+
+def test_the_block_proof_failover_closes_every_client_it_opens(monkeypatch, tmp_path) -> None:
+    _two_of_one_operator(monkeypatch, **{"blockchain.transaction.get_merkle": _lost()})
+    created = _track_created(monkeypatch)
+    r = _verify(tmp_path)
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.output)["mark_anchor"]["block_verification"]["source"] == redacted_url(SECOND)
+    assert len(created) >= 3
+    assert _still_connected(created) == []
 
 
 # ── what the shipped client raises ──────────────────────────────────────────────────────────
@@ -659,3 +823,26 @@ def test_setup_asks_the_first_alone_then_the_others_at_once(monkeypatch) -> None
     assert asked == ["a", "b", "c"]
     asked.clear()
     assert asyncio.run(setup_cmd._first_reachable(["b2", "c"])) == "b2" and asked == ["b2"]
+
+
+def test_setup_cancels_the_probes_it_no_longer_needs(monkeypatch) -> None:
+    from pyrxd.cli import setup_cmd
+
+    state: list[str] = []
+
+    async def probe(url: str) -> bool:
+        if url == "c":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                state.append("cancelled")
+                raise
+        return url == "b"
+
+    async def run() -> None:
+        assert await asyncio.wait_for(setup_cmd._first_reachable(["a", "b", "c"]), timeout=2) == "b"
+        # Read inside the loop: `asyncio.run` cancels whatever is left when it returns.
+        assert state == ["cancelled"]
+
+    monkeypatch.setattr(setup_cmd, "_probe_electrumx", probe)
+    asyncio.run(run())
