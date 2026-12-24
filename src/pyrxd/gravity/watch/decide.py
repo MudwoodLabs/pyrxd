@@ -782,6 +782,8 @@ SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED_SPENT = "unrecorded_fund_too_late_c
 #: The prefix on every situation of a page decided over an unrecorded fund's BTC_LOCKED view (#842), so
 #: an ACK given before ``resume_interrupted_fund`` never carries over to the recorded swap's page.
 SITUATION_UNRECORDED_FUND_PREFIX = "unrecorded_fund."
+#: Appended to the situation of a claim page that, too late to refund (#982), carries the double-spend step.
+SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX = ".too_late"
 SITUATION_ETH_REFUND_TIMEOUT_PASSED = "eth_refund_timeout_passed"
 SITUATION_MAKER_REFUND_AFTER_TAKER_REFUND = "maker_refund_after_taker_refund"
 SITUATION_MAKER_REFUND_PARAMS_MISMATCH = "maker_refund_params_mismatch"
@@ -1587,8 +1589,9 @@ def _decide_unrecorded_btc_fund(
     # (re-review N1). With nothing spent and no quorum seeing the fund engaged, it replaces any of their
     # pages, so one lying BTC source cannot swap it for its own advice (review finding 1; re-review N5).
     # Any other page of theirs stands (a claim race, a refund), and a refund page is made urgent (R3). A
-    # claim page raised on a spender while no quorum sees the fund confirmed keeps the double-spend branch:
-    # one source naming a buried transaction must not take it away (re-review 4, S1).
+    # page of theirs raised on a spender (a claim page, say) while no quorum sees the fund confirmed keeps
+    # the double-spend branch: one source naming a buried transaction must not take it away (re-review 4, S1).
+    late_check = ""
     quorum_engaged = unrecorded_fund_engaged(
         record,
         spend_seen=False,
@@ -1617,16 +1620,19 @@ def _decide_unrecorded_btc_fund(
         and not (obs.btc_funding_confirmations is not None and int(obs.btc_funding_confirmations) >= 1)
         and _unrecorded_fund_too_late_page(record, obs, policy, safety_window_blocks, seen=seen) is not None
     ):
+        # Its own situation, so an ACK of the page before it fell too late does not hold this one back
+        # (re-review 5, finding 1); the check leads the action (finding 2).
+        late_check = (
+            "First check the spender and the fund on sources you trust: if they show neither the spender nor "
+            f"the fund confirmed, the spender is one source's word, so {_double_spend_advice()} instead of the "
+            "steps that follow. Otherwise: "
+        )
         inner = dataclasses.replace(
             inner,
             reason=_sentence(inner.reason)
             + " The spender is named while no quorum of BTC sources sees the fund confirmed, and a fund confirming"
             " now could no longer be refunded before t_rxd less the safety window (#982).",
-            recommended_action=(
-                (f"{inner.recommended_action}; " if inner.recommended_action else "")
-                + "first check the spender and the fund on sources you trust: if they show neither, the spender is "
-                f"one source's word, so instead {_double_spend_advice()}"
-            ),
+            situation=(inner.situation or inner.intent.value) + SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX,
         )
     lead = (
         f"the BTC fund {txid} pays this swap's HTLC but the record never took the lock (it is still "
@@ -1659,7 +1665,8 @@ def _decide_unrecorded_btc_fund(
     return dataclasses.replace(
         inner,
         reason=lead + _sentence(inner_reason) + " Not autonomous: the lock is not on the record.",
-        recommended_action=action if inner.recommended_action is None else f"{action}, then {inner.recommended_action}",
+        recommended_action=late_check
+        + (action if inner.recommended_action is None else f"{action}, then {inner.recommended_action}"),
         autonomous_btc_refund=False,
         autonomous_asset_claim=False,
         situation=SITUATION_UNRECORDED_FUND_PREFIX + (inner.situation or inner.intent.value),

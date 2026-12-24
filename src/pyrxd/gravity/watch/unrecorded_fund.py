@@ -27,8 +27,9 @@ The tower now treats such a record as an UNRECORDED lock:
   a quorum of RXD sources vouches for it): the maker could refund the covenant at t_rxd and still
   claim the BTC. For an unconfirmed fund the page says to double-spend the funding input and then end
   the record with ``abandon_unfunded`` (#983); for a confirmed one, to record the lock and refund; with
-  a spender named, to check it on trusted sources, and to double-spend only if they show neither the
-  spender nor the fund confirmed. Each advice has its own situation. Any
+  a spender named and no quorum seeing the fund confirmed, to check it on trusted sources, and to
+  double-spend only if they show neither the spender nor the fund confirmed (with the fund confirmed,
+  to record the lock and follow the swap). Each advice has its own situation. Any
   other page of those rules stands, and a refund page is made urgent. The covenant's depth is read
   only from an RXD source with ``covenant_confirmations_by_quorum``, and a failed read pages nothing (F3 above), so a single-source
   tower keeps the pre-#982 silence (combined Mythos pass, 1.1);

@@ -42,6 +42,7 @@ from pyrxd.gravity.watch.decide import (
     SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED,
     SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED_SPENT,
     SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT,
+    SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX,
     Intent,
     Observations,
     decide,
@@ -726,8 +727,54 @@ async def test_a_buried_spender_one_source_names_keeps_the_double_spend_branch(t
     d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
     assert d.intent in (Intent.PAGE_CLAIM, Intent.PAGE_SQUEEZED), d.reason
     assert d.situation.startswith(SITUATION_UNRECORDED_FUND_PREFIX), d.situation
-    branch = "the spender is one source's word, so instead double-spend its funding input"
+    branch = "the spender is one source's word, so double-spend its funding input"
     assert (branch in (d.recommended_action or "")) is (quorum_depth is None), d.recommended_action
+    # The check leads the action, and the step has its own situation (re-review 5 of #1058, findings 1, 2).
+    late = quorum_depth is None
+    assert (d.recommended_action or "").startswith("First check the spender") is late, d.recommended_action
+    assert "neither the spender nor the fund confirmed" in (d.recommended_action or "") or not late
+    assert d.situation.endswith(SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX) is late, d.situation
+
+
+def _one_source_names(w: _Tower, other: str, confs: int):
+    """Outspend reads where source 0 names *other* as the HTLC's spender, and every source reads it
+    *confs* deep (a real transaction, unrelated to the swap)."""
+    for s in w.sources:
+        real = s.confirmations
+
+        async def confirmations(txid, real=real):
+            return confs if txid == other else await real(txid)
+
+        s.confirmations = confirmations
+    fns = [_outspend(s) for s in w.sources]
+
+    async def liar(_txid, _vout):
+        return True, other
+
+    fns[0] = liar
+    return fns
+
+
+async def test_an_ack_of_the_claim_page_does_not_silence_its_too_late_step(tmp_path):
+    """One source names a buried unrelated transaction while there is time left: the claim page goes out
+    without the double-spend step, and the operator ACKs it. Once a fund confirming could no longer be
+    refunded, the page gains the step under its own situation and goes out again (re-review 5 of #1058,
+    finding 1)."""
+    w = _quorum_tower(tmp_path, depth=0)
+    w.build_observer(_one_source_names(w, os.urandom(32).hex(), 100))
+    rec = w.reconciler()
+    _age_to(w, T_RXD + 1 - 60)
+    (res,) = await rec.tick()
+    early = res.decision
+    assert early.intent is Intent.PAGE_CLAIM and "double-spend" not in (early.recommended_action or ""), early.reason
+    assert w.alerter.ack(SWAP, f"{early.intent.value}:{early.situation}") is True
+    sent = len(w.channel.sent)
+    _age_to(w, _first_paging_depth(0) + 2)
+    (res,) = await rec.tick()
+    d = res.decision
+    assert d.situation == early.situation + SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX, d.situation
+    assert (d.recommended_action or "").startswith("First check the spender"), d.recommended_action
+    assert len(w.channel.sent) == sent + 1 and w.channel.sent[-1].severity is Severity.CRITICAL
 
 
 async def test_an_ack_of_the_confirmed_page_does_not_silence_the_page_for_a_claim(tmp_path):

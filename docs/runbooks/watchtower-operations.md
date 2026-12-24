@@ -543,9 +543,14 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
   pages CRITICAL. The covenant's age comes from a quorum and a majority of the RXD sources, so one
   source over-reporting its depth cannot raise the page, one BTC source over-reporting the fund's
   depth cannot take it away, and one source naming a spender cannot take away the double-spend
-  advice: where the recorded-lock rules page that spend as a claim, and no quorum sees the fund
-  confirmed, their page carries the same check-then-double-spend step. The page has four situations,
-  one per advice, so an ACK of one does not hold back another. When it pages:
+  advice: where the recorded-lock rules page that spend (as a claim, say), and no quorum sees the fund
+  confirmed, their page leads with a check-then-double-spend step (if trusted sources show neither the
+  spender nor the fund confirmed, double-spend as below) and takes the situation of their page plus
+  `.too_late`, so an ACK given while there was time left does not hold it back. The page has four
+  situations, one per advice, so an ACK of one does not hold back another. One limit: an ACKed
+  `..._spent` or `..._confirmed_spent` page stays silent when a different spender (the maker's real
+  claim, after a false one or after our own refund) takes the first one's place, because the advice
+  text is the same; the claim race still pages. When it pages:
   - `unrecorded_fund_too_late`: if the fund is unconfirmed or was never sent, double-spend its funding input to your own wallet
     and do not run `resume_interrupted_fund`, which re-sends the bytes whenever its margin gate
     passes. Once that double-spend is buried, end the record with `abandon_unfunded` (#983): it
