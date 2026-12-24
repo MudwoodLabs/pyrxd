@@ -15,7 +15,7 @@ moment they could least afford to.
 How it stays honest
 -------------------
 * The contract comes from the durable swap record the runner wrote beside the recovery file
-  (``<swap-file>.swaprec.json``), never from a flag: its ``counterchain_locator`` is the contract
+  (``<swap-file>.<H>.swaprec.json``), never from a flag: its ``counterchain_locator`` is the contract
   and its negotiated terms. The record must be for the same hashlock and chain id as the recovery
   file, and must not be a maker's.
 * Before anything is signed, the contract at that address must be EXACTLY the runtime those terms
@@ -144,8 +144,12 @@ def _iso(ts: int) -> str:
     return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def load_eth_locator(record_path: Path, facts: Any) -> tuple[Any, Any]:
+def load_eth_locator(record_path: Path | Any, facts: Any) -> tuple[Any, Any]:
     """The swap record at *record_path* and its ETH locator, checked against the recovery file's *facts*.
+
+    *record_path* is a file (``--record``) or a :class:`JsonFileRecordSink` (the default:
+    ``swap_record_sink(<swap-file>, H)``, which also reads a record an older pyrxd saved at
+    ``<swap-file>.swaprec.json``).
 
     Raises :class:`ValidationError` for a record that is missing, unreadable, for another swap or
     chain, written by the maker, or that holds no ETH locator.
@@ -154,14 +158,17 @@ def load_eth_locator(record_path: Path, facts: Any) -> tuple[Any, Any]:
     from ..gravity.record_sink import JsonFileRecordSink
     from ..gravity.swap_state import RecordRole
 
-    if not record_path.is_file():
-        raise ValidationError(
-            f"no swap record at {record_path}. scripts/eth_swap_run.py writes it beside the recovery file as "
-            "<swap-file>.swaprec.json; pass --record if it is elsewhere"
-        )
-    record = JsonFileRecordSink(record_path).load_record()
-    if record is None:  # pragma: no cover - is_file() was true, so load_record returns a record or raises
-        raise ValidationError(f"the swap record at {record_path} is empty")
+    missing = (
+        "scripts/eth_swap_run.py writes it beside the recovery file as <swap-file>.<H>.swaprec.json (pyrxd 0.30 "
+        "and earlier: <swap-file>.swaprec.json); pass --record if it is elsewhere"
+    )
+    if not isinstance(record_path, JsonFileRecordSink) and not Path(record_path).is_file():
+        raise ValidationError(f"no swap record at {record_path}. {missing}")
+    sink = record_path if isinstance(record_path, JsonFileRecordSink) else JsonFileRecordSink(record_path)
+    record_path = sink.path
+    record = sink.load_record()
+    if record is None:
+        raise ValidationError(f"no swap record at {record_path} or {sink.legacy_path}. {missing}")
     if record.terms.hashlock.hex() != str(facts.hashlock_hex).lower():
         raise ValidationError(
             f"the swap record at {record_path} is for another swap: its hashlock is "
@@ -554,7 +561,7 @@ def _open_rpc(urls: tuple[str, ...], chain_id: int, *, single_endpoint: bool = F
     "record_path",
     default=None,
     type=click.Path(dir_okay=False, path_type=Path),
-    help="The swap record. Default: <swap-file>.swaprec.json, where the runner writes it.",
+    help="The swap record. Default: <swap-file>.<H>.swaprec.json, where the runner writes it (or <swap-file>.swaprec.json, where pyrxd 0.30 and earlier wrote it).",
 )
 @click.option(
     "--eth-rpc-url",
@@ -612,7 +619,11 @@ def swap_build_eth_refund_cmd(
             "this swap's counter leg is not on Ethereum",
             fix="build-eth-refund refunds an ETH or ERC-20 counter leg only",
         )
-    record_file = record_path if record_path is not None else Path(str(swap_file) + ".swaprec.json")
+    from ..gravity.record_sink import swap_record_sink
+
+    record_file = (
+        record_path if record_path is not None else swap_record_sink(swap_file, bytes.fromhex(str(facts.hashlock_hex)))
+    )
     try:
         record, locator = load_eth_locator(record_file, facts)
         artifact = load_artifact(artifact_path)

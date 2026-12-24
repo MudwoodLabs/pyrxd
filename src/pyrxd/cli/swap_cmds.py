@@ -326,7 +326,7 @@ def counter_leg_refund_advice(facts: SwapFacts, *, now_unix_s: int | None = None
         return (
             f"Your ETH-side funds stay locked until refunded; {when}. Once it has opened, sign the refund with "
             "`pyrxd swap build-eth-refund --swap-file <this file> --eth-rpc-url <url> --artifact <the HTLC "
-            "artifact>`, which reads the swap record beside this file (<this file>.swaprec.json), checks the "
+            "artifact>`, which reads the swap record beside this file (<this file>.<H>.swaprec.json), checks the "
             f"contract against it, and prints the raw transaction for you to send.{pays}"
         )
     return (

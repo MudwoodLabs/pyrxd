@@ -277,7 +277,9 @@ followed by `refund` too, once the record is `both_locked`. A mined refund that 
 re-sent: the phase stops, names the revert, and `--resend-reverted-refund` sends one more.
 
 **The swap record carries across phases.** Each phase rebuilds its record from the exchange
-files, and then merges it with the record this host saved (`<--local-out>.swaprec.json`). Fields
+files, and then merges it with the record this host saved (`<--local-out>.<H>.swaprec.json`, one file
+per swap, keyed by the hashlock `H` in hex; a record that pyrxd 0.30 or earlier saved at
+`<--local-out>.swaprec.json` is still read, and moved to the new name by the next write). Fields
 the record already holds are kept, such as the covenant outpoint pinned by an earlier phase and
 the pending deploy or push handles. The exchange files only fill fields the record lacks. If
 the record and the exchange files disagree on the terms, the hashlock, the counter-leg contract
