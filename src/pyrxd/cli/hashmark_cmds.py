@@ -1172,8 +1172,8 @@ def _with_verified_block(
     ships no checkpoints for, even an error of pyrxd's own — is NOT VERIFIED with the reason, and
     the block check falls back to today's CONFIRMED on the endpoint's word.
 
-    CONTRADICTED IS REFUSED, exit 2, as a binding failure is: the endpoint's own proof (a merkle
-    branch, a header, a linkage) disagrees with the height it reported. That is not a finding
+    CONTRADICTED IS REFUSED, exit 2, as a binding failure is: the proof served (a merkle
+    branch, a header, a linkage) disagrees with the height reported. That is not a finding
     against the mark — an honest mark served by a confused or lying server gets it too — so the
     error says only that the height could not be established, and why.
     """
@@ -1718,13 +1718,13 @@ def verify_cmd(
     target and a work floor). CONFIRMED means that
     could not be done — no checkpoints for this network, a block too far past the newest one, a
     server without the merkle method, a fetch that failed — and the height is the endpoint's word;
-    the reason is printed. Both hold the verdict. When the server's own proof CONTRADICTS the
-    height it reported, the height cannot be established: exit 2, as for any network failure.
+    the reason is printed. Both hold the verdict. When the proof served CONTRADICTS the
+    height reported, the height cannot be established: exit 2, as for any network failure.
     That is not a finding against the mark.
 
     \b
-    Exit codes: 0 the verdict holds, 5 it does not, 1 bad input, 2 network (including a server
-    whose block proof contradicts the height it reported).
+    Exit codes: 0 the verdict holds, 5 it does not, 1 bad input, 2 network (including a block
+    proof that contradicts the height reported).
     NOT CHECKED never fails the verdict. Here it means you did not ask that question (no --file
     or --digest, no --wave-name), or the record is a version or hash this build cannot read, so
     no signature in it could be checked. Neither is a finding against the record, and failing
