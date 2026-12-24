@@ -920,11 +920,12 @@ code rather than assumed:
    (`lookalike_reason`): a word in one non-Latin alphabet with a letter
    that shows that alphabet ("москва") gets a softer reason that still
    says to identify the token by its txid, because some spoofs read that
-   way too ("ьпь"). Latin letters in the field, mixed scripts, styled or
-   reordered text, and a word with nothing that shows its alphabet ("ВТС",
-   "ԜЕВЗ", and some honest words such as "рука") are reported as mimicry.
-   The description is read as prose, so a one-letter word such as "о"
-   beside words that show their alphabet does not make it mimicry. Loosening the check so honest names are not
+   way too ("ьпь"). A Latin letter anywhere in the field, mixed scripts
+   within a word, styled or reordered text, and a word with nothing that
+   shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН", and some honest words such
+   as "рука" or "Αθήνα") are reported as mimicry. The description is read
+   as prose, so a one- or two-letter word such as "о" beside words that
+   show their alphabet does not make it mimicry. Loosening the check so honest names are not
    flagged at all was tried and dropped (#727): every looser rule let some
    spoof through with no warning.
 

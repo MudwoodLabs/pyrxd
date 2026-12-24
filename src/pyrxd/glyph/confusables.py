@@ -240,10 +240,10 @@ def looks_confusable_with_latin(s: str) -> bool:
 #: word made only of Latin look-alikes. :func:`lookalike_reason` returns it.
 MIMICRY_REASON = "characters that mimic Latin letters (possible look-alike name)"
 
-#: Reason for a flagged string whose every flagged word is one non-Latin alphabet
-#: with at least one letter that has no Latin look-alike: how an honest Cyrillic,
-#: Greek, Hebrew or Arabic name reads, and also how some spoofs read. A caution, not
-#: an all-clear.
+#: Reason for a flagged string with no Latin letter whose every flagged word is one
+#: non-Latin alphabet and holds a letter TR39 does not reduce to common Latin (see
+#: :func:`lookalike_reason`): how an honest Cyrillic, Greek, Hebrew or Arabic name
+#: reads, and also how some spoofs read. A caution, not an all-clear.
 ALPHABET_REASON = (
     "letters shaped like Latin ones, in a word written in another alphabet "
     "(an honest name or a look-alike: identify the token by its txid, not its name)"
@@ -260,16 +260,19 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
     :data:`ALPHABET_REASON` is given only when all of these hold, and
     :data:`MIMICRY_REASON` otherwise:
 
-    * the string holds no bidi control and no common Latin letter (below U+0250)
-      anywhere, so ``"USD москва"`` and ``"\\u202eмосква"`` are mimicry;
-    * each word (split at ASCII spaces only, so a hair space does not split one)
-      that the check flags is, after NFC, unchanged by NFKC, written in one
+    * the string holds no bidi control and no Latin letter anywhere (judged
+      after NFD, so ``"USD москва"``, ``"ʙᴛ мо"`` and ``"\\u202eмосква"`` are
+      mimicry);
+    * each word (a run of letters and marks; any space, punctuation, digit or
+      symbol ends it) that the check flags is unchanged by NFKC, written in one
       script, and holds a letter whose TR39 skeleton holds a letter that is not
-      common Latin: Cyrillic ``м`` (→ ʍ) shows its script, ``З`` (→ 3) does not,
-      so ``"ԜЕВЗ"``, whose skeleton is ``WEB3``, is mimicry;
-    * with ``prose=True`` (running text), a flagged word that fails only that
-      last test is excused when another word of the same script passes it, so
-      the ``"о"`` in ``"мир о любви"`` does not make the sentence mimicry.
+      common Latin, judged after NFD with marks dropped: Cyrillic ``м`` (→ ʍ)
+      shows its script; ``З`` (→ 3) and accented ``Ѐ`` (judged as ``Е``) do
+      not, so ``"ԜЕВЗ"`` (skeleton ``WEB3``) and ``"ЀТН"`` are mimicry;
+    * with ``prose=True`` (running text), a flagged word of one or two letters
+      that fails only that last test is excused when another word of the same
+      script passes it, so the ``"о"`` in ``"мир о любви"`` does not make the
+      sentence mimicry; a longer look-alike word (``"ВТС"``) is not excused.
 
     Examples: ``"москва"``, ``"σοφία"``, ``"שלום"``, ``"مرحبا"`` get the alphabet
     reason; ``"casіno"``, ``"ВТС"``, ``"ԜЕВЗ"``, ``"𝐔𝐒𝐃𝐂"`` get mimicry. Some spoofs
@@ -281,28 +284,53 @@ def lookalike_reason(s: str, *, prose: bool = False) -> str | None:
         return None
     if any(ord(ch) in _BIDI_FORMAT_CONTROLS for ch in s):
         return MIMICRY_REASON
-    if any(_is_latin_letter(ch) and ord(ch) < 0x0250 for ch in unicodedata.normalize("NFC", s)):
+    if any(_is_latin_letter(ch) for ch in unicodedata.normalize("NFD", s)):
         return MIMICRY_REASON
-    words = [unicodedata.normalize("NFC", w) for w in s.split(" ") if w]
-    readings = [(w, _foreign_word_reading(w)) for w in words if looks_confusable_with_latin(w)]
+    words = _letter_runs(s)
     shown = {script for w in words for script in [_shown_script(w)] if script}
-    for _, (script, shows) in readings:
+    for word in words:
+        if not looks_confusable_with_latin(word):
+            continue
+        script, shows = _foreign_word_reading(word)
         if script is None:
             return MIMICRY_REASON
-        if not shows and not (prose and script in shown):
+        if not shows and not (prose and _letter_count(word) <= 2 and script in shown):
             return MIMICRY_REASON
     return ALPHABET_REASON
+
+
+def _letter_runs(s: str) -> list[str]:
+    """*s* split at every character that is not a letter, a mark or an invisible
+    format character: a space of any kind, punctuation, a digit, a symbol or a
+    control. A format character (U+200B) joins, as it shows nothing."""
+    runs: list[str] = []
+    current: list[str] = []
+    for ch in s:
+        if unicodedata.category(ch)[0] in "LM" or unicodedata.category(ch) == "Cf":
+            current.append(ch)
+        elif current:
+            runs.append("".join(current))
+            current = []
+    if current:
+        runs.append("".join(current))
+    return runs
+
+
+def _letter_count(word: str) -> int:
+    return sum(1 for ch in word if unicodedata.category(ch).startswith("L"))
 
 
 def _foreign_word_reading(word: str) -> tuple[str | None, bool]:
     """``(script, shows_its_script)`` for a word in one non-Latin script that NFKC
     leaves unchanged, else ``(None, False)``. *shows_its_script* is True when some
-    letter's TR39 skeleton holds a letter that is not common Latin."""
-    if unicodedata.normalize("NFKC", word) != word:
+    letter's TR39 skeleton holds a letter that is not common Latin. Letters are judged
+    after NFD with marks dropped, so an accent does not hide a look-alike: ``Ѐ`` is
+    judged as ``Е``."""
+    if unicodedata.normalize("NFKC", unicodedata.normalize("NFC", word)) != unicodedata.normalize("NFC", word):
         return None, False
     scripts: set[str] = set()
     shows = False
-    for ch in word:
+    for ch in unicodedata.normalize("NFD", word):
         cat = unicodedata.category(ch)
         if not cat.startswith("L") or cat == "Lm":
             continue
@@ -324,7 +352,7 @@ def _foreign_word_reading(word: str) -> tuple[str | None, bool]:
 
 def _shown_script(word: str) -> str | None:
     """The script of *word* when it is a one-script foreign word that shows it."""
-    script, shows = _foreign_word_reading(unicodedata.normalize("NFC", word))
+    script, shows = _foreign_word_reading(word)
     return script if shows else None
 
 

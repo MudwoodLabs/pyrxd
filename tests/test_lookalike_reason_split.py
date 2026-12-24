@@ -37,6 +37,9 @@ HONEST_ALPHABET = [
     "\u043f\u02bc\u044f\u0442\u044c",  # Ukrainian пʼять, with the modifier apostrophe U+02BC
     "\u043c\u043e\u0438\u0306",  # мой written decomposed (NFD)
     "\u30c8\u30fc\u30af\u30f3 \u043c\u043e\u0441\u043a\u0432\u0430",  # トークン москва: only москва is flagged
+    "\u043c\u043e\u0441\u043a\u0432\u0430 24",  # москва 24: an unflagged word is not judged
+    "\u043f\u0440\u0438\u0432\u0435\u0442\u2026",  # привет…: punctuation ends a word
+    "\u0432\u00a0\u043c\u0438\u0440\u0435",  # в, no-break space, мире: в shows its alphabet
 ]
 
 # Running text with a one-letter word made only of look-alikes. As a description
@@ -69,6 +72,14 @@ MIMICRY = [
     "USD \u043c\u043e\u0441\u043a\u0432\u0430",  # Latin anywhere in the field
     "\u00e9\u043c\u043e\u0441\u043a\u0432\u0430",  # Latin é inside the word
     "\u202e\u043c\u043e\u0441\u043a\u0432\u0430",  # bidi override before an honest word
+    # Found by the re-review:
+    "\u0400\u0422\u041d",  # ЀТН, "ETH": an accent does not show the alphabet
+    "\u03a4\u038c\u039a\u0395\u039d",  # ΤΌΚΕΝ
+    "\u1e6c\u1eb8\u1e6c\u1e24\u1eb8\u1e5a \u043c\u0438\u0440",  # Latin above U+024F, then мир
+    "\u0299\u1d1b \u043c\u043e",  # Latin small capitals, then мо
+    "\u0299\u1d1b\u1d04",  # small capitals "BTC" alone
+    "\u0412\u0422\u0421\u2800\u044f",  # ВТС, blank braille, я: a separate word
+    "\u0412\u0422\u0421\t\u044f",  # ВТС, tab, я
     "B\u0268tcoin",  # Latin ɨ (i with a stroke) in "Bitcoin"
     "\u0412\u0422\u0421 (\u0431\u0438\u0442\u043a\u043e\u0438\u043d)",  # look-alike word beside an honest one
 ]
@@ -127,6 +138,13 @@ def test_prose_does_not_excuse_a_word_whose_script_nothing_shows() -> None:
     assert lookalike_reason("\u0412\u0422\u0421 \u03c3\u03bf\u03c6\u03af\u03b1", prose=True) == MIMICRY_REASON
 
 
+def test_prose_excuses_only_a_one_or_two_letter_word() -> None:
+    """A three-letter look-alike word beside an honest word stays mimicry in prose:
+    "Официальный ВТС" ("official BTC")."""
+    text = "\u041e\u0444\u0438\u0446\u0438\u0430\u043b\u044c\u043d\u044b\u0439 \u0412\u0422\u0421"
+    assert lookalike_reason(text, prose=True) == MIMICRY_REASON
+
+
 @pytest.mark.parametrize("name", REVIEW_SPOOFS, ids=ascii)
 def test_every_spoof_the_reviews_found_still_gets_a_warning(name: str) -> None:
     assert lookalike_reason(name) in (MIMICRY_REASON, ALPHABET_REASON)
@@ -165,6 +183,12 @@ def test_the_inspect_path_reads_the_description_as_prose() -> None:
     text = "\u043c\u0438\u0440 \u043e \u043b\u044e\u0431\u0432\u0438"  # мир о любви
     warnings = _metadata(name=text, description=text).get("display_warnings", {})
     assert warnings == {"name": MIMICRY_REASON, "description": ALPHABET_REASON}, warnings
+
+
+def test_the_inspect_path_reads_the_ticker_strictly() -> None:
+    text = "\u043c\u0438\u0440 \u043e \u043b\u044e\u0431\u0432\u0438"  # мир о любви
+    warnings = _metadata(name="ok", ticker=text).get("display_warnings", {})
+    assert warnings == {"ticker": MIMICRY_REASON}, warnings
 
 
 def test_the_inspect_path_gives_a_mixed_script_name_the_mimicry_reason() -> None:

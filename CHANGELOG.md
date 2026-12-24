@@ -13,10 +13,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Greek, Hebrew or Arabic name ("москва", "σοφία", "שלום", "مرحبا") read as an accusation. A word in
   one non-Latin alphabet with a letter that shows that alphabet now gets a softer reason, which
   still says a look-alike is possible and to identify the token by its txid. Everything else keeps
-  the mimicry reason: Latin letters anywhere in the field, mixed scripts, styled or reordered text,
-  and a word with nothing that shows its alphabet ("ВТС", "ԜЕВЗ"; also some honest words such as
-  "рука"). A description is read as prose, so a one-letter word such as "о" beside words that show
-  their alphabet does not make it mimicry. Some spoofs get the softer reason ("ьпь"); it is still a
+  the mimicry reason: a Latin letter anywhere in the field, mixed scripts within a word, styled or
+  reordered text, and a word with nothing that shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН"; also some
+  honest words such as "рука" and accented ones such as "Αθήνα"). A description is read as prose,
+  so a one- or two-letter word such as "о" beside words that show their alphabet does not make it
+  mimicry. Some spoofs get the softer reason ("ьпь"); it is still a
   warning. What is flagged has not changed: `looks_confusable_with_latin` is untouched, and the new
   `lookalike_reason` only picks the reason. Loosening the check itself was tried and dropped,
   because each of four hostile reviews found spoofs a looser rule let through unwarned. Closes #727
