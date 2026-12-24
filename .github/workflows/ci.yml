@@ -78,6 +78,8 @@ jobs:
       - name: Security module coverage (must be 100%)
         if: matrix.shard == 1
         run: poetry run pytest tests/security/ -o "addopts=" --cov=pyrxd.security --cov-fail-under=100
+      # The web tests run whatever Node the runner image ships; print it (#1009).
+      - run: node --version
       # `-n auto` (pytest-xdist) counts physical cores when psutil is importable (it arrives
       # through taskipy, undeclared here) and logical CPUs otherwise; the hosted runner's log
       # shows `created: 2/2 workers` (4 logical CPUs, 2 cores). `--dist loadgroup` groups nothing
