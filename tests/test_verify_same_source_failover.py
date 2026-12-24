@@ -28,9 +28,10 @@ from pyrxd.glyph.mark_anchor import AnchorBindingError
 from pyrxd.keys import PrivateKey
 from pyrxd.network import electrumx
 from pyrxd.network.electrumx import ElectrumXClient, _rpc_error
+from pyrxd.network.failover import FailoverElectrumXClient
 from pyrxd.network.redaction import redacted_url
 from pyrxd.network.registry import SHIPPED_ENDPOINTS
-from pyrxd.security.errors import NetworkError
+from pyrxd.security.errors import NetworkError, TlsPinMismatchError, TransportError
 from tests.test_hashmark_verify_one_record import (
     NAME,
     TIP,
@@ -359,3 +360,294 @@ def test_setup_with_every_server_down_says_so(monkeypatch, tmp_path) -> None:
     assert payload["electrumx_reachable"] is False and payload["electrumx_answered_url"] == ""
     human = _setup(monkeypatch, tmp_path).output
     assert "NOT reachable" in human and all(redacted_url(u) in human for u in SHIPPED), human
+
+
+# ── a drop AFTER the server answered the first reads ────────────────────────────────────────
+
+
+def _lost() -> TransportError:
+    return TransportError("ElectrumX connection lost")
+
+
+def _two_of_one_operator(monkeypatch, **first: Any) -> Net:
+    _checkpoint(monkeypatch, MARK, MARK.tip)
+    return Net(
+        monkeypatch,
+        up={FIRST: _mark_answers(**first), SECOND: _mark_answers(), OTHER_OPERATOR: _mark_answers()},
+        down={},
+    )
+
+
+def test_a_drop_on_every_header_read_fails_over(monkeypatch, tmp_path) -> None:
+    net = _two_of_one_operator(monkeypatch, **{"blockchain.block.header": _lost()})
+    r = _verify(tmp_path)
+    assert r.exit_code == 0, r.output
+    anchor = json.loads(r.output)["mark_anchor"]
+    assert anchor["source"] == redacted_url(SECOND) and anchor["height"] == MARK.height
+    assert anchor["block_verification"]["state"] == "VERIFIED", anchor["block_verification"]["reason"]
+    assert "blockchain.headers.subscribe" not in net.asked(OTHER_OPERATOR)
+
+
+def _header_reads(then: BaseException):
+    """The first header read is served (and does not match); the rest raise *then*."""
+    count = []
+
+    def answer(params: list) -> str:
+        count.append(1)
+        if len(count) == 1:
+            return MARK.headers[MARK.start].hex()
+        raise then
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    "header",
+    [_header_reads(_lost()), _rpc_error(-32603, "internal error")],
+    ids=["one-header-served-then-lost", "error-reply"],
+)
+def test_a_server_that_replied_about_headers_is_not_replaced(monkeypatch, tmp_path, header) -> None:
+    net = _two_of_one_operator(monkeypatch, **{"blockchain.block.header": header})
+    r = _verify(tmp_path, json_out=False)
+    assert r.exit_code == 2, r.output
+    assert "the endpoint answered" in r.output
+    assert net.asked(SECOND) == []
+
+
+def test_with_no_other_server_a_header_drop_is_not_called_an_answer(monkeypatch, tmp_path) -> None:
+    _two_of_one_operator(monkeypatch, **{"blockchain.block.header": _lost()})
+    r = _verify(tmp_path, config=_servers_config(FIRST), json_out=False)
+    assert r.exit_code == 2, r.output
+    assert "answered" not in r.output, r.output
+    assert "no usable reply" in r.output and redacted_url(FIRST) in r.output
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["blockchain.transaction.get_merkle", "blockchain.transaction.id_from_pos", "blockchain.block.headers"],
+)
+def test_a_drop_during_the_block_proof_fails_over(monkeypatch, tmp_path, method: str) -> None:
+    net = _two_of_one_operator(monkeypatch, **{method: _lost()})
+    r = _verify(tmp_path)
+    assert r.exit_code == 0, r.output
+    anchor = json.loads(r.output)["mark_anchor"]
+    assert anchor["source"] == redacted_url(FIRST), "the anchor came from the first server"
+    assert anchor["block_verification"]["state"] == "VERIFIED", anchor["block_verification"]["reason"]
+    assert anchor["block_verification"]["source"] == redacted_url(SECOND)
+    assert method not in net.asked(OTHER_OPERATOR)
+
+
+def test_an_error_reply_during_the_block_proof_is_not_replaced(monkeypatch, tmp_path) -> None:
+    method = "blockchain.transaction.get_merkle"
+    net = _two_of_one_operator(monkeypatch, **{method: _rpc_error(-32603, "internal error")})
+    r = _verify(tmp_path)
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.output)["mark_anchor"]["block_verification"]["state"] == "NOT VERIFIED"
+    assert net.asked(SECOND) == []
+
+
+def test_when_the_fallback_replies_with_an_error_both_are_reported(monkeypatch, tmp_path) -> None:
+    bad = _mark_answers(**{"blockchain.headers.subscribe": _rpc_error(-32603, "internal error")})
+    Net(monkeypatch, up={SECOND: bad, OTHER_OPERATOR: _mark_answers()}, down={FIRST: "tls"})
+    r = _verify(tmp_path, json_out=False)
+    assert r.exit_code == 2, r.output
+    flat = " ".join(r.output.split())
+    assert f"the read from {redacted_url(SECOND)} failed" in flat, flat
+    assert f"no usable reply from {redacted_url(FIRST)}" in flat, flat
+    assert "is reachable" not in flat
+
+
+def test_the_proof_goes_to_a_fallback_whose_url_is_changed_by_sanitising(monkeypatch, tmp_path) -> None:
+    odd = "wss://odd\u00ad.radiant4people.com/"
+    _checkpoint(monkeypatch, MARK, MARK.tip)
+    net = Net(monkeypatch, up={odd: _mark_answers()}, down={FIRST: "tls"})
+    r = _verify(tmp_path, config=_servers_config(FIRST, odd))
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.output)["mark_anchor"]["block_verification"]["state"] == "VERIFIED"
+    assert "blockchain.transaction.get_merkle" not in net.asked(FIRST), "the proof was asked of the dead server"
+
+
+# ── which URLs may be a fallback ────────────────────────────────────────────────────────────
+
+
+def _declared(*entries: tuple[str, str]) -> str:
+    tables = ", ".join(f'{{ url = "{url}", operator = "{op}" }}' for url, op in entries)
+    return f'network = "mainnet"\nelectrumx_servers = [{tables}]\n'
+
+
+def test_one_domain_declared_two_operators_is_never_a_fallback(monkeypatch, tmp_path) -> None:
+    one, two = "wss://one.alpha.example/", "wss://two.alpha.example/"
+    net = Net(monkeypatch, up={two: _mark_answers()}, down={one: "tls"})
+    r = _verify(tmp_path, config=_declared((one, "acme"), (two, "someone-else")), json_out=False)
+    assert r.exit_code == 2, r.output
+    assert "blockchain.headers.subscribe" not in net.asked(two)
+
+
+def test_two_domains_declared_one_operator_do_fail_over(monkeypatch, tmp_path) -> None:
+    one, two = "wss://one.alpha.example/", "wss://two.beta.example/"
+    _checkpoint(monkeypatch, MARK, MARK.tip)
+    Net(monkeypatch, up={two: _mark_answers()}, down={one: "tls"})
+    r = _verify(tmp_path, config=_declared((one, "acme"), (two, "acme")))
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.output)["mark_anchor"]["source"] == redacted_url(two)
+
+
+def test_wave_name_closes_every_client_it_opens(monkeypatch, tmp_path) -> None:
+    answers, run = _name_case(monkeypatch, tmp_path)
+    Net(monkeypatch, up={SECOND: answers(), OTHER_OPERATOR: answers()}, down={FIRST: "tls"})
+    entered: list[object] = []
+    exited: list[object] = []
+    real_enter, real_exit = FailoverElectrumXClient.__aenter__, FailoverElectrumXClient.__aexit__
+
+    async def enter(self):
+        entered.append(self)
+        return await real_enter(self)
+
+    async def leave(self, *a):
+        exited.append(self)
+        return await real_exit(self, *a)
+
+    monkeypatch.setattr(FailoverElectrumXClient, "__aenter__", enter)
+    monkeypatch.setattr(FailoverElectrumXClient, "__aexit__", leave)
+    r = run()
+    assert r.exit_code == 0, r.output
+    assert len(entered) >= 3
+    assert {id(c) for c in entered} == {id(c) for c in exited}
+
+
+# ── what the shipped client raises ──────────────────────────────────────────────────────────
+
+
+class _ReplySocket:
+    """Takes the request, then delivers ``reply(request_id)`` once."""
+
+    def __init__(self, reply) -> None:
+        self.reply = reply
+        self.sent: asyncio.Queue[int] = asyncio.Queue()
+
+    async def send(self, payload: str) -> None:
+        self.sent.put_nowait(json.loads(payload)["id"])
+
+    async def recv(self):
+        return self.reply(await self.sent.get())
+
+    async def close(self) -> None:
+        return None
+
+
+class _StuckSend(_ReplySocket):
+    async def send(self, _payload: str) -> None:
+        await asyncio.Event().wait()
+
+
+def _raised_by_a_request(monkeypatch, socket, *, timeout: float = 2.0) -> BaseException:
+    async def connect(*a: Any, **k: Any):
+        if isinstance(socket, BaseException):
+            raise socket
+        return socket
+
+    monkeypatch.setattr(electrumx.websockets, "connect", connect)
+
+    async def ask() -> None:
+        async with ElectrumXClient(["wss://x.example/"], timeout=timeout) as client:
+            await client.get_tip_height()
+
+    with pytest.raises(NetworkError) as caught:
+        asyncio.run(ask())
+    return caught.value
+
+
+def test_a_send_that_times_out_is_a_transport_error(monkeypatch) -> None:
+    err = _raised_by_a_request(monkeypatch, _StuckSend(None), timeout=0.05)
+    # Which of the two send messages depends on the interpreter: `asyncio.TimeoutError` is an
+    # `OSError` from 3.11, so the send-error clause takes it first.
+    assert isinstance(err, TransportError) and "send" in str(err), repr(err)
+
+
+def test_a_connection_that_is_not_available_is_a_transport_error(monkeypatch) -> None:
+    async def nothing(self) -> None:
+        return None
+
+    async def ask() -> None:
+        await ElectrumXClient(["wss://x.example/"]).get_tip_height()
+
+    monkeypatch.setattr(ElectrumXClient, "_ensure_connected", nothing)
+    with pytest.raises(TransportError, match="not available"):
+        asyncio.run(ask())
+
+
+def test_a_pin_mismatch_is_not_a_transport_error(monkeypatch) -> None:
+    def mismatch(*a: Any, **k: Any) -> None:
+        raise TlsPinMismatchError("pin mismatch")
+
+    async def connect(*a: Any, **k: Any):
+        return _ReplySocket(None)
+
+    monkeypatch.setattr(electrumx.websockets, "connect", connect)
+    monkeypatch.setattr(electrumx, "verify_connection_pin", mismatch)
+
+    async def ask() -> None:
+        async with ElectrumXClient(["wss://x.example/"], spki_pins=["sha256/" + "A" * 43 + "="]) as client:
+            await client.get_tip_height()
+
+    with pytest.raises(NetworkError) as caught:
+        asyncio.run(ask())
+    assert type(caught.value) is TlsPinMismatchError, repr(caught.value)
+
+
+@pytest.mark.parametrize(
+    "reply, says",
+    [
+        (lambda i: "x" * (electrumx._MAX_RESPONSE_BYTES + 1), "maximum allowed size"),
+        (lambda i: "[" * 200_000, "nested too deeply"),
+        (lambda i: json.dumps({"id": i}), "missing 'result'"),
+    ],
+    ids=["oversized", "too-deep", "no-result"],
+)
+def test_a_reply_the_client_refuses_is_not_a_transport_error(monkeypatch, reply, says: str) -> None:
+    err = _raised_by_a_request(monkeypatch, _ReplySocket(reply))
+    assert says in str(err) and not isinstance(err, TransportError), repr(err)
+
+
+# ── setup: redaction, and the probe order ───────────────────────────────────────────────────
+
+_CRED_ONE = "wss://k1.radiant4people.com/?apikey=SEKRITONE"
+_CRED_TWO = "wss://k2.radiant4people.com/?apikey=SEKRITTWO"
+
+
+def test_setup_redacts_the_urls_it_could_not_reach(monkeypatch, tmp_path) -> None:
+    Net(monkeypatch, up={}, down={_CRED_ONE: "tls", _CRED_TWO: "tls"})
+    (tmp_path / "c.toml").write_text(_servers_config(_CRED_ONE, _CRED_TWO))
+    out = _setup(monkeypatch, tmp_path).output
+    assert "NOT reachable" in out and "k1.radiant4people.com" in out and "k2.radiant4people.com" in out
+    assert "SEKRIT" not in out, out
+
+
+def test_setup_redacts_the_urls_it_skipped(monkeypatch, tmp_path) -> None:
+    Net(monkeypatch, up={_CRED_TWO: _tip_only}, down={_CRED_ONE: "tls"})
+    (tmp_path / "c.toml").write_text(_servers_config(_CRED_ONE, _CRED_TWO))
+    out = _setup(monkeypatch, tmp_path).output
+    assert "(skipped " in out and "k1.radiant4people.com" in out
+    assert "SEKRIT" not in out, out
+
+
+def test_setup_asks_the_first_alone_then_the_others_at_once(monkeypatch) -> None:
+    from pyrxd.cli import setup_cmd
+
+    asked: list[str] = []
+    both_asked = asyncio.Event()
+
+    async def probe(url: str) -> bool:
+        asked.append(url)
+        if url == "b":
+            # Only returns if "c" is asked while "b" is still waiting.
+            await asyncio.wait_for(both_asked.wait(), timeout=1)
+        if url == "c":
+            both_asked.set()
+        return url != "a"
+
+    monkeypatch.setattr(setup_cmd, "_probe_electrumx", probe)
+    assert asyncio.run(setup_cmd._first_reachable(["a", "b", "c"])) == "b", "configured order, not fastest"
+    assert asked == ["a", "b", "c"]
+    asked.clear()
+    assert asyncio.run(setup_cmd._first_reachable(["b2", "c"])) == "b2" and asked == ["b2"]
