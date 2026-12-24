@@ -55,8 +55,11 @@ class _Chain:
 class _Source:
     """One source's view; honest unless told otherwise."""
 
-    def __init__(self, chain: _Chain, *, forge: bytes | None = None, hide: bool = False, depth=None, down=False):
+    def __init__(
+        self, chain: _Chain, *, forge: bytes | None = None, hide: bool = False, depth=None, down=False, no_spends=False
+    ):
         self.chain, self.forge, self.hide, self.depth, self.down = chain, forge, hide, depth, down
+        self.no_spends = no_spends  # the spender read fails (a rate limit), the depth reads answer
         self.source_key = distinct_host()
 
     def _up(self) -> None:
@@ -65,6 +68,8 @@ class _Source:
 
     async def outpoint_spender(self, txid: str, vout: int):
         self._up()
+        if self.no_spends:
+            raise NetworkError("outspend: 429 Too Many Requests")
         if self.forge is not None:
             return self.forge
         if self.hide:
@@ -234,6 +239,15 @@ async def test_a_lying_primary_that_adds_a_decoy_and_hides_the_funding_is_refuse
     sources = [_Source(decoy_chain), _Source(chain), _Source(chain, down=True)]
     coord, sink = await _coord(tmp_path, terms, funding, sources)
     await _refused(coord, sink, match="names the funding transaction")
+
+
+async def test_a_conflict_one_source_names_is_not_proven_by_the_others_depth(tmp_path):
+    """Only one source answers the spender read; the others vouch for its depth, which is not a
+    nomination."""
+    terms, _h, funding, chain, _kp, _u = _world()
+    sources = [_Source(chain), _Source(chain, no_spends=True), _Source(chain, no_spends=True)]
+    coord, sink = await _coord(tmp_path, terms, funding, sources)
+    await _refused(coord, sink, match="named by 1 source")
 
 
 async def test_two_sources_naming_a_decoy_with_one_down_still_need_the_block(tmp_path):
