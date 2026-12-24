@@ -253,11 +253,6 @@ MAINNET_ETH_FINALITY_STALL_FLOOR_S = 3600
 # single-block reorgs happen; "dust" bounds the loss, not the reorg probability), so
 # even a dust run must use >= 2. NOT a configurable knob — it is the fail-closed floor.
 _MIN_REORG_DEPTH_BLOCKS = 2
-#: The least depth at which ``abandon_unfunded`` takes a conflicting spend of a BTC funding input as
-#: final (#983), whatever ``btc_claim_reorg_depth`` says: ending the record is a terminal answer, and a
-#: policy may set that depth as low as 2 (review of #1058, finding 7). Chosen, not measured: Bitcoin's
-#: customary six confirmations.
-_MIN_FUNDING_CONFLICT_BURIAL_BLOCKS = 6
 
 #: Every ``Timelock`` field on :class:`MarginPolicy` and its minimum, in BLOCKS. Iterated by
 #: ``__post_init__``; cross-checked against the dataclass's real field set, both directions, by
@@ -5656,7 +5651,7 @@ class SwapCoordinator:
 
         The bytes are written before their broadcast, so they may have been sent; a record holding
         them ends here only when one of their inputs is spent, buried at the BTC reorg depth
-        (``btc_claim_reorg_depth``, at least :data:`_MIN_FUNDING_CONFLICT_BURIAL_BLOCKS`), by another
+        (``btc_claim_reorg_depth``, and at least 6), by another
         transaction that does not pay the HTLC, as a quorum of the leg's sources reads it (:func:`pyrxd.btc_wallet.disposition.read_btc_funding_conflict`).
         One source decides only on a network that carries no value (regtest, testnet)."""
         from pyrxd.btc_wallet.disposition import read_btc_funding_conflict
@@ -5675,8 +5670,11 @@ class SwapCoordinator:
         panel = getattr(reader, "panel", None)
         readers, quorum = panel() if callable(panel) else ((reader,), 1)
         policy = self.config.margin_policy
+        # The least depth at which a conflicting spend of a funding input is final, whatever
+        # btc_claim_reorg_depth says: ending the record is a terminal answer, and a policy may set that
+        # depth as low as 2 (review of #1058, finding 7). Chosen, not measured: Bitcoin's customary six.
         burial = max(
-            _MIN_FUNDING_CONFLICT_BURIAL_BLOCKS,
+            6,
             _reserve_to_blocks(policy.btc_claim_reorg_depth, policy.block_interval_s),
         )
         conflict = await read_btc_funding_conflict(
