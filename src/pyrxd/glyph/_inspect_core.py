@@ -1404,10 +1404,11 @@ def _classify_self_replicating(script: bytes, base: dict) -> dict:
 def _confusable_warnings(metadata) -> dict[str, str]:
     """Fields whose text mimics Latin characters, per the TR39 skeleton check.
 
-    Flagged: a word mixing a look-alike letter with another script, text that reads
-    as Latin, styled or specialty Latin, and bidi controls (see
+    Flagged: a word mixing a look-alike letter with Latin or another script, a word
+    that reads as ASCII, styled Latin, and bidi controls (see
     ``looks_confusable_with_latin``). Cyrillic, Greek, Hebrew, Arabic or CJK
-    text is not flagged for its script alone.
+    text is not flagged for its script alone. The description is read as prose, so
+    a short word such as "его" beside words that show their script passes there.
 
     Returns ``{}`` when nothing is suspicious, so a caller can treat presence as
     the signal and absence as silence.
@@ -1417,7 +1418,9 @@ def _confusable_warnings(metadata) -> dict[str, str]:
     out: dict[str, str] = {}
     for field in ("name", "ticker", "description"):
         value = getattr(metadata, field, "") or ""
-        if value and looks_confusable_with_latin(value):
+        # The description is running text, where a short word such as "его" sits beside
+        # words that show their script; names and tickers are read strictly.
+        if value and looks_confusable_with_latin(value, prose=field == "description"):
             out[field] = "characters that mimic Latin letters (possible look-alike name)"
     return out
 

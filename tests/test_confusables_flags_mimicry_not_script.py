@@ -34,16 +34,26 @@ HONEST = [
     "Łódź",
     "Café",
     "USD-Доллар",
-    "Это его токен",
-    "Токен для всех и каждого, его можно купить",
-    "Το token για όλους",
-    "ο λόγος",
+    "Токен BTC для всех",
+    "Azərbaycan",  # ə is a Latin letter with no ASCII look, not a homoglyph
+    "\u0442\u043e\u043a\u0435\u043d",  # Russian токен: small-capital т and н are not read as Latin
     "שלום עולם",
     "مرحبا بالعالم",
     # Ukrainian spells its apostrophe U+02BC, a modifier letter shared by all scripts.
     "п\u02bcять",
     "пам\u02bcять",
     "об\u02bcєкт",
+]
+
+# Running text with a short word made only of look-alikes ("его", "а", "ο", "Το").
+# Read as prose they pass; read strictly, as a name, they are flagged.
+PROSE = [
+    "\u042d\u0442\u043e \u0435\u0433\u043e \u0442\u043e\u043a\u0435\u043d",  # Это его токен
+    "Токен для всех и каждого, его можно купить",
+    "Το token για όλους",
+    "ο λόγος",
+    "Россия а мир",
+    "RXD с ETH для всех",
 ]
 
 SPOOFS = [
@@ -78,10 +88,21 @@ SPOOFS = [
     "\u0412\u0422\u0421 \u30fc",  # Cyrillic ВТС, katakana long-vowel mark
     "\u0412\u0422\u0421 \ua78c",  # Cyrillic ВТС, Latin saltillo (a thin apostrophe)
     "\u0412\u0422\u0421 \u03bb",  # Cyrillic ВТС, Greek λ: the only Cyrillic word
+    # Found by the re-review:
+    "\u0412\u0422\u0421\u02cc",  # Cyrillic ВТС + a modifier low vertical line
+    "\ua4f4\ua4e2\ua4d3\ua4da\u02cc",  # Lisu "USDC" + the same modifier
+    "\u0412\u0422\u0421\ua67f",  # Cyrillic ВТС + payerok (a modifier letter)
+    "\u0412\u0422\u0421 \u0412\u0422\u0421 \u03bb",  # two look-alike words do not excuse each other
+    "\u0420\u0415\u0420\u0415 \u0421\u041e\u0421\u041e \u4e2d\u6587",  # РЕРЕ СОСО beside Chinese
+    "\u0415\u0422\u04a2",  # Cyrillic ЕТҢ: Ң reduces to H plus a mark
+    "\u0412\u0422\u04aa",  # Cyrillic ВТҪ
+    "USD\u200a\u0421 \u043c\u043e\u0441\u043a\u0432\u0430",  # hair space splits off С
+    "USD-\u0421 \u0442\u043e\u043a\u0435\u043d",  # hyphen splits off С
+    "USD\u0001\u0421 \u0442\u043e\u043a\u0435\u043d",  # control character splits off С
+    "\u0412\u0422\u0421 \u044c",  # Cyrillic ВТС beside a lone soft sign
 ]
 
-# Each carries a letter that reduces to no ASCII, so the whole-string rule cannot
-# fire: only the per-word rules flag these.
+# Mixed words beside text that does not read as Latin.
 PER_WORD_ONLY = [
     "USD\u0421\u03bb",  # Cyrillic С, Greek λ: one word, three scripts
     "USD\u0421 \u043c\u043e\u0441\u043a\u0432\u0430",  # mixed word beside honest "москва"
@@ -95,17 +116,62 @@ def test_honest_text_is_not_flagged(name: str) -> None:
     assert not looks_confusable_with_latin(name)
 
 
+@pytest.mark.parametrize("name", HONEST, ids=ascii)
+def test_honest_text_is_not_flagged_as_prose_either(name: str) -> None:
+    assert not looks_confusable_with_latin(name, prose=True)
+
+
 @pytest.mark.parametrize("name", SPOOFS + PER_WORD_ONLY, ids=ascii)
 def test_mimicry_is_flagged(name: str) -> None:
     assert looks_confusable_with_latin(name)
 
 
-def test_known_accepted_limit_a_look_alike_word_beside_a_same_script_word_is_not_flagged() -> None:
-    """Known, accepted limit (#727): Cyrillic ВТС beside the honest Cyrillic word
-    "биткоин". Flagging a word that reads as Latin wherever it stands would flag
-    the short words of honest prose: "его" in "Это его токен"."""
-    assert not looks_confusable_with_latin("\u0412\u0422\u0421 (\u0431\u0438\u0442\u043a\u043e\u0438\u043d)")
-    assert not looks_confusable_with_latin("\u042d\u0442\u043e \u0435\u0433\u043e \u0442\u043e\u043a\u0435\u043d")
+@pytest.mark.parametrize("text", PROSE, ids=ascii)
+def test_prose_excuses_a_short_look_alike_word_and_a_name_does_not(text: str) -> None:
+    assert not looks_confusable_with_latin(text, prose=True)
+    assert looks_confusable_with_latin(text)
+
+
+# Prose mode excuses a word that reads as ASCII when the string shows its script, so
+# these, which ride on that, are the only spoofs it may miss; every other spoof is
+# flagged as prose too.
+PROSE_EXCUSED = {
+    "USD\u200a\u0421 \u043c\u043e\u0441\u043a\u0432\u0430",
+    "USD-\u0421 \u0442\u043e\u043a\u0435\u043d",
+    "USD\u0001\u0421 \u0442\u043e\u043a\u0435\u043d",
+    "\u0412\u0422\u0421 \u044c",
+}
+
+
+@pytest.mark.parametrize("name", [x for x in SPOOFS + PER_WORD_ONLY if x not in PROSE_EXCUSED], ids=ascii)
+def test_mimicry_is_flagged_as_prose_too(name: str) -> None:
+    assert looks_confusable_with_latin(name, prose=True)
+
+
+def test_known_accepted_limit_prose_excuses_a_look_alike_word_beside_its_script() -> None:
+    """Known, accepted limit (#727): in prose, Cyrillic ВТС beside the honest
+    Cyrillic word "биткоин" passes. Excusing nothing would flag the short words of
+    honest prose: "его" in "Это его токен". Read as a name, it is flagged."""
+    text = "\u0412\u0422\u0421 (\u0431\u0438\u0442\u043a\u043e\u0438\u043d)"
+    assert not looks_confusable_with_latin(text, prose=True)
+    assert looks_confusable_with_latin(text)
+
+
+def test_known_accepted_limit_small_capital_look_alikes_are_not_read_as_latin() -> None:
+    """Known, accepted limit (#727): Greek τ and ε reduce to small capital T and a
+    barred c, not ASCII, so "τοκεη" passes. Reading small capitals as Latin would
+    flag the honest Russian "токен" (т and н reduce to small capitals too)."""
+    assert not looks_confusable_with_latin("\u03c4\u03bf\u03ba\u03b5\u03b7")
+
+
+def test_no_modifier_letter_hides_a_word_that_reads_as_ascii() -> None:
+    """Every modifier letter (category Lm), derived from the Unicode database, appended
+    to Cyrillic ВТС or Lisu "USDC", leaves it flagged."""
+    modifiers = [chr(cp) for cp in range(0x110000) if unicodedata.category(chr(cp)) == "Lm"]
+    assert len(modifiers) > 200, len(modifiers)
+    for base in ("\u0412\u0422\u0421", "\ua4f4\ua4e2\ua4d3\ua4da"):
+        missed = [hex(ord(m)) for m in modifiers if not looks_confusable_with_latin(base + m)]
+        assert not missed, (ascii(base), missed)
 
 
 def _script_lookalikes() -> dict[str, str]:
@@ -163,3 +229,10 @@ def test_the_inspect_path_warns_on_a_ticker_and_a_description() -> None:
     )
     warnings = _classify_raw_tx(txid, raw)["metadata"].get("display_warnings", {})
     assert set(warnings) == {"ticker", "description"}, warnings
+
+
+def test_the_inspect_path_reads_the_description_as_prose_and_the_name_strictly() -> None:
+    text = "\u042d\u0442\u043e \u0435\u0433\u043e \u0442\u043e\u043a\u0435\u043d"  # Это его токен
+    raw, txid = _build_reveal_tx(GlyphMetadata(protocol=[GlyphProtocol.NFT], name=text, description=text))
+    warnings = _classify_raw_tx(txid, raw)["metadata"].get("display_warnings", {})
+    assert set(warnings) == {"name"}, warnings

@@ -32,27 +32,33 @@ ASCII digits and letters intentionally; spoof attacks come from
 *non-ASCII* codepoints that resolve to ASCII-looking text. This
 asymmetry is critical to the false-positive policy.
 
-The check looks for *mimicry*, not for foreign script:
+The check looks for *mimicry*, not for foreign script. Each word (the text
+between spaces, punctuation, symbols and control characters) is read on its
+own, and every Letter in it is one of: common Latin (below U+0250: ``é``,
+``Ł``, ``ß``); a *look-alike*, a Letter TR39 reduces to ASCII (Cyrillic ``С``,
+Greek ``Ο``, Lisu ``ꓴ``, IPA ``ɑ``); *neutral*, a modifier or invisible letter;
+or *distinctive*, any other Letter, one a reader sees is not Latin
+(Cyrillic ``м``, Greek ``φ``, Hebrew ``ש``).
 
-* Common Latin / Latin Extended below U+0250 (``é``, ``ñ``, ``Ł``, ``ß``)
-  is not a look-alike. A compatibility form in that range that NFKC folds
-  to different Latin letters (``ª``, ``ŉ``) is still flagged.
-* ASCII digits and punctuation in legitimate names (``WBTC1``,
-  ``TKN.123``): never flagged.
-* Flagged: bidi reordering controls; styled Latin (NFKC folds); text that
-  reads as Latin, the whole string or a word that is the only one of its
-  script (``"ВТС"`` for BTC, ``"ВТС λ"``); a word that mixes a look-alike
-  letter with another script (``"casіno"``); specialty Latin homoglyphs
-  (``"ɑpple"``).
-* Honest words in Cyrillic, Greek, Hebrew, Arabic and other scripts are not
-  flagged for their script, but a short name that reads as Latin is
-  (``"его"`` reads as "ero", ``"СССР"``). The browser inspect page also
-  gives a softer "non-Latin script — verify by txid" advisory
-  (``_suspicious_reason`` in ``docs/inspect_static/inspect/glue.py``); the
-  CLI has no such advisory.
-* Known, accepted limit: a look-alike word beside an honest word of the
-  same script is not flagged (``"ВТС (биткоин)"``), so that the short words
-  of honest prose (``"Это его токен"``) are not flagged either.
+* Flagged: bidi reordering controls; styled Latin (NFKC folds); a word whose
+  look-alikes sit beside common Latin or another script (``"casіno"``,
+  ``"ɑpple"``, ``"ВТСλ"``); a word of look-alikes with no distinctive letter,
+  which reads as ASCII (``"ВТС"``, ``"ԜЕВЗ"`` for WEB3, ``"ЕТҢ"``).
+* Not flagged: ASCII (``WBTC1``, ``TKN.123``), Latin with diacritics, and a
+  word whose look-alikes sit beside a distinctive letter of their own script,
+  which is how honest Cyrillic, Greek, Hebrew and Arabic words read
+  (``"москва"``, ``"σοφία"``, ``"שלום"``, ``"مرحبا"``).
+* Still flagged although honest: a short word made only of look-alikes
+  (``"его"`` reads as "ero", ``"СССР"``, ``"Το"`` in ``"Το NFT μας"``). With
+  ``prose=True``, for running text, such a word is excused when another word
+  shows a distinctive letter of the same script (``"Это его токен"``).
+* Known, accepted limits: in prose mode a look-alike word beside an honest
+  word of its script passes (``"ВТС (биткоин)"``); small-capital look-alikes
+  (Greek ``τ``, Cyrillic lowercase ``т`` and ``н``) are not read as Latin, so
+  ``"τοκεη"`` passes, and so does the honest Russian ``"токен"``.
+* The browser inspect page also gives a softer "non-Latin script — verify by
+  txid" advisory (``_suspicious_reason`` in
+  ``docs/inspect_static/inspect/glue.py``); the CLI has no such advisory.
 """
 
 from __future__ import annotations
@@ -88,44 +94,29 @@ _EAST_ASIAN_NAME_PREFIXES = frozenset(
 )
 
 
-def looks_confusable_with_latin(s: str) -> bool:
+def looks_confusable_with_latin(s: str, *, prose: bool = False) -> bool:
     """Return True if *s* visually impersonates Latin text.
 
-    A *look-alike letter* below is a Letter that is not common Latin (a
-    non-Latin script, or Latin at U+0250 and above) whose TR39 skeleton's
-    letters are all common Latin (below U+0250).
+    True when any of these holds (terms as in the module docstring):
 
-    True when any of these holds:
-
-    1. **Bidi reordering.** The string contains an embedding, override or
-       isolate control (U+202A-202E, U+2066-2069). These reorder pure-ASCII
-       text, so ``"\\u202eCDSU"`` renders as "USDC".
+    1. **Bidi reordering.** An embedding, override or isolate control
+       (U+202A-202E, U+2066-2069): ``"\\u202eCDSU"`` renders as "USDC".
     2. **NFKC compatibility fold.** A non-ASCII character folds to Latin
        letters: Mathematical Bold ``"𝐔𝐒𝐃𝐂"``, fullwidth, circled, Roman
        numerals, ligatures.
-    3. **Reads as Latin** (TR39 whole-script confusable). After NFD, with
-       combining marks and invisible letters dropped, every Letter is common
-       Latin or reduces under TR39 to ASCII, and at least one reduces to an
-       ASCII letter: ``"ВТС"`` reads as "BTC", ``"ΤΟΚΕΝ"``, ``"Pay Ра1"``,
-       ``"ВТС straße"``, ``"ВТСё"``, ``"ԜЕВЗ"`` ("WEB3"). Checked on the
-       whole string, and on each word that is the only word of its script in
-       the string (``"ВТС λ"``, a Lisu "USDC" beside Chinese text).
-    4. **Mixed script within a word** (TR39 mixed-script). A word holds a
-       look-alike letter and letters from more than one script:
-       ``"casіno"``, ``"USDС"``, ``"ВNВ"``, ``"Сafé"``. Words are split only
-       at spaces, punctuation, symbols and control characters, so an
-       invisible format or unassigned character does not split one.
-    5. **Specialty Latin homoglyph.** An all-Latin word holds a look-alike
-       letter: ``"ɑpple"`` (IPA alpha).
+    3. **Mixed word** (TR39 mixed-script). A word has a look-alike and also
+       common Latin or a letter of another script: ``"casіno"``, ``"USDС"``,
+       ``"Сafé"``, ``"ɑpple"``, ``"ВТСλ"``.
+    4. **Word that reads as ASCII** (TR39 whole-script confusable). A word has
+       look-alikes and no distinctive letter: ``"ВТС"``, ``"ΤΟΚΕΝ"``,
+       ``"ԜЕВЗ"``, ``"ВТСˌ"`` (a modifier letter is neutral). With
+       ``prose=True`` such a word is excused when another word of the string
+       shows a distinctive letter of the same script.
 
-    Examples NOT flagged: ``"USDC"``, ``"Café"``, ``"Łódź"``, ``"トークン"``,
-    ``"中文"``, ``"москва"``, ``"σοφία"``, ``"שלום"``, ``"مرحبا"``, and
-    ``"USD-Доллар"`` (two words; "Доллар" reads as no Latin string).
-
-    Known, accepted limit: a look-alike word beside an honest word of the
-    same script, such as ``"ВТС (биткоин)"``, is not flagged. Flagging it
-    would flag the short words of honest prose (``"его"`` in
-    ``"Это его токен"``).
+    Each word is judged on its own, so a separator, a second look-alike word
+    or an honest word in another script cannot hide one (``"USD\\u200aС"``,
+    ``"ВТС ВТС λ"``). Use the default for names and tickers, and
+    ``prose=True`` for descriptions.
 
     A True result is a warning signal, not proof of an attack; False is not
     proof that two names cannot be confused.
@@ -155,32 +146,15 @@ def looks_confusable_with_latin(s: str) -> bool:
             ):
                 return True
 
-    if not any(_is_lookalike_letter(ch) for ch in s):
-        return False
-
-    if _collides_with_latin(s):
-        return True
-
-    words = _words(s)
-    for word in words:
-        if not any(_is_lookalike_letter(ch) for ch in word):
-            continue
-        scripts = {_script(ch) for ch in word if unicodedata.category(ch).startswith("L")}
-        scripts.discard(None)
-        if len(scripts) > 1:
-            return True
-        if scripts == {"LATIN"}:
-            return True
-        # A word that reads as Latin and is the only word of its script in the
-        # string: "\u0412\u0422\u0421 \u03bb", "USDC (\u7a33\u5b9a\u5e01)" in Lisu. Honest prose has
-        # other words of the same script ("\u042d\u0442\u043e \u0435\u0433\u043e \u0442\u043e\u043a\u0435\u043d"), so its short words
-        # that read as Latin ("\u0435\u0433\u043e") are not flagged.
-        if len(scripts) == 1 and _collides_with_latin(word):
-            other = [w for w in words if w is not word]
-            if not any(_script(ch) in scripts for w in other for ch in w if unicodedata.category(ch).startswith("L")):
-                return True
-
-    return False
+    readings = [_read_word(word) for word in _words(s)]
+    if not prose:
+        return any(verdict != _HONEST for verdict, _, _ in readings)
+    # Prose: a word that reads as Latin is excused when another word of the same
+    # script shows that script's own letters, so "его" in "Это его токен" passes.
+    shown = frozenset().union(*(dist for _, _, dist in readings))
+    return any(
+        verdict == _MIXED or (verdict == _READS_AS_LATIN and not (look & shown)) for verdict, look, _ in readings
+    )
 
 
 def _is_common_latin_letter(ch: str) -> bool:
@@ -190,40 +164,66 @@ def _is_common_latin_letter(ch: str) -> bool:
     return _is_latin_letter(ch) and ord(ch) < 0x0250
 
 
-def _is_lookalike_letter(ch: str) -> bool:
-    """A Letter outside common Latin whose TR39 skeleton's letters are all
-    common Latin (Cyrillic С, Greek Ο, IPA ɑ)."""
+def _reads_as_ascii(ch: str) -> bool:
+    """A Letter outside common Latin that TR39 reduces to ASCII, once combining
+    marks are dropped and U+0138 kra is read as k: Cyrillic С → C, З → 3,
+    Ң → H̩, Greek Ο → O, IPA ɑ → a, Lisu ꓴ → U."""
     if not unicodedata.category(ch).startswith("L") or _is_common_latin_letter(ch):
         return False
-    ch_skel = skeleton(ch)
-    if ch_skel == ch:
-        return False
-    letters = [c for c in ch_skel if unicodedata.category(c).startswith("L")]
-    return bool(letters) and all(_is_common_latin_letter(c) for c in letters)
+    reduced = "".join(
+        _READS_AS_ASCII.get(c, c)
+        for c in unicodedata.normalize("NFD", skeleton(ch))
+        if not unicodedata.category(c).startswith("M")
+    )
+    return bool(reduced) and reduced != ch and reduced.isascii()
 
 
-def _collides_with_latin(s: str) -> bool:
-    """True if *s* reads as an all-Latin string: after NFD, every Letter is common
-    Latin, or reduces under TR39 to ASCII, and at least one is a look-alike whose
-    reduction holds an ASCII letter. Combining marks and invisible letters are skipped.
+def _is_neutral_letter(ch: str) -> bool:
+    """A Letter that carries no script of its own or renders as (almost) nothing:
+    modifier letters (category Lm, and the U+02B9-02DF block such as Ukrainian's
+    apostrophe U+02BC) and the invisible letters. It neither makes a word read as
+    Latin nor makes it read as foreign."""
+    return unicodedata.category(ch) == "Lm" or _script(ch) is None or ord(ch) in _INVISIBLE_LETTERS
 
-    Judged per character on the original letters, so a common-Latin letter that TR39
-    does not reduce (``ß``) does not hide a look-alike next to it (``"ВТС straße"``). A
-    letter that reduces to an ASCII digit or mark (Cyrillic З → 3, U+02BC → ') is
-    neutral, as an ASCII digit is (``"ԜЕВЗ"`` reads as "WEB3"). U+0138 kra counts as k.
+
+_HONEST = "honest"
+_MIXED = "mixed"
+_READS_AS_LATIN = "reads-as-latin"
+
+
+def _read_word(word: str) -> tuple[str, frozenset[str | None], frozenset[str | None]]:
+    """How one word reads: ``(verdict, look-alike scripts, distinctive scripts)``.
+
+    Each Letter (after NFD) is common Latin, a look-alike (:func:`_reads_as_ascii`),
+    neutral (:func:`_is_neutral_letter`), or *distinctive*: any other Letter, one a
+    reader sees is not Latin (Cyrillic м, Greek φ, Hebrew ש, Azerbaijani ə).
+
+    * ``_HONEST``: no look-alike, or every look-alike sits beside a distinctive
+      letter of its own script and nothing else ("москва", "σοφία").
+    * ``_MIXED``: a look-alike beside common Latin or beside a letter of another
+      script ("casіno", "ɑpple", "ВТСλ").
+    * ``_READS_AS_LATIN``: look-alikes with no distinctive letter, so the word reads
+      as ASCII ("ВТС", "ԜЕВЗ", "ЕТҢ", "его").
     """
-    lookalikes = 0
-    for c in unicodedata.normalize("NFD", s):
-        if unicodedata.category(c).startswith("M") or ord(c) in _INVISIBLE_LETTERS:
+    look: set[str | None] = set()
+    dist: set[str | None] = set()
+    latin = False
+    for ch in unicodedata.normalize("NFD", word):
+        if not unicodedata.category(ch).startswith("L") or _is_neutral_letter(ch):
             continue
-        if not unicodedata.category(c).startswith("L") or _is_common_latin_letter(c):
-            continue
-        reduced = "".join(_READS_AS_ASCII.get(x, x) for x in skeleton(c))
-        if reduced == c or not reduced.isascii():
-            return False
-        if any(x.isalpha() for x in reduced):
-            lookalikes += 1
-    return lookalikes > 0
+        if _is_common_latin_letter(ch):
+            latin = True
+        elif _reads_as_ascii(ch):
+            look.add(_script(ch))
+        else:
+            dist.add(_script(ch))
+    if not look:
+        return _HONEST, frozenset(), frozenset(dist)
+    if latin or len(look | dist) > 1:
+        return _MIXED, frozenset(look), frozenset(dist)
+    if not dist:
+        return _READS_AS_LATIN, frozenset(look), frozenset(dist)
+    return _HONEST, frozenset(look), frozenset(dist)
 
 
 def _words(s: str) -> list[str]:
