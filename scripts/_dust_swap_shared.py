@@ -476,8 +476,9 @@ def _record_found_at(sink: Any) -> Any:
 #: States that end a swap for the check below. ASSET_REFUNDED_TAKER_ACTS ends the state machine but not
 #: the taker's work (their own leg may still be locked), so it is left out. The rest can still have
 #: something left to look at: COMPLETED is written when the claim is sent, and ABORTED may be an
-#: operator's abandon. A maker's record ends at SECRET_REVEALED (it claimed) or ASSET_REFUNDED_TAKER_ACTS
-#: (it refunded), so neither counts as finished.
+#: operator's abandon. A maker's record ends at SECRET_REVEALED once it has claimed, or at
+#: ASSET_REFUNDED_TAKER_ACTS after ``--phase refund``, and neither counts as finished; ``--phase abort``
+#: ends it at ABORTED once the refund is buried, which does.
 FINISHED_STATES = TERMINAL_STATES - {SwapState.ASSET_REFUNDED_TAKER_ACTS}
 
 

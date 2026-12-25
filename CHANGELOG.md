@@ -45,9 +45,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   counterparty writes. If this host has no record for that `H` while the same `--local-out` holds the
   record of another swap that is not finished (or one that cannot be read or is missing where the
   marker says it is), every phase that reads the record refuses and sends nothing, as 0.30 did. A
-  maker's swap counts as not finished even once it has claimed or refunded (its record ends at
-  `secret_revealed` or `asset_refunded_taker_acts`), so give each two-host swap its own `--local-out`;
-  the maker's `--phase envelope` makes the same check before it publishes.
+  maker's swap counts as not finished even once it has claimed, or refunded through `--phase refund`
+  (its record ends at `secret_revealed` or `asset_refunded_taker_acts`), so give each two-host swap its
+  own `--local-out`; the maker's `--phase envelope` makes the same check before it publishes.
 
   **pyrxd 0.30 and earlier read only the old path.** Where the old path holds the marker, the record
   sinks of pyrxd 0.24 to 0.30 refuse to load it or write over it ("is a list, not an object") rather
