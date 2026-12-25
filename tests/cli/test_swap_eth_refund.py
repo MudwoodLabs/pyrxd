@@ -24,6 +24,7 @@ from pyrxd.cli import swap_eth_refund as mod
 from pyrxd.cli.swap_cmds import parse_recovery_file
 from pyrxd.eth_wallet.htlc_leg import EthHtlcContractLeg, RefundProgress
 from pyrxd.eth_wallet.locator import Erc20HtlcLocator, EthHtlcLocator
+from pyrxd.gravity.record_sink import swap_record_sink
 from pyrxd.gravity.swap_state import RecordRole, SwapState
 from pyrxd.security.errors import ValidationError
 from tests._eth_refund_records import eth_record, write_record
@@ -850,3 +851,15 @@ def test_the_fee_floor_subtracts_each_endpoints_tip(monkeypatch) -> None:
     """Base 10 with a tip of 30 (max fee 50): 12 clears the base though it is below 50 // 2."""
     _stub_leg(monkeypatch, {**_TX, "maxPriorityFeePerGas": 0, "maxFeePerGas": 12})
     assert _build(_Multi(_Rpc(), _Rpc(tip=30, max_fee=50))).max_fee_per_gas == 12
+
+
+def test_a_swap_file_name_too_long_for_its_record_is_a_cli_error_not_a_traceback(swap) -> None:
+    name_max = os.pathconf(swap["keys"].parent, "PC_NAME_MAX")
+    probe = swap_record_sink(swap["keys"].parent / "p", H)
+    overhead = max(len(probe.abort_note_path.name), len(probe._kept_copy_path(999).name)) - 1
+    swap["keys"] = swap["keys"].rename(swap["keys"].parent / ("k" * (name_max - overhead + 1)))
+    res = _cmd(swap)
+    assert res.exit_code == 1, res.output
+    assert isinstance(res.exception, SystemExit), repr(res.exception)
+    assert "could not prepare the ETH refund" in res.output
+    assert "too long" in res.output

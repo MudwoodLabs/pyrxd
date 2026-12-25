@@ -36,7 +36,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
   **The two-host runners refuse a changed hashlock.** They take `H` from `envelope.json`, which the
   counterparty writes. If this host has no record for that `H` while the same `--local-out` holds the
-  record of another swap that is not finished (or one that cannot be read), every phase that reads the
+  record of another swap that is not finished (or one that cannot be read or is missing where the marker says it is), every phase that reads the
   record refuses and sends nothing, as 0.30 did.
 
   **pyrxd 0.30 and earlier read only the old path.** Where the old path holds the marker, the record

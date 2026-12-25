@@ -16,9 +16,11 @@ old record as the prior (a reveal recorded there is not rewound).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import errno
 import json
 import os
+import stat
 import threading
 from pathlib import Path
 
@@ -490,3 +492,326 @@ def test_a_record_of_another_swap_is_not_written_to_this_swaps_file(tmp_path: Pa
     with pytest.raises(ValidationError, match="record of swap"):
         asyncio.run(sink(_rec(H_B)))
     assert not sink.path.exists()
+
+
+# ── the two-host runners: an envelope that names another H ──────────────────────────────────────
+
+#: Stated here, not read from the module: the states a finished swap can rest in. Every other state,
+#: ``asset_refunded_taker_acts`` included (the taker's own leg may still be locked), is unfinished.
+_FINISHED = {SwapState.COMPLETED, SwapState.MUTUAL_REFUND, SwapState.ABORTED, SwapState.ONE_SIDED_LOSS_TAKER}
+
+
+def _bare(hashlock: bytes, state: SwapState = SwapState.NEGOTIATED) -> SwapRecord:
+    """A record of *hashlock* at *state* with no pending handles."""
+    return dataclasses.replace(
+        _rec(hashlock, state=state),
+        pending_counter_contract=None,
+        pending_counter_deploy_tx=None,
+        pending_push_nonce=None,
+    )
+
+
+def _put(beside: Path, record: SwapRecord) -> None:
+    asyncio.run(swap_record_sink(beside, record.terms.hashlock)(record))
+
+
+def _guard(beside: Path, hashlock: bytes):
+    from tests.test_two_host_recovery_phases import _load
+
+    return _load("_dust_swap_shared").two_host_record_sink(beside, hashlock)
+
+
+@pytest.mark.parametrize("state", list(SwapState), ids=lambda s: s.value)
+def test_an_unknown_hashlock_beside_another_record_passes_only_when_that_one_is_finished(
+    tmp_path: Path, state: SwapState
+) -> None:
+    beside = tmp_path / "local.json"
+    _put(beside, _bare(H_A, state))
+    if state in _FINISHED:
+        assert _guard(beside, H_B).path == swap_record_path(beside, H_B)
+    else:
+        with pytest.raises(SystemExit, match=f"not finished \\(state {state.value}\\)"):
+            _guard(beside, H_B)
+
+
+def test_a_record_for_this_hashlock_passes_beside_an_unfinished_one(tmp_path: Path) -> None:
+    beside = tmp_path / "local.json"
+    _put(beside, _bare(H_A, SwapState.BTC_LOCKED))
+    asyncio.run(JsonFileRecordSink(swap_record_path(beside, H_B))(_bare(H_B)))
+    assert _guard(beside, H_B).load_record().terms.hashlock == H_B
+
+
+def test_another_swaps_record_only_at_the_old_path_refuses(tmp_path: Path) -> None:
+    beside = tmp_path / "local.json"
+    _write_legacy(beside, _bare(H_A, SwapState.BTC_LOCKED))
+    with pytest.raises(SystemExit, match="not finished"):
+        _guard(beside, H_B)
+
+
+def test_the_moved_marker_alone_passes(tmp_path: Path) -> None:
+    beside = tmp_path / "local.json"
+    _put(beside, _bare(H_A))
+    swap_record_path(beside, H_A).unlink()  # only the marker a first write leaves at the old path remains
+    assert json.loads(_legacy(beside).read_text())[0] == MOVED_RECORD_MARKER
+    assert _guard(beside, H_B).load_record() is None
+
+
+def test_a_marker_whose_moved_record_is_missing_refuses(tmp_path: Path) -> None:
+    beside = tmp_path / "local.json"
+    _write_legacy(beside, _bare(H_A, SwapState.BTC_LOCKED))
+    _put(beside, _bare(H_A, SwapState.BTC_LOCKED))  # moves it: the marker now names H_A
+    asyncio.run(JsonFileRecordSink(swap_record_path(beside, H_A))(_bare(H_A, SwapState.COMPLETED)))
+    assert _guard(beside, H_B).load_record() is None  # the record is there, and finished
+    swap_record_path(beside, H_A).unlink()
+    with pytest.raises(SystemExit, match="there is no file there"):
+        _guard(beside, H_B)
+
+
+def test_an_unreadable_record_of_another_swap_refuses(tmp_path: Path) -> None:
+    beside = tmp_path / "local.json"
+    swap_record_path(beside, H_A).write_bytes(b"")
+    with pytest.raises(SystemExit, match="unreadable"):
+        _guard(beside, H_B)
+
+
+@pytest.mark.parametrize("other", ["other.json", "local.json.old", "xlocal.json"])
+def test_an_unfinished_record_of_another_local_out_does_not_matter(tmp_path: Path, other: str) -> None:
+    _put(tmp_path / other, _bare(H_A, SwapState.BTC_LOCKED))
+    assert _guard(tmp_path / "local.json", H_B).load_record() is None
+
+
+@pytest.mark.parametrize("script", ["btc_swap_two_host", "eth_swap_two_host"])
+def test_both_two_host_scripts_look_their_record_up_through_the_guard(tmp_path: Path, script: str) -> None:
+    from tests.test_two_host_recovery_phases import _load
+
+    mod = _load(script)
+    beside = tmp_path / "local.json"
+    assert mod._record_sink(str(beside), H_B).path == swap_record_path(beside, H_B)
+    _put(beside, _bare(H_A, SwapState.BTC_LOCKED))
+    with pytest.raises(SystemExit, match="different swap"):
+        mod._record_sink(str(beside), H_B)
+
+
+# ── a file holding JSON null ────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("where", ["new", "old", "plain"])
+def test_a_record_file_holding_null_is_refused_not_read_as_absent(tmp_path: Path, where: str) -> None:
+    beside = tmp_path / "run.json"
+    target = {"new": swap_record_path(beside, H_A), "old": _legacy(beside), "plain": tmp_path / "plain.json"}[where]
+    target.write_bytes(b"null")
+    sink = JsonFileRecordSink(target) if where == "plain" else swap_record_sink(beside, H_A)
+    for act in (sink.load, sink.load_record, lambda: asyncio.run(sink(_rec(H_A)))):
+        with pytest.raises(ValidationError, match="not an object"):
+            act()
+        assert target.read_bytes() == b"null"
+
+
+# ── the file a message names ────────────────────────────────────────────────────────────────────
+
+
+def test_found_at_names_the_old_path_until_the_first_write_moves_the_record(tmp_path: Path) -> None:
+    beside = tmp_path / "run.json"
+    _write_legacy(beside, _rec(H_A))
+    sink = swap_record_sink(beside, H_A)
+    assert sink.found_at == _legacy(beside)
+    asyncio.run(sink(_rec(H_A, nonce=56)))
+    assert sink.found_at == swap_record_path(beside, H_A)
+
+
+def test_runner_messages_name_the_file_the_record_is_in(tmp_path: Path) -> None:
+    from tests.test_two_host_recovery_phases import _load
+
+    beside = tmp_path / "run.json"
+    _write_legacy(beside, _bare(H_A, SwapState.BTC_LOCKED))
+    sink = swap_record_sink(beside, H_A)
+    with pytest.raises(SystemExit) as funded:
+        _load("_dust_swap_shared").prior_fund_record(sink, terms=_rec(H_A).terms)
+    assert str(_legacy(beside)) in str(funded.value)
+    assert str(sink.path) not in str(funded.value)
+    with pytest.raises(SystemExit) as no_funding:
+        _load("dust_swap_resume")._funding_txid_from_record(str(beside), H_A)
+    assert str(_legacy(beside)) in str(no_funding.value)
+    assert str(sink.path) not in str(no_funding.value)
+
+
+# ── a file name too long for the names beside it ────────────────────────────────────────────────
+
+
+def _longest_keys_out_name(directory: Path) -> int:
+    """The longest ``--keys-out`` file name whose sibling names the filesystem still allows, measured
+    from the names a sink builds for a short one."""
+    probe = swap_record_sink(directory / "p", H_A)
+    overhead = max(len(probe.abort_note_path.name), len(probe._kept_copy_path(999).name)) - 1
+    return os.pathconf(directory, "PC_NAME_MAX") - overhead
+
+
+def test_the_longest_accepted_name_can_move_a_record_with_its_note_and_the_last_kept_name(tmp_path: Path) -> None:
+    beside = tmp_path / ("k" * _longest_keys_out_name(tmp_path))
+    original = _write_legacy(beside, _rec(H_A, nonce=55))
+    Path(str(_legacy(beside)) + ".abort-note").write_bytes(b"note")
+    sink = swap_record_sink(beside, H_A)
+    for n in range(1, 999):
+        sink._kept_copy_path(n).touch()
+    asyncio.run(sink(_rec(H_A, nonce=56)))
+    assert sink._kept_copy_path(999).read_bytes() == original
+    assert sink.abort_note_path.read_bytes() == b"note"
+    assert sink.load_record().pending_push_nonce == 56
+
+
+def test_a_name_one_byte_longer_is_refused_at_construction_and_nothing_is_created(tmp_path: Path) -> None:
+    beside = tmp_path / ("k" * (_longest_keys_out_name(tmp_path) + 1))
+    before = sorted(tmp_path.iterdir())
+    with pytest.raises(ValidationError, match="1 bytes shorter"):
+        swap_record_sink(beside, H_A)
+    assert sorted(tmp_path.iterdir()) == before
+
+
+# ── refusals along the move ─────────────────────────────────────────────────────────────────────
+
+
+def test_a_legacy_path_and_a_hashlock_go_together(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="go together"):
+        JsonFileRecordSink(tmp_path / "a.json", legacy_path=tmp_path / "b.json")
+    with pytest.raises(ValueError, match="go together"):
+        JsonFileRecordSink(tmp_path / "a.json", hashlock=H_A)
+
+
+@pytest.mark.parametrize("body", [b"[]", b'"s"', b"7", b'["something else"]'])
+def test_an_old_path_file_that_is_neither_a_record_nor_a_marker_refuses(tmp_path: Path, body: bytes) -> None:
+    beside = tmp_path / "run.json"
+    _legacy(beside).write_bytes(body)
+    sink = swap_record_sink(beside, H_A)
+    with pytest.raises(ValidationError, match="not an object"):
+        sink.load_record()
+    with pytest.raises(ValidationError, match="not an object"):
+        asyncio.run(sink(_rec(H_A)))
+    assert _legacy(beside).read_bytes() == body
+    assert not sink.path.exists()
+
+
+def test_the_move_does_not_replace_a_note_already_beside_the_new_record(tmp_path: Path) -> None:
+    beside = tmp_path / "run.json"
+    _write_legacy(beside, _rec(H_A, nonce=55))
+    Path(str(_legacy(beside)) + ".abort-note").write_bytes(b"old note")
+    sink = swap_record_sink(beside, H_A)
+    sink.abort_note_path.write_bytes(b"newer note")
+    asyncio.run(sink(_rec(H_A, nonce=56)))
+    assert sink.abort_note_path.read_bytes() == b"newer note"
+
+
+def test_a_note_that_appears_during_the_move_is_not_replaced(tmp_path: Path, monkeypatch) -> None:
+    beside = tmp_path / "run.json"
+    _write_legacy(beside, _rec(H_A, nonce=55))
+    Path(str(_legacy(beside)) + ".abort-note").write_bytes(b"old note")
+    sink = swap_record_sink(beside, H_A)
+    real_create = JsonFileRecordSink._atomic_create
+    real_replace = JsonFileRecordSink._atomic_replace
+    landed: list[bool] = []
+
+    def land(target):
+        if Path(target) == sink.abort_note_path and not landed:
+            landed.append(True)
+            sink.abort_note_path.write_bytes(b"newer note")
+
+    def create(target, payload, *, what):
+        land(target)
+        return real_create(target, payload, what=what)
+
+    def replace(target, payload, *, what):
+        land(target)
+        return real_replace(target, payload, what=what)
+
+    monkeypatch.setattr(JsonFileRecordSink, "_atomic_create", staticmethod(create))
+    monkeypatch.setattr(JsonFileRecordSink, "_atomic_replace", staticmethod(replace))
+    asyncio.run(sink(_rec(H_A, nonce=56)))
+    assert landed
+    assert sink.abort_note_path.read_bytes() == b"newer note"
+
+
+def test_an_old_note_that_cannot_be_read_refuses_and_the_old_record_stays(tmp_path: Path) -> None:
+    beside = tmp_path / "run.json"
+    original = _write_legacy(beside, _rec(H_A, nonce=55))
+    Path(str(_legacy(beside)) + ".abort-note").mkdir()
+    with pytest.raises(NetworkError, match="could not read the abandon note"):
+        asyncio.run(swap_record_sink(beside, H_A)(_rec(H_A, nonce=56)))
+    assert _legacy(beside).read_bytes() == original
+
+
+def test_the_move_refuses_when_every_kept_copy_name_is_taken(tmp_path: Path) -> None:
+    beside = tmp_path / "run.json"
+    original = _write_legacy(beside, _rec(H_A, nonce=55))
+    sink = swap_record_sink(beside, H_A)
+    for n in range(1, 1000):
+        sink._kept_copy_path(n).touch()
+    with pytest.raises(NetworkError, match="name is taken"):
+        asyncio.run(sink(_rec(H_A, nonce=56)))
+    assert _legacy(beside).read_bytes() == original
+
+
+def test_another_first_writer_finishing_before_the_final_reread_is_not_a_refusal(tmp_path: Path, monkeypatch) -> None:
+    beside = tmp_path / "run.json"
+    _write_legacy(beside, _rec(H_A, nonce=55))
+    a, b = swap_record_sink(beside, H_A), swap_record_sink(beside, H_A)
+    real_create = JsonFileRecordSink._atomic_create
+    raced: list[bool] = []
+
+    errors: list[BaseException] = []
+
+    # A's write needs its own thread: b's write is already inside an event loop.
+    def a_in_a_thread(target, payload, *, what):
+        real_create(target, payload, what=what)
+        if "kept copy" in what and not raced:
+            raced.append(True)
+
+            def run_a():
+                try:
+                    asyncio.run(a(_rec(H_A, nonce=55)))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t = threading.Thread(target=run_a)
+            t.start()
+            t.join(timeout=30)
+
+    monkeypatch.setattr(JsonFileRecordSink, "_atomic_create", staticmethod(a_in_a_thread))
+    asyncio.run(b(_rec(H_A, nonce=56)))
+    assert raced and not errors
+    assert b.load_record().pending_push_nonce == 56
+    assert json.loads(_legacy(beside).read_text())[0] == MOVED_RECORD_MARKER
+
+
+def test_the_no_hard_link_fallback_never_replaces_an_existing_target(tmp_path: Path, monkeypatch) -> None:
+    def no_links(src, dst, *a, **k):
+        raise OSError(errno.EPERM, "hard links not supported")
+
+    monkeypatch.setattr(os, "link", no_links)
+    target = tmp_path / "kept"
+    target.write_bytes(b"first")
+    with pytest.raises(FileExistsError):
+        JsonFileRecordSink._atomic_create(target, b"second", what="x")
+    assert target.read_bytes() == b"first"
+    fresh = tmp_path / "fresh"
+    JsonFileRecordSink._atomic_create(fresh, b"second", what="x")
+    assert fresh.read_bytes() == b"second"
+
+
+def test_a_create_fsyncs_the_file_before_linking_it_and_the_directory_after(tmp_path: Path, monkeypatch) -> None:
+    real_fsync, real_link = os.fsync, os.link
+    calls: list[tuple[str, int]] = []
+
+    def fsync(fd):
+        st = os.fstat(fd)
+        calls.append(("fsync-dir" if stat.S_ISDIR(st.st_mode) else "fsync-file", st.st_ino))
+        return real_fsync(fd)
+
+    def link(src, dst, *a, **k):
+        calls.append(("link", os.stat(src).st_ino))
+        return real_link(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "link", link)
+    target = tmp_path / "rec"
+    JsonFileRecordSink._atomic_create(target, b"x", what="x")
+    ino = target.stat().st_ino
+    assert calls == [("fsync-file", ino), ("link", ino), ("fsync-dir", tmp_path.stat().st_ino)]

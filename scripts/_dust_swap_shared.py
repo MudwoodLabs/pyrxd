@@ -512,12 +512,19 @@ def two_host_record_sink(local_out: Any, hashlock: bytes) -> JsonFileRecordSink:
 
 
 def _state_of_another_swaps_record(path: Path) -> str | None:
-    """The ``state`` in the record at *path*; ``None`` when there is no record there (it is gone, or it
-    is the marker a move leaves at the old path)."""
+    """The ``state`` in the record at *path*; ``None`` when there is no record there: it is gone, or it
+    is the marker at the old path. A marker that says a swap's record moved to a file that is missing
+    refuses (``ValidationError``): that swap had a record, and its state is not known."""
+    value = None
     with contextlib.suppress(OSError, ValueError):
         value = json.loads(path.read_bytes())
-        if isinstance(value, list) and value and value[0] == MOVED_RECORD_MARKER:
-            return None
+    if isinstance(value, list) and value and value[0] == MOVED_RECORD_MARKER:
+        moved = value[1].get("hashlock") if len(value) > 1 and isinstance(value[1], dict) else None
+        if moved is not None:
+            target = path.with_name(path.name.removesuffix(".swaprec.json") + f".{moved}.swaprec.json")
+            if not target.exists():
+                raise ValidationError(f"it says a record moved to {target.name}, and there is no file there")
+        return None
     raw = JsonFileRecordSink(path).load()
     return None if raw is None else str(raw.get("state"))
 
