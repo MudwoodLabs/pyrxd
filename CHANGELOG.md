@@ -14,8 +14,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **`pyrxd verify` and `pyrxd setup` no longer fail because the first configured ElectrumX server is
-  unreachable.** With the shipped mainnet list, a certificate problem on the first server made
+- **When an ElectrumX server cannot be reached, `pyrxd verify` now asks another configured URL of the
+  same operator, and `pyrxd setup` asks the other configured endpoints.** With the shipped mainnet
+  list, a certificate problem on the first server made
   `verify` exit 2 ("could not establish which block the mark is in") and `setup` report ElectrumX
   "NOT reachable", although the other servers answered. `verify` reads that are labelled with the
   server that answered were pinned to one URL, and `setup` probed only the first. Now, when no
