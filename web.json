@@ -266,10 +266,19 @@
       "/pyrxd/versioning-and-deprecation-policy.html": 1
     },
     "2026-12-24": {
+      "/inspect": 1,
       "/pyrxd/how-to/create-a-token-collection.html": 1,
       "/pyrxd/how-to/mutation-testing.html": 1,
+      "/pyrxd/runbooks/incident-response.html": 1,
       "/pyrxd/security-audit-scope.html": 1,
-      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1
+      "/pyrxd/solutions/design-decisions/griefing-is-a-liveness-residual-not-a-bond.html": 1,
+      "/pyrxd/solutions/design-decisions/royalties-are-advisory-not-consensus-enforced.html": 1,
+      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
+      "/verify": 1
+    },
+    "2026-12-25": {
+      "/pyrxd/how-to/build-a-cross-chain-swap.html": 1,
+      "/pyrxd/how-to/verify-an-spv-proof.html": 1
     }
   },
   "visits": {
@@ -539,10 +548,19 @@
       "/pyrxd/versioning-and-deprecation-policy.html": 1
     },
     "2026-12-24": {
+      "/inspect": 1,
       "/pyrxd/how-to/create-a-token-collection.html": 1,
       "/pyrxd/how-to/mutation-testing.html": 1,
+      "/pyrxd/runbooks/incident-response.html": 1,
       "/pyrxd/security-audit-scope.html": 1,
-      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1
+      "/pyrxd/solutions/design-decisions/griefing-is-a-liveness-residual-not-a-bond.html": 1,
+      "/pyrxd/solutions/design-decisions/royalties-are-advisory-not-consensus-enforced.html": 1,
+      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
+      "/verify": 1
+    },
+    "2026-12-25": {
+      "/pyrxd/how-to/build-a-cross-chain-swap.html": 1,
+      "/pyrxd/how-to/verify-an-spv-proof.html": 1
     }
   }
 }
