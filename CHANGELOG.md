@@ -23,7 +23,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the proof, it raises a retryable `NetworkError` (it can also do so where they could not: the safe
   side). A Bitcoin Core reader cannot find a mined spender of an input created more than 2,016 blocks
   ago. It cannot see BTC sent to the HTLC by a transaction
-  with other inputs.
+  with other inputs. Ending the record is final: a reorg deeper than the burial that revives the
+  funding leaves BTC in the HTLC under an `aborted` record the tower no longer watches.
 
 ### Fixed
 

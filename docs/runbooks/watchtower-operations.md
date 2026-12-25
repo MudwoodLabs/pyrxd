@@ -564,7 +564,10 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
     Bitcoin Core reader searches at most 2,016 blocks for a mined spender, from the block that created
     the input to its tip, so on a funding input created longer ago than that it fails, and where its
     answer is needed for the quorum the retry never clears: prove the conflict on Esplora sources
-    instead;
+    instead. Ending the record is final: a reorg deeper than the burial that undoes the double-spend
+    lets the funding confirm after all, and then BTC sits in the HTLC under an `aborted` record that
+    the tower no longer watches (seen on regtest, `TestUnrecordedBtcFundRegtest`). The burial depth is
+    the only guard, so raise `btc_claim_reorg_depth` for the value at risk;
   - if a source reports the fund mined but no quorum depth was read, the page says so: check its
     depth on sources you trust before choosing between the two steps here. This variant shares the
     `unrecorded_fund_too_late` situation, so an ACK of either covers the other;
