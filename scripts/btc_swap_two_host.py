@@ -833,7 +833,7 @@ async def maker_phase_envelope(args) -> None:
         btc_claim_xonly=claim_xonly,
         btc_refund_xonly=taker_btc_refund_xonly,
     )
-    _record_sink(args.local_out, h)  # refuse a --local-out lock-claim would refuse, before anything is funded
+    _refuse_by_persisted_state(args, terms, phase="envelope")  # a --local-out whose records lock-claim refuses
     _persist_local_secret(
         args,
         {

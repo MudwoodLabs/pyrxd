@@ -832,7 +832,7 @@ async def maker_phase_envelope(args: argparse.Namespace) -> None:
         taker_pkh=taker_pkh,
         maker_pkh=maker_pkh,
     )
-    _record_sink(args.local_out, h)  # refuse a --local-out lock-claim would refuse, before anything is funded
+    _refuse_by_persisted_state(args, terms, phase="envelope")  # a --local-out whose records lock-claim refuses
     # Persist the maker's PRIVATE state locally (mode 600) — incl. p. NEVER exchanged.
     _persist_local_secret(
         args,

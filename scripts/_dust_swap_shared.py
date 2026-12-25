@@ -476,15 +476,17 @@ def _record_found_at(sink: Any) -> Any:
 #: States that end a swap for the check below. ASSET_REFUNDED_TAKER_ACTS ends the state machine but not
 #: the taker's work (their own leg may still be locked), so it is left out. The rest can still have
 #: something left to look at: COMPLETED is written when the claim is sent, and ABORTED may be an
-#: operator's abandon. A maker's successful swap ends at SECRET_REVEALED, so it never counts as finished.
+#: operator's abandon. A maker's record ends at SECRET_REVEALED (it claimed) or ASSET_REFUNDED_TAKER_ACTS
+#: (it refunded), so neither counts as finished.
 FINISHED_STATES = TERMINAL_STATES - {SwapState.ASSET_REFUNDED_TAKER_ACTS}
 
 
 class _TwoHostRecordSink(JsonFileRecordSink):
     """The record sink of :func:`two_host_record_sink`: it repeats that check before a write that would
-    start a new record, so of two phases started together for different hashlocks the later one stops at
-    its first write (before the BTC fund is broadcast). The check and the write are not one step: two
-    first writes at the same instant can both pass."""
+    start a new record at NEGOTIATED, which is how a fund records its intent before it broadcasts. So of
+    two funds started together for different hashlocks the later one stops at its first write. The check
+    and the write are not one step: two first writes at the same instant can both pass. A write at any
+    later state is never refused here: it may be the only record of something already sent."""
 
     def __init__(self, local_out: Any, hashlock: bytes) -> None:
         plain = swap_record_sink(local_out, hashlock)
@@ -492,9 +494,10 @@ class _TwoHostRecordSink(JsonFileRecordSink):
         self._local_out, self._hashlock = local_out, bytes(hashlock)
 
     async def __call__(self, record: Any) -> None:
-        other = _another_swap_unfinished(self, self._local_out, self._hashlock)
-        if other is not None:
-            raise ValidationError(other)
+        if getattr(record, "state", None) is SwapState.NEGOTIATED:
+            other = _another_swap_unfinished(self, self._local_out, self._hashlock)
+            if other is not None:
+                raise ValidationError(other)
         await super().__call__(record)
 
 
@@ -526,7 +529,11 @@ def _another_swap_unfinished(sink: JsonFileRecordSink, local_out: Any, hashlock:
         return None  # the phase reads this same sink and reports it in its own words
     base = Path(local_out).expanduser()
     name = re.compile(re.escape(base.name) + r"(\.[0-9a-f]{64})?\.swaprec\.json")
-    for path in sorted(p for p in base.parent.iterdir() if name.fullmatch(p.name) and p != sink.path):
+    try:
+        beside = sorted(p for p in base.parent.iterdir() if name.fullmatch(p.name) and p != sink.path)
+    except OSError as exc:
+        return f"the directory of {base} could not be listed ({exc}). Nothing was sent."
+    for path in beside:
         try:
             state = _state_of_another_swaps_record(path)
         except (ValidationError, NetworkError) as exc:
@@ -537,7 +544,9 @@ def _another_swap_unfinished(sink: JsonFileRecordSink, local_out: Any, hashlock:
                 f"{path} is the record of a different swap run from this --local-out that is not finished (state "
                 f"{state}). Nothing was sent. If you did not start a new swap, the exchange files were changed: "
                 "restore the envelope.json of the swap you are running. If you did, give the new swap its own "
-                "--local-out: copy the --local-out file to a new name and pass that from now on."
+                "--local-out. At --phase intro or envelope that is a file name not used before. For a swap already "
+                "past those, copy the --local-out file to a new name and use only that name for this swap: running "
+                "it again under the old name could fund it twice."
             )
     return None
 
