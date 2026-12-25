@@ -6,6 +6,29 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **The look-alike warning now says which kind of flag it is.** `pyrxd glyph inspect` used to give
+  every flagged name the same "characters that mimic Latin letters" reason, so an honest Cyrillic,
+  Greek, Hebrew or Arabic name ("москва", "σοφία", "שלום", "مرحبا") read as an accusation. A word in
+  one non-Latin alphabet with a letter that shows that alphabet now gets a softer reason, which
+  still says a look-alike is possible and to identify the token by its txid. Everything else keeps
+  the mimicry reason: a Latin letter anywhere in the field, mixed scripts within a word or a space-free stretch, styled or
+  reordered text, and a word with nothing that shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН"; also some
+  honest words such as "рука", "обʼєкт" (its apostrophe is a modifier letter that splits the word) and accented ones such as "Αθήνα", and honest text with a symbol
+  that folds to Latin, such as "№" or "™"). A description is read as prose: one word of one or two
+  letters that stands alone between spaces, such as "о" in "мир о любви", does not make it mimicry
+  when the words beside it show the same alphabet and carry no punctuation; a second such word does
+  ("мир о любви и с ней"), and so does punctuation beside it ("мир, о любви"). Some
+  spoofs get the softer reason too: one letter that TR39 does not reduce to plain Latin is
+  enough, so copies such as "РауҎаӏ" (PayPal), "Віпапсе" (Binance), "Тетһег" and "ьпь" do,
+  and a Cyrillic copy of any name that needs t, n, m, R or N always does. It is still a warning.
+  Honest names in capitals ("МОСКВА", "ΕΛΛΑΣ") mostly keep the mimicry reason, as before, so
+  most honest tickers see no change. What is flagged has not changed: `looks_confusable_with_latin` is untouched, and the new
+  `lookalike_reason` only picks the reason. Loosening the check itself was tried and dropped,
+  because each of four hostile reviews found spoofs a looser rule let through unwarned. Closes #727
+  (its WAVE half was already done: WAVE labels are `a-z`, `0-9` and `-` only).
+
 ### Changed (breaking)
 
 - **Python 3.10 is no longer supported.** `requires-python` is now `>=3.11,<4.0` (Python 3.10

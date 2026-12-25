@@ -1402,25 +1402,32 @@ def _classify_self_replicating(script: bytes, base: dict) -> dict:
 
 
 def _confusable_warnings(metadata) -> dict[str, str]:
-    """Fields whose text mimics Latin characters, per the TR39 skeleton check.
+    """Fields whose text may mimic Latin characters, per the TR39 skeleton check.
 
-    A name in a script with no Latin look-alike letters is not flagged: "トークン",
-    "中文" and "한국" pass. But ``looks_confusable_with_latin`` judges each character on
-    its own, so a whole word in Cyrillic, Greek, Hebrew or Arabic IS flagged ("москва",
-    "σοφία", "שלום", "مرحبا"), mimicry or not. A warning that fires on every legitimate
-    token in those scripts is the false positive that trains a reader to ignore the real
-    one, which this repo names as a hazard elsewhere; it is a known limit, not the intent.
+    Whether a field is flagged is ``looks_confusable_with_latin``'s call, unchanged. A
+    name in a script with no Latin look-alike letters is not flagged ("トークン", "中文",
+    "한국"). A whole word in Cyrillic, Greek, Hebrew or Arabic IS flagged ("москва",
+    "σοφία", "שלום", "مرحبا"), because the check judges each character on its own.
+
+    The reason says which kind of flag it is (``lookalike_reason``, issue #727): signs
+    of imitation (mixed scripts in a word, styled text, a word of Latin look-alikes)
+    get the mimicry reason; a word in one non-Latin alphabet gets a softer reason that
+    still tells the reader to identify the token by txid. Loosening the check itself
+    was tried and dropped: four hostile reviews each found new spoofs it let through.
 
     Returns ``{}`` when nothing is suspicious, so a caller can treat presence as
     the signal and absence as silence.
     """
-    from .confusables import looks_confusable_with_latin
+    from .confusables import lookalike_reason
 
     out: dict[str, str] = {}
     for field in ("name", "ticker", "description"):
         value = getattr(metadata, field, "") or ""
-        if value and looks_confusable_with_latin(value):
-            out[field] = "characters that mimic Latin letters (possible look-alike name)"
+        # The description is running text: a one-letter word such as "о" beside words
+        # that show their alphabet does not turn it into a mimicry warning.
+        reason = lookalike_reason(value, prose=field == "description") if value else None
+        if reason:
+            out[field] = reason
     return out
 
 

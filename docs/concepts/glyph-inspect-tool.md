@@ -920,10 +920,30 @@ code rather than assumed:
    a `*** WARNING ***` line ABOVE the field it applies to, and the
    browser page paints a warning band on the card.
 
-   It reports **mimicry, not foreignness**. A wholly non-Latin name
+   It is meant to report **mimicry, not foreignness**. A wholly non-Latin name
    like `トークン` or `中文` is not flagged — a warning that fires on
    every legitimate Japanese token is the false positive that trains a
    reader to ignore the real one.
+
+   A word in Cyrillic, Greek, Hebrew or Arabic is still flagged, because
+   the check judges each letter on its own and many of those letters have
+   Latin look-alikes. The warning says which kind of flag it is
+   (`lookalike_reason`): a word in one non-Latin alphabet with a letter
+   that shows that alphabet ("москва") gets a softer reason that still
+   says to identify the token by its txid, because some spoofs read that
+   way too: one letter TR39 does not reduce to plain Latin is enough, so
+   copies such as "РауҎаӏ" (PayPal) and "Віпапсе" (Binance) get it. Honest
+   names in capitals ("МОСКВА") mostly keep the mimicry reason. A Latin letter anywhere in the field, mixed scripts
+   within a word or a space-free stretch, styled or reordered text, and a word with nothing that
+   shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН", and some honest words such
+   as "рука", "обʼєкт" or "Αθήνα", or honest text with "№" or "™") are reported as
+   mimicry. The description is read as prose: one word of one or two
+   letters standing alone between spaces, such as "о" in "мир о любви",
+   does not make it mimicry when the words beside it show the same
+   alphabet and carry no punctuation; a second such word does, and so
+   does punctuation beside it ("мир, о любви"). Loosening the check so honest names are not
+   flagged at all was tried and dropped (#727): every looser rule let some
+   spoof through with no warning.
 
    This paragraph described the check as live while
    `looks_confusable_with_latin` had **no production caller** — a

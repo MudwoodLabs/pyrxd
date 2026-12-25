@@ -1895,6 +1895,10 @@ class TestTheHomoglyphBannerReflectsTheReasonItWasGiven:
         assert "contains characters that visually mimic Latin letters" not in text
         assert "non-Latin script" in text
         assert "not by itself evidence of a spoof" in text
+        # The softer TR39 reason (#727) must not be left to match the sentence above:
+        # the banner names it and calls it a caution.
+        assert "A reason naming a word written in another alphabet" in text
+        assert "treat it as a caution" in text
 
     def test_the_banner_quotes_the_field_and_the_reason(self, tx_rendered):
         """Whatever the set of reasons becomes — a TR39 skeleton check lands in
