@@ -26,8 +26,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--keys-out` path rather than per swap, so two swaps run from one `--keys-out` shared a file: the
   second was refused (#659) or, before that, overwrote the first. The record is now
   `<--keys-out>.<H>.swaprec.json`, keyed by the hashlock `H` in hex, through the new
-  `pyrxd.gravity.record_sink.swap_record_sink`. `pyrxd swap build-eth-refund` looks there by
-  default.
+  `pyrxd.gravity.record_sink.swap_record_sink`. `pyrxd swap build-eth-refund` looks there by default.
 
   A record an older pyrxd saved at the old path is still read, for its own swap only. An old-path
   record of a different swap is parsed for its hashlock and otherwise left alone: never written or
@@ -37,49 +36,52 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   kept as `<--keys-out>.swaprec.json.migrated-<H>` (`-2`, `-3` and so on if that name is taken), and
   the old file is replaced by a marker, a JSON list naming the new file. A record written to the old
   file before that replacement re-reads it refuses the move; one written in the moment between the
-  re-read and the replacement is lost, which is why two pyrxd versions must not run one swap at once. A swap with nothing at
-  the old path leaves the marker there on its first write. If both files hold a record for one swap and they differ, every read and write refuses and
-  names both rather than pick one; a marker that names a swap whose new file is missing refuses too.
+  re-read and the replacement is lost, which is why two pyrxd versions must not run one swap at once. A
+  swap with nothing at the old path leaves the marker there on its first write. If both files hold a
+  record for one swap and they differ, every read and write refuses and names both rather than pick
+  one; a marker that names a swap whose new file is missing refuses too.
 
   **The two-host runners refuse a changed hashlock.** They take `H` from `envelope.json`, which the
   counterparty writes. If this host has no record for that `H` while the same `--local-out` holds the
-  record of another swap that is not finished (or one that cannot be read or is missing where the marker says it is), every phase that reads the
-  record refuses and sends nothing, as 0.30 did. A maker's swap counts as not finished even once
-  it has claimed or refunded (its record ends at `secret_revealed` or `asset_refunded_taker_acts`), so give each two-host swap its own `--local-out`; the maker's
-  `--phase envelope` makes the same check before it publishes.
+  record of another swap that is not finished (or one that cannot be read or is missing where the
+  marker says it is), every phase that reads the record refuses and sends nothing, as 0.30 did. A
+  maker's swap counts as not finished even once it has claimed or refunded (its record ends at
+  `secret_revealed` or `asset_refunded_taker_acts`), so give each two-host swap its own `--local-out`;
+  the maker's `--phase envelope` makes the same check before it publishes.
 
   **pyrxd 0.30 and earlier read only the old path.** Where the old path holds the marker, the record
   sinks of pyrxd 0.24 to 0.30 refuse to load it or write over it ("is a list, not an object") rather
   than read "no record". Where it holds another swap's record, no marker is left: 0.30 refuses this
-  swap only while that record stays there, so do not move it aside while a swap from that
-  `--keys-out` is unfinished. 0.23 and earlier write without
-  reading first and would overwrite it. That refusal protects a runner only where it reads the record
-  before acting. From 0.27 on every runner reads it before funding the counter leg, but a fresh run
-  may already have locked the asset by then (it then waits for its `t_rxd` refund); before 0.27 only
-  `eth_swap_run.py --resume` reads it first. To run a swap on 0.30 again, the old path must be absent or hold the marker: copy the swap's
-  current `<--keys-out>.<H>.swaprec.json` to `<--keys-out>.swaprec.json` (the record format is
-  unchanged) and move the `<H>` file aside. Never restore the `.migrated-<H>` copy instead: it
-  predates everything this version recorded. If the old path holds another swap's record, a swap
-  from that `--keys-out` cannot be taken back to 0.30 by copying files; finish it on this version.
-  An abandon note written after such a rollback is carried back by the next write only if no note
-  already exists beside the `<H>` record.
+  swap only while that record stays there, so do not move it aside while a swap from that `--keys-out`
+  is unfinished. 0.23 and earlier write without reading first and would overwrite it. That refusal
+  protects a runner only where it reads the record before acting. From 0.27 on every runner reads it
+  before funding the counter leg, but a fresh run may already have locked the asset by then (it then
+  waits for its `t_rxd` refund); before 0.27 only `eth_swap_run.py --resume` reads it first. To run a
+  swap on 0.30 again, the old path must be absent or hold the marker: copy the swap's current
+  `<--keys-out>.<H>.swaprec.json` to `<--keys-out>.swaprec.json` (the record format is unchanged) and
+  move the `<H>` file aside. Never restore the `.migrated-<H>` copy instead: it predates everything
+  this version recorded. If the old path holds another swap's record, a swap from that `--keys-out`
+  cannot be taken back to 0.30 by copying files; finish it on this version. An abandon note written
+  after such a rollback is carried back by the next write only if no note already exists beside the
+  `<H>` record.
 
   An old-path file that cannot be read, or whose hashlock is not 32 bytes of hex, refuses every read
-  and write of every swap run from that `--keys-out` until it is inspected, because whose record it
-  is cannot be told. On a filesystem without hard links the exclusive copies are written in place
-  with `O_EXCL`: a write that fails before its whole payload is in removes its file, but a crash
-  mid-copy can leave it torn, and a reader during the write finds it empty or partial and refuses it
-  (a second read then succeeds). A torn record copy or marker is refused by every read until it is
-  inspected (a torn marker blocks every swap from that `--keys-out`); a torn abandon note or kept
-  copy is not detected. A watchtower whose `--records-dir`
-  is the runner's own directory keys a swap by its file name, so it sees a moved swap under a new id
-  (and no longer finds that swap's `.refund.json` and `.claim.json` sidecars under the old id), and it
-  pages for the marker as an unreadable record; the documented layout (a separate records directory)
-  is not affected. The fund lock (`FileFundLock`)
-  is unchanged and still keyed by `--keys-out`.
+  and write of every swap run from that `--keys-out` until it is inspected, because whose record it is
+  cannot be told. On a filesystem without hard links the exclusive copies are written in place with
+  `O_EXCL`: a write that fails before its whole payload is in removes its file, but a crash mid-copy
+  can leave it torn, and a reader during the write finds it empty or partial and refuses it (a second
+  read then succeeds). A torn record copy or marker is refused by every read until it is inspected (a
+  torn marker blocks every swap from that `--keys-out`); a torn abandon note or kept copy is not
+  detected. A watchtower whose `--records-dir` is the runner's own directory keys a swap by its file
+  name, so it sees a moved swap under a new id (and no longer finds that swap's `.refund.json` and
+  `.claim.json` sidecars under the old id), and it pages for the marker as an unreadable record; the
+  documented layout (a separate records directory) is not affected. The fund lock (`FileFundLock`) is
+  unchanged and still keyed by `--keys-out`.
 
   The longer names need room: a `--keys-out` or `--local-out` file name of more than 164 bytes (on a
   filesystem that allows 255) is refused when the record is first opened.
+- The `eth` extra now requires `urllib3>=2.8.1` (was `>=2.8.0`), the urllib3 security release for
+  GHSA-rhw4-jf8v-p749, GHSA-8qhf-47q9-4g2j, GHSA-3964-798m-7ccq and GHSA-c576-wqhc-7pm8.
 
 ### Fixed
 
