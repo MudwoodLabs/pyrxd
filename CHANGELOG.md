@@ -69,7 +69,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is not affected. The fund lock (`FileFundLock`)
   is unchanged and still keyed by `--keys-out`.
 
-  The longer names need room: a `--keys-out` or `--local-out` file name of more than 162 bytes (on a
+  The longer names need room: a `--keys-out` or `--local-out` file name of more than 164 bytes (on a
   filesystem that allows 255) is refused when the record is first opened.
 
 ## [0.30.0] — 2026-12-23
