@@ -338,6 +338,32 @@ def test_an_empty_key_env_names_the_refund_key(swap, monkeypatch) -> None:
     assert "set but empty; set the refund key" in res.output and "webhook" not in res.output
 
 
+def _old_path(swap) -> Path:
+    """Where pyrxd 0.30 and earlier kept the record."""
+    return Path(str(swap["keys"]) + ".swaprec.json")
+
+
+def test_a_refusal_names_the_old_file_when_the_record_is_only_there(swap) -> None:
+    """The command builds its sink from the recovery file's own H, so it cannot produce this mismatch;
+    the function takes the two separately."""
+    other = os.urandom(32)
+    _old_path(swap).write_text(json.dumps(eth_record(_locator(hashlock="0x" + other.hex())).to_dict()))
+    sink = swap_record_sink(swap["keys"], other)
+    with pytest.raises(ValidationError, match="for another swap") as raised:
+        mod.load_eth_locator(sink, _facts(swap))
+    assert str(_old_path(swap)) in str(raised.value) and str(sink.path) not in str(raised.value)
+
+
+def test_the_command_names_the_old_file_it_could_not_decode(swap, monkeypatch) -> None:
+    monkeypatch.setenv(mod.KEY_ENV, os.urandom(32).hex())
+    _old_path(swap).write_text(json.dumps({"terms": {"hashlock": H.hex()}}))
+    res = _cmd(swap)
+    assert res.exit_code == 1, res.output
+    flat = "".join(res.output.split())
+    assert "couldnotbedecoded" in flat
+    assert str(_old_path(swap)) in flat and str(swap_record_sink(swap["keys"], H).path) not in flat
+
+
 # ── the command's own gates ─────────────────────────────────────────────────────────────────────
 
 

@@ -15,17 +15,21 @@ old record as the prior (a reveal recorded there is not rewound).
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import dataclasses
 import errno
+import hashlib
 import json
 import os
 import stat
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
+from pyrxd.btc_wallet.keys import generate_keypair
 from pyrxd.gravity.record_sink import MOVED_RECORD_MARKER, JsonFileRecordSink, swap_record_path, swap_record_sink
 from pyrxd.gravity.swap_state import SwapRecord, SwapState
 from pyrxd.security.errors import NetworkError, ValidationError
@@ -815,3 +819,300 @@ def test_a_create_fsyncs_the_file_before_linking_it_and_the_directory_after(tmp_
     JsonFileRecordSink._atomic_create(target, b"x", what="x")
     ino = target.stat().st_ino
     assert calls == [("fsync-file", ino), ("link", ino), ("fsync-dir", tmp_path.stat().st_ino)]
+
+
+# ── the guard's own path handling ───────────────────────────────────────────────────────────────
+
+
+def test_the_guard_follows_a_home_relative_local_out(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    local_out = Path("~/local.json")
+    assert _guard(local_out, H_A).path == swap_record_path(tmp_path / "local.json", H_A)
+    _put(tmp_path / "local.json", _bare(H_A, SwapState.BTC_LOCKED))
+    with pytest.raises(SystemExit, match="different swap"):
+        _guard(local_out, H_B)
+
+
+def test_a_local_out_name_with_regex_characters_still_sees_its_sibling(tmp_path: Path) -> None:
+    beside = tmp_path / "a+b(1).json"
+    _put(beside, _bare(H_A, SwapState.BTC_LOCKED))
+    with pytest.raises(SystemExit, match="different swap"):
+        _guard(beside, H_B)
+
+
+def test_of_two_sinks_built_before_either_writes_the_second_write_is_refused(tmp_path: Path) -> None:
+    beside = tmp_path / "local.json"
+    first, second = _guard(beside, H_A), _guard(beside, H_B)
+    asyncio.run(first(_bare(H_A)))
+    with pytest.raises(ValidationError, match="different swap"):
+        asyncio.run(second(_bare(H_B)))
+    assert not swap_record_path(beside, H_B).exists()
+    assert first.load_record().terms.hashlock == H_A
+
+
+def test_a_guarded_sink_writes_its_swap_repeatedly_and_beside_a_finished_one(tmp_path: Path) -> None:
+    beside = tmp_path / "local.json"
+    first = _guard(beside, H_A)
+    for state in (SwapState.NEGOTIATED, SwapState.BTC_LOCKED, SwapState.COMPLETED):
+        asyncio.run(first(_bare(H_A, state)))
+        assert first.load_record().state is state
+    second = _guard(beside, H_B)
+    asyncio.run(second(_bare(H_B)))
+    assert second.load_record().terms.hashlock == H_B
+
+
+# ── the maker checks before it publishes ────────────────────────────────────────────────────────
+
+
+def _envelope_run(script: str, tmp_path: Path):
+    """``--phase envelope`` for a fresh maker: the taker's intro in the exchange dir, nothing else."""
+    from tests import test_two_host_recovery_phases as R
+
+    mod = R._load(script)
+    eth = script == "eth_swap_two_host"
+    args, _terms, io_dir = (R._eth_scenario if eth else R._btc_scenario)(
+        mod, tmp_path, role="maker", with_funding=False
+    )
+    (io_dir / "envelope.json").unlink()
+    intro = {"taker_pkh_hex": "11" * 20}
+    if eth:
+        intro["eth_taker_refund_addr"] = "0x" + "22" * 20
+        args.eth_timeout_s, args.rxd_photons, args.eth_amount_wei = 14_400, 100_000, 10**14
+        args.eth_maker_addr, args.eth_key_hex = "0x" + "11" * 20, os.urandom(32).hex()
+        args.t_rxd_blocks = 120
+    else:
+        kp = generate_keypair("bcrt")
+        intro["taker_btc_refund_xonly_hex"] = mod._xonly_of(kp._privkey.unsafe_raw_bytes()).hex()
+    (io_dir / "taker_intro.json").write_text(json.dumps(intro))
+    out = tmp_path / "out"
+    out.mkdir()
+    args.phase, args.local_out = "envelope", str(out / "maker.json")
+    return mod, args, io_dir, out
+
+
+_SCRIPTS_TWO_HOST = ["btc_swap_two_host", "eth_swap_two_host"]
+
+
+@pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
+def test_an_honest_envelope_writes_the_local_secret_and_the_envelope(tmp_path: Path, script: str) -> None:
+    mod, args, io_dir, _out = _envelope_run(script, tmp_path)
+    asyncio.run(mod.maker_phase_envelope(args))
+    assert Path(args.local_out).exists() and (io_dir / "envelope.json").exists()
+
+
+@pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
+def test_envelope_beside_another_unfinished_swap_writes_nothing(tmp_path: Path, script: str) -> None:
+    mod, args, io_dir, _out = _envelope_run(script, tmp_path)
+    _put(Path(args.local_out), _bare(H_A, SwapState.BTC_LOCKED))
+    with pytest.raises(SystemExit, match="different swap"):
+        asyncio.run(mod.maker_phase_envelope(args))
+    assert not Path(args.local_out).exists() and not (io_dir / "envelope.json").exists()
+
+
+@pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
+def test_envelope_with_a_local_out_one_byte_too_long_writes_nothing(tmp_path: Path, script: str) -> None:
+    mod, args, io_dir, out = _envelope_run(script, tmp_path)
+    args.local_out = str(out / ("k" * (_longest_keys_out_name(out) + 1)))
+    with pytest.raises(SystemExit, match="1 bytes shorter"):
+        asyncio.run(mod.maker_phase_envelope(args))
+    assert not Path(args.local_out).exists() and not (io_dir / "envelope.json").exists()
+
+
+# ── every message names the file the record is in ───────────────────────────────────────────────
+
+
+def _names_the_old_file_only(message: str, beside: Path, hashlock: bytes) -> None:
+    assert str(_legacy(beside)) in message
+    assert str(swap_record_path(beside, hashlock)) not in message
+
+
+def test_a_decode_error_names_the_old_file(tmp_path: Path) -> None:
+    beside = tmp_path / "run.json"
+    _legacy(beside).write_text(json.dumps({"terms": {"hashlock": H_A.hex()}}))
+    with pytest.raises(ValidationError, match="could not be decoded") as raised:
+        swap_record_sink(beside, H_A).load_record()
+    _names_the_old_file_only(str(raised.value), beside, H_A)
+
+
+def test_a_merge_refusal_names_the_old_file(tmp_path: Path) -> None:
+    from tests.test_two_host_recovery_phases import _load
+
+    beside = tmp_path / "run.json"
+    persisted = _bare(H_A, SwapState.BTC_LOCKED)
+    _write_legacy(beside, persisted)
+    rebuilt = dataclasses.replace(persisted, terms=dataclasses.replace(persisted.terms, radiant_amount=777))
+    with pytest.raises(SystemExit, match="disagree on") as raised:
+        _load("_dust_swap_shared").merge_with_persisted_record(
+            swap_record_sink(beside, H_A), rebuilt, source="the rebuild", role="taker", phase="claim"
+        )
+    _names_the_old_file_only(str(raised.value), beside, H_A)
+
+
+def test_the_eth_takers_interrupted_fund_refusal_names_the_old_file(tmp_path: Path, monkeypatch) -> None:
+    from tests import test_two_host_recovery_phases as R
+
+    mod = R._load("eth_swap_two_host")
+    args, terms, _io = R._eth_scenario(mod, tmp_path, role="taker", with_funding=False)
+    beside = Path(args.local_out)
+    _write_legacy(
+        beside,
+        SwapRecord(
+            state=SwapState.NEGOTIATED,
+            terms=terms,
+            pending_counter_contract="0x" + "98" * 20,
+            pending_counter_deploy_tx="0x" + "97" * 32,
+            pending_push_nonce=3,
+        ),
+    )
+    R._wire_eth(mod, monkeypatch)
+    with pytest.raises(SystemExit, match="interrupted fund") as raised:
+        asyncio.run(mod.taker_phase_fund(R._with_fee(args)))
+    _names_the_old_file_only(str(raised.value.code), beside, terms.hashlock)
+
+
+@pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
+def test_a_maker_abort_refused_for_a_counter_leg_names_the_old_file(tmp_path: Path, monkeypatch, script: str) -> None:
+    from tests import test_two_host_recovery_phases as R
+
+    mod = R._load(script)
+    eth = script == "eth_swap_two_host"
+    args, terms, io_dir = (R._eth_scenario if eth else R._btc_scenario)(mod, tmp_path, role="maker", with_funding=True)
+    beside = Path(args.local_out)
+    _write_legacy(
+        beside, R._seeded_record(terms, io_dir, eth=eth, state=SwapState.BTC_LOCKED, pending=False, maker=True)
+    )
+    (io_dir / "taker_funding.json").unlink()
+    (R._wire_eth if eth else R._wire_btc)(mod, monkeypatch)
+    with pytest.raises(SystemExit, match="holds a funded counter leg") as raised:
+        asyncio.run(mod._DISPATCH[("maker", "abort")](R._with_fee(args)))
+    _names_the_old_file_only(str(raised.value.code), beside, terms.hashlock)
+
+
+# ── found_at itself ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_found_at_names_a_corrupt_old_file_even_when_the_new_one_is_there(tmp_path: Path) -> None:
+    beside = tmp_path / "run.json"
+    asyncio.run(JsonFileRecordSink(swap_record_path(beside, H_A))(_rec(H_A)))
+    _legacy(beside).write_bytes(b"{torn")
+    assert swap_record_sink(beside, H_A).found_at == _legacy(beside)
+
+
+@pytest.mark.parametrize("error", [PermissionError(errno.EACCES, "denied"), OSError(errno.EIO, "io")], ids=type)
+def test_found_at_returns_a_path_when_the_filesystem_errors(tmp_path: Path, monkeypatch, error: OSError) -> None:
+    beside = tmp_path / "run.json"
+    _write_legacy(beside, _rec(H_A))
+    sink = swap_record_sink(beside, H_A)
+    real_exists = Path.exists
+    asked: list[Path] = []
+
+    def exists(self, *a, **k):
+        if self == sink.path:
+            asked.append(self)
+            raise error
+        return real_exists(self, *a, **k)
+
+    monkeypatch.setattr(Path, "exists", exists)
+    assert sink.found_at in (sink.path, sink.legacy_path)
+    assert asked, "the injected error never happened"
+
+
+# ── a filesystem that states no name limit, or cannot be asked ──────────────────────────────────
+
+
+def test_a_filesystem_stating_no_name_limit_is_accepted(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(os, "pathconf", lambda *a: -1)
+    assert swap_record_sink(tmp_path / "run.json", H_A).path == swap_record_path(tmp_path / "run.json", H_A)
+
+
+def test_a_pathconf_that_fails_falls_back_to_255_bytes(tmp_path: Path, monkeypatch) -> None:
+    probe = swap_record_sink(tmp_path / "p", H_A)
+    overhead = max(len(probe.abort_note_path.name), len(probe._kept_copy_path(999).name)) - 1
+
+    def fails(*a):
+        raise OSError(errno.EINVAL, "no pathconf here")
+
+    monkeypatch.setattr(os, "pathconf", fails)
+    swap_record_sink(tmp_path / ("k" * (255 - overhead)), H_A)
+    with pytest.raises(ValidationError, match="allows 255"):
+        swap_record_sink(tmp_path / ("k" * (255 - overhead + 1)), H_A)
+
+
+# ── the two-host scripts build their sinks in one place ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
+def test_no_two_host_script_builds_a_record_sink_around_the_guard(script: str) -> None:
+    """A sink built directly would skip the other-unfinished-swap check."""
+    source = Path(__file__).resolve().parent.parent / "scripts" / f"{script}.py"
+    tree = ast.parse(source.read_text())
+    names = [
+        getattr(n, "id", getattr(n, "attr", None)) for n in ast.walk(tree) if isinstance(n, (ast.Name, ast.Attribute))
+    ]
+    assert not {"swap_record_sink", "JsonFileRecordSink"} & set(names)
+    assert names.count("_record_sink") >= 5, "the scan found too few _record_sink uses to mean anything"
+    assert "two_host_record_sink" in names
+
+
+# ── the ETH taker's fund against a changed envelope ─────────────────────────────────────────────
+
+
+def _changed_envelope_fund(tmp_path: Path, monkeypatch, *, first_state: SwapState):
+    """The ETH taker's ``--phase fund`` with a record for the first H and an envelope naming another."""
+    from tests import test_two_host_recovery_phases as R
+
+    mod = R._load("eth_swap_two_host")
+    args, terms, io_dir = R._eth_scenario(mod, tmp_path, role="taker", with_funding=False)
+    _put(Path(args.local_out), SwapRecord(state=first_state, terms=terms))
+    env = json.loads((io_dir / "envelope.json").read_text())
+    local = json.loads(Path(args.local_out).read_text())
+    other, cov = mod._terms_from_public(
+        hashlock=hashlib.sha256(os.urandom(32)).digest(),
+        rxd_photons=100_000,
+        eth_amount_wei=10**14,
+        t_rxd_blocks=120,
+        margin_blocks=36,
+        eth_timeout_unix_s=int(time.time()) + 14_400,
+        taker_pkh=bytes.fromhex(local["taker_pkh_hex"]),
+        maker_pkh=bytes.fromhex(local["maker_pkh_hex"]),
+    )
+    env["terms"], env["covenant_spk_hex"] = other.to_dict(), cov.funded_spk.hex()
+    (io_dir / "envelope.json").write_text(json.dumps(env))
+    built = R._wire_eth(mod, monkeypatch)
+    funded: list[bytes] = []
+
+    async def _verified(self, terms, *, now_unix_s):
+        return ("ab" * 32 + ":0", terms.radiant_amount, 6)
+
+    async def _fund(self, terms, *, now_unix_s=None):
+        from pyrxd.eth_wallet.locator import EthHtlcLocator
+
+        funded.append(terms.hashlock)
+        locator = EthHtlcLocator(
+            chain_id=31337,
+            contract_address="0x" + "33" * 20,
+            deploy_tx_hash="0x" + "44" * 32,
+            hashlock="0x" + terms.hashlock.hex(),
+            claimant="0x" + "11" * 20,
+            refundee="0x" + "22" * 20,
+            timeout=int(terms.eth_timeout_unix_s),
+            amount_wei=10**14,
+        )
+        return self.record.with_counter_lock(locator).with_state(SwapState.BTC_LOCKED)
+
+    monkeypatch.setattr(mod.SwapCoordinator, "taker_verify_asset_funding", _verified)
+    monkeypatch.setattr(mod.SwapCoordinator, "taker_funds_btc", _fund)
+    return mod, R._with_fee(args), other, built, funded
+
+
+def test_an_eth_taker_fund_with_a_changed_envelope_refuses_and_never_deploys(tmp_path: Path, monkeypatch) -> None:
+    mod, args, _other, built, funded = _changed_envelope_fund(tmp_path, monkeypatch, first_state=SwapState.BTC_LOCKED)
+    with pytest.raises(SystemExit, match="different swap"):
+        asyncio.run(mod.taker_phase_fund(args))
+    assert funded == [] and built == {}
+
+
+def test_an_eth_taker_funds_the_next_swap_after_a_finished_one(tmp_path: Path, monkeypatch) -> None:
+    mod, args, other, _built, funded = _changed_envelope_fund(tmp_path, monkeypatch, first_state=SwapState.COMPLETED)
+    asyncio.run(mod.taker_phase_fund(args))
+    assert funded == [other.hashlock]
