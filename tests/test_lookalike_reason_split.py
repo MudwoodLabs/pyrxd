@@ -235,6 +235,37 @@ def test_every_spoof_the_reviews_found_still_gets_a_warning(name: str) -> None:
     assert lookalike_reason(name) in (MIMICRY_REASON, ALPHABET_REASON)
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "\u0420\u0430\u0443\u048e\u0430\u04cf",  # РауҎаӏ (PayPal)
+        "\u0412\u0456\u043f\u0430\u043f\u0441\u0435",  # Віпапсе (Binance)
+        "\u0422\u0435\u0442\u04bb\u0435\u0433",  # Тетһег (Tether)
+        "\u044c\u043f\u044c",
+    ],
+    ids=ascii,
+)
+def test_documented_spoofs_that_get_the_softer_reason(name: str) -> None:
+    """The trade-off the CHANGELOG states, pinned so a change to it is deliberate:
+    one letter TR39 does not reduce to plain Latin makes these copies softer."""
+    assert lookalike_reason(name) == ALPHABET_REASON
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "\u0440\u0443\u043a\u0430",  # рука
+        "\u041c\u041e\u0421\u041a\u0412\u0410",  # МОСКВА
+        "\u0395\u039b\u039b\u0391\u03a3",  # ΕΛΛΑΣ
+    ],
+    ids=ascii,
+)
+def test_documented_honest_names_that_keep_the_mimicry_reason(name: str) -> None:
+    """The other side of the trade-off, as the CHANGELOG states it: nothing in these
+    shows the alphabet, so they read like look-alikes."""
+    assert lookalike_reason(name) == MIMICRY_REASON
+
+
 def test_the_alphabet_reason_is_still_a_caution() -> None:
     """Some spoofs land on the softer reason ("ьпь"), so it must not read as an
     all-clear: it names the look-alike possibility and says to use the txid."""

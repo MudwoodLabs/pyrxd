@@ -742,10 +742,11 @@ function renderFetchedTxCard(payload) {
     // fires on every non-Latin name is the false positive that teaches a reader
     // to skip the real one.
     //
-    // Three reason strings reach this field today — "mixed scripts (possible
+    // Four reason strings reach this field today — "mixed scripts (possible
     // homoglyph)" and "non-Latin script (…)" from `_suspicious_reason`, and the
-    // TR39 skeleton check's "characters that mimic Latin letters (…)" — and
-    // they do not all mean the same thing. Rendering the reason keeps the
+    // TR39 skeleton check's "characters that mimic Latin letters (…)" and
+    // "letters shaped like Latin ones, in a word written in another alphabet
+    // (…)" (`lookalike_reason`, #727) — and they do not all mean the same thing. Rendering the reason keeps the
     // banner correct as that set changes, which a hardcoded sentence cannot.
     if (Object.keys(warnings).length > 0) {
       const reasons = Object.keys(warnings)
@@ -757,7 +758,10 @@ function renderFetchedTxCard(payload) {
         "⚠ The displayed text on this token was flagged — " + reasons + ". " +
         "A reason naming mixed scripts or mimicry means characters from " +
         "another alphabet may be imitating Latin ones (Cyrillic 'а' is not " +
-        "Latin 'a'). A reason naming a non-Latin script means only that the " +
+        "Latin 'a'). A reason naming a word written in another alphabet means " +
+        "the word reads like an honest name in that alphabet, but a look-alike " +
+        "copy of a Latin name can read the same way, so treat it as a caution. " +
+        "A reason naming a non-Latin script means only that the " +
         "text is not written in Latin at all, which is ordinary for a name in " +
         "Japanese, Chinese or Arabic and is not by itself evidence of a spoof. " +
         "Either way, the only reliable identifier for this token is the txid " +

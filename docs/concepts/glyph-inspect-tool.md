@@ -931,7 +931,9 @@ code rather than assumed:
    (`lookalike_reason`): a word in one non-Latin alphabet with a letter
    that shows that alphabet ("москва") gets a softer reason that still
    says to identify the token by its txid, because some spoofs read that
-   way too ("ьпь"). A Latin letter anywhere in the field, mixed scripts
+   way too: one letter TR39 does not reduce to plain Latin is enough, so
+   copies such as "РауҎаӏ" (PayPal) and "Віпапсе" (Binance) get it. Honest
+   names in capitals ("МОСКВА") mostly keep the mimicry reason. A Latin letter anywhere in the field, mixed scripts
    within a word or a space-free stretch, styled or reordered text, and a word with nothing that
    shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН", and some honest words such
    as "рука", "обʼєкт" or "Αθήνα", or honest text with "№" or "™") are reported as
