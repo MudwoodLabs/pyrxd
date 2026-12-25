@@ -1,4 +1,4 @@
-"""A transport failure and any other ``NetworkError`` share one reconcile-error page and one ACK.
+"""A transport failure and a plain ``NetworkError`` share one reconcile-error page and one ACK.
 
 A reconcile-error page is keyed by the error's class. ``TransportError`` subclasses ``NetworkError``,
 and the failures that now raise it (a timeout, a lost connection) used to raise plain
@@ -19,6 +19,10 @@ from tests.test_watch_eth_disposition_table import SWAP, _EthTower
 from tests.test_watch_eth_one_endpoint_cannot_lower_a_page import _ack_line, _Channel, _Clock
 
 
+class _SubTransport(TransportError):
+    """A subclass of the transport class: folded in too, so narrowing ``isinstance`` to an exact type check fails."""
+
+
 def _failing_with(w: _EthTower, exc: Exception) -> None:
     async def _raise():
         raise exc
@@ -26,13 +30,13 @@ def _failing_with(w: _EthTower, exc: Exception) -> None:
     w.rxd.tip_height = _raise
 
 
-@pytest.mark.parametrize("first_class", [TransportError, NetworkError])
+@pytest.mark.parametrize("first_class", [TransportError, NetworkError, _SubTransport])
 async def test_one_ack_covers_alternating_transport_and_network_errors(tmp_path, first_class):
     w = _EthTower(tmp_path)
     channel, clock = _Channel(), _Clock()  # the clock stands still: one repage period throughout
     alerter = DedupAlerter(channel=channel)
     rec = w.reconciler(alerter=alerter, clock=clock)
-    second_class = NetworkError if first_class is TransportError else TransportError
+    second_class = TransportError if first_class is NetworkError else NetworkError
 
     _failing_with(w, first_class("first fault"))
     (first,) = await rec.tick()
