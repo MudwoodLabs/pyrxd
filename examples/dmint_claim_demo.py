@@ -130,7 +130,7 @@ from pyrxd.transaction.transaction import Transaction
 
 DRY_RUN: bool = os.environ.get("DRY_RUN", "1") != "0"
 I_UNDERSTAND_THIS_IS_REAL: str = os.environ.get("I_UNDERSTAND_THIS_IS_REAL", "")
-ELECTRUMX_URL: str = os.environ.get("ELECTRUMX_URL", "wss://electrumx.radiant4people.com:50022/")
+ELECTRUMX_URL: str = os.environ.get("ELECTRUMX_URL", "wss://electrumx2.radiant4people.com:50022/")
 MINER_WIF: str = os.environ.get("MINER_WIF", "")
 CONTRACT_TXID: str = os.environ.get("CONTRACT_TXID", "")
 CONTRACT_VOUT: str = os.environ.get("CONTRACT_VOUT", "")
