@@ -832,7 +832,7 @@ async def maker_phase_envelope(args: argparse.Namespace) -> None:
         taker_pkh=taker_pkh,
         maker_pkh=maker_pkh,
     )
-    _refuse_by_persisted_state(args, terms, phase="envelope")  # a --local-out whose records lock-claim refuses
+    _record_sink(args.local_out, h, new_swap=True)  # refuse a --local-out whose records lock-claim refuses
     # Persist the maker's PRIVATE state locally (mode 600) — incl. p. NEVER exchanged.
     _persist_local_secret(
         args,
@@ -1724,9 +1724,9 @@ def _coordinator(args, *, terms, eth_leg, rxd_leg, keys_out, record=None, phase=
     )
 
 
-def _record_sink(keys_out, hashlock: bytes):
+def _record_sink(keys_out, hashlock: bytes, *, new_swap: bool = False):
     """This swap's record beside the run's local state, keyed by H (#504); see ``two_host_record_sink``."""
-    return two_host_record_sink(keys_out, hashlock)
+    return two_host_record_sink(keys_out, hashlock, new_swap=new_swap)
 
 
 def _refuse_by_persisted_state(args, terms, *, phase: str) -> None:

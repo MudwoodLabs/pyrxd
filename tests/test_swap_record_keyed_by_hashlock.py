@@ -1116,3 +1116,111 @@ def test_an_eth_taker_funds_the_next_swap_after_a_finished_one(tmp_path: Path, m
     mod, args, other, _built, funded = _changed_envelope_fund(tmp_path, monkeypatch, first_state=SwapState.COMPLETED)
     asyncio.run(mod.taker_phase_fund(args))
     assert funded == [other.hashlock]
+
+
+# ── an old-path file nobody can name a swap from ────────────────────────────────────────────────
+
+_UNNAMED_OLD_FILES = {
+    "empty": b"",
+    "torn": b'{"state": "btc_lo',
+    "no-hashlock": json.dumps({"state": "btc_locked", "terms": {}}).encode(),
+}
+
+
+@pytest.mark.parametrize("body", list(_UNNAMED_OLD_FILES.values()), ids=list(_UNNAMED_OLD_FILES))
+@pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
+def test_envelope_beside_an_unreadable_old_path_file_writes_nothing(tmp_path: Path, script: str, body: bytes) -> None:
+    mod, args, io_dir, _out = _envelope_run(script, tmp_path)
+    _legacy(Path(args.local_out)).write_bytes(body)
+    with pytest.raises(SystemExit, match="could not be read"):
+        asyncio.run(mod.maker_phase_envelope(args))
+    assert not Path(args.local_out).exists() and not (io_dir / "envelope.json").exists()
+    assert _legacy(Path(args.local_out)).read_bytes() == body
+
+
+# ── only a first write at NEGOTIATED is refused ─────────────────────────────────────────────────
+
+
+def _record_at(hashlock: bytes, state: SwapState) -> SwapRecord:
+    """A record as a swap at *state* would hold it: past NEGOTIATED it names the funded counter leg and
+    the covenant."""
+    from pyrxd.eth_wallet.locator import EthHtlcLocator
+
+    record = _bare(hashlock, state)
+    if state is SwapState.NEGOTIATED:
+        return record
+    locator = EthHtlcLocator(
+        chain_id=31337,
+        contract_address="0x" + "33" * 20,
+        deploy_tx_hash="0x" + "44" * 32,
+        hashlock="0x" + hashlock.hex(),
+        claimant="0x" + "11" * 20,
+        refundee="0x" + "22" * 20,
+        timeout=int(record.terms.eth_timeout_unix_s),
+        amount_wei=record.terms.btc_sats,
+    )
+    return record.with_counter_lock(locator).with_radiant_lock("cc" * 32 + ":0", "51")
+
+
+@pytest.mark.parametrize("state", list(SwapState), ids=lambda s: s.value)
+def test_a_first_write_is_refused_beside_a_new_unfinished_record_only_at_negotiated(
+    tmp_path: Path, state: SwapState
+) -> None:
+    beside = tmp_path / "local.json"
+    sink = _guard(beside, H_B)  # built while nothing else is there
+    _put(beside, _record_at(H_A, SwapState.BTC_LOCKED))
+    if state is SwapState.NEGOTIATED:
+        with pytest.raises(ValidationError, match="different swap"):
+            asyncio.run(sink(_record_at(H_B, state)))
+        assert not swap_record_path(beside, H_B).exists()
+    else:
+        asyncio.run(sink(_record_at(H_B, state)))
+        assert sink.load_record().state is state
+
+
+@pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
+def test_a_maker_refund_is_recorded_when_another_record_appears_during_the_send(
+    tmp_path: Path, monkeypatch, script: str
+) -> None:
+    """The record written after the covenant refund is this host's first for the swap, and the only
+    record of what was sent."""
+    from tests import test_two_host_recovery_phases as R
+
+    mod = R._load(script)
+    eth = script == "eth_swap_two_host"
+    args, terms, _io = (R._eth_scenario if eth else R._btc_scenario)(mod, tmp_path, role="maker", with_funding=True)
+    beside, sent = Path(args.local_out), []
+
+    class _SiblingAppears(R._FakeRadiantLeg):
+        async def refund_asset(self, record):
+            assert not swap_record_path(beside, terms.hashlock).exists(), "not a first write any more"
+            await swap_record_sink(beside, H_A)(_record_at(H_A, SwapState.BTC_LOCKED))
+            sent.append(await super().refund_asset(record))
+            return sent[-1]
+
+    monkeypatch.setattr(R, "_FakeRadiantLeg", _SiblingAppears)
+    (R._wire_eth if eth else R._wire_btc)(mod, monkeypatch)
+    R._wire_rxd_height(mod, monkeypatch, tip=1_120, locked_at=1_000)
+    asyncio.run(mod._DISPATCH[("maker", "refund")](R._with_fee(args)))
+    assert len(sent) == 1
+    written = JsonFileRecordSink(swap_record_path(beside, terms.hashlock)).load_record()
+    assert written.state is SwapState.ASSET_REFUNDED_TAKER_ACTS
+
+
+# ── a --local-out directory that cannot be listed ───────────────────────────────────────────────
+
+
+def test_a_local_out_directory_that_cannot_be_listed_refuses(tmp_path: Path, monkeypatch) -> None:
+    real_iterdir = Path.iterdir
+    asked: list[Path] = []
+
+    def iterdir(self):
+        if self == tmp_path:
+            asked.append(self)
+            raise PermissionError(errno.EACCES, "denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    with pytest.raises(SystemExit, match="could not be listed"):
+        _guard(tmp_path / "local.json", H_A)
+    assert asked, "the injected error never happened"

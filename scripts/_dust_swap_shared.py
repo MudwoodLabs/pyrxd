@@ -501,7 +501,7 @@ class _TwoHostRecordSink(JsonFileRecordSink):
         await super().__call__(record)
 
 
-def two_host_record_sink(local_out: Any, hashlock: bytes) -> JsonFileRecordSink:
+def two_host_record_sink(local_out: Any, hashlock: bytes, *, new_swap: bool = False) -> JsonFileRecordSink:
     """``swap_record_sink`` for a two-host runner, refusing a hashlock this host has not recorded while
     the same ``--local-out`` holds the record of another swap that is not finished.
 
@@ -509,11 +509,22 @@ def two_host_record_sink(local_out: Any, hashlock: bytes) -> JsonFileRecordSink:
     envelope would find no record, and the phase would act as if this host had never funded anything
     (a second ``--phase fund`` would lock a second counter leg). A record for H, or only finished
     ones beside it, passes. A record that cannot be read may be the unfinished one, so it refuses.
+
+    *new_swap* is for the phase that generates H and so reads no record after this (``envelope``): a
+    record file every later phase would refuse to read is refused here, before anything is funded.
     """
     try:
         sink = _TwoHostRecordSink(local_out, hashlock)
     except ValidationError as exc:  # a file name with no room for the record's
         raise SystemExit(f"REFUSING: {exc} Nothing was sent.") from None
+    if new_swap:
+        try:
+            sink.load()
+        except (ValidationError, NetworkError) as exc:
+            raise SystemExit(
+                f"REFUSING: the swap record at {_record_found_at(sink)} could not be read ({exc}). Nothing was "
+                "sent. No swap can run from this --local-out until it is inspected; use a file name not used before."
+            ) from None
     other = _another_swap_unfinished(sink, local_out, hashlock)
     if other is not None:
         raise SystemExit(f"REFUSING: {other}")
