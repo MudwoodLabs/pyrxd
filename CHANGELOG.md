@@ -30,13 +30,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   kept as `<--keys-out>.swaprec.json.migrated-<H>` (`-2`, `-3` and so on if that name is taken), and
   the old file is replaced by a marker, a JSON list naming the new file. A record written to the old
   file before that replacement re-reads it refuses the move; one written in the moment between the
-  re-read and the replacement is lost, which is why two pyrxd versions must not run one swap at once. A swap with nothing at the old path leaves the marker there on its first
-  write. If both files hold a record for one swap and they differ, every read and write refuses and
+  re-read and the replacement is lost, which is why two pyrxd versions must not run one swap at once. A swap with nothing at
+  the old path leaves the marker there on its first write. If both files hold a record for one swap and they differ, every read and write refuses and
   names both rather than pick one; a marker that names a swap whose new file is missing refuses too.
 
-  **pyrxd 0.30 and earlier read only the old path.** After this version has written a swap from a
-  `--keys-out`, the record sinks of pyrxd 0.24 to 0.30 refuse to load the marker there or write over
-  it ("is a list, not an object") rather than read "no record"; 0.23 and earlier write without
+  **The two-host runners refuse a changed hashlock.** They take `H` from `envelope.json`, which the
+  counterparty writes. If this host has no record for that `H` while the same `--local-out` holds the
+  record of another swap that is not finished (or one that cannot be read), every phase that reads the
+  record refuses and sends nothing, as 0.30 did.
+
+  **pyrxd 0.30 and earlier read only the old path.** Where the old path holds the marker, the record
+  sinks of pyrxd 0.24 to 0.30 refuse to load it or write over it ("is a list, not an object") rather
+  than read "no record". Where it holds another swap's record, no marker is left: 0.30 refuses this
+  swap only while that record stays there, so do not move it aside while a swap from that
+  `--keys-out` is unfinished. 0.23 and earlier write without
   reading first and would overwrite it. That refusal protects a runner only where it reads the record
   before acting. From 0.27 on every runner reads it before funding the counter leg, but a fresh run
   may already have locked the asset by then (it then waits for its `t_rxd` refund); before 0.27 only
@@ -52,7 +59,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and write of every swap run from that `--keys-out` until it is inspected, because whose record it
   is cannot be told. On a filesystem without hard links the exclusive copies are written in place
   with `O_EXCL`: a write that fails before its whole payload is in removes its file, but a crash
-  mid-copy can leave it torn. A torn record copy or marker is refused by every read until it is
+  mid-copy can leave it torn, and a reader during the write finds it empty or partial and refuses it
+  (a second read then succeeds). A torn record copy or marker is refused by every read until it is
   inspected (a torn marker blocks every swap from that `--keys-out`); a torn abandon note or kept
   copy is not detected. A watchtower whose `--records-dir`
   is the runner's own directory keys a swap by its file name, so it sees a moved swap under a new id
@@ -60,6 +68,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pages for the marker as an unreadable record; the documented layout (a separate records directory)
   is not affected. The fund lock (`FileFundLock`)
   is unchanged and still keyed by `--keys-out`.
+
+  The longer names need room: a `--keys-out` or `--local-out` file name of more than 162 bytes (on a
+  filesystem that allows 255) is refused when the record is first opened.
 
 ## [0.30.0] — 2026-12-23
 

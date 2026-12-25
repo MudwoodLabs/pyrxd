@@ -100,6 +100,7 @@ from _dust_swap_shared import (
     refuse_maker_abort_with_a_counter_leg,
     resolve_asset_locked_at_height,
     resolve_eth_key_file,
+    two_host_record_sink,
     wait_for_covenant_via_leg,
 )
 
@@ -112,7 +113,6 @@ from pyrxd.gravity.eth_leg import EthLeg
 from pyrxd.gravity.eth_rxd_timelock import CrossClockMargin, assert_t_rxd_fits_the_eth_deadline
 from pyrxd.gravity.htlc_covenant import build_htlc_covenant_rxd
 from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg
-from pyrxd.gravity.record_sink import JsonFileRecordSink, swap_record_sink
 from pyrxd.gravity.seen_store import DurableSeenStore
 from pyrxd.gravity.swap_coordinator import (
     ESTIMATED_RXD_CLAIM_BURIAL_BLOCKS,
@@ -549,7 +549,7 @@ async def taker_phase_fund(args: argparse.Namespace) -> None:
     prior = prior_fund_record(_record_sink(args.local_out, terms.hashlock), terms=terms)
     if prior is not None and prior.pending_counter_contract:
         raise SystemExit(
-            f"REFUSING taker --phase fund: the swap record at {_record_sink(args.local_out, terms.hashlock).path} holds an "
+            f"REFUSING taker --phase fund: the swap record at {_record_sink(args.local_out, terms.hashlock).found_at} holds an "
             f"interrupted fund: contract {prior.pending_counter_contract} (deploy "
             f"{prior.pending_counter_deploy_tx}) was deployed for this swap and the fund did not complete. "
             "Nothing was sent. This two-host runner does not resume a fund (it holds no fund lock).\n"
@@ -1651,7 +1651,7 @@ async def maker_phase_abort(args: argparse.Namespace) -> None:
         )
     fee_source = _require_fee_source(args, what="the maker's asset abort (--phase abort)")
     rxd_leg = _radiant_leg(args, taker_pkh=taker_pkh, maker_pkh=maker_pkh, fee_source=fee_source)
-    refuse_maker_abort_with_a_counter_leg(record, path=_record_sink(args.local_out, terms.hashlock).path)
+    refuse_maker_abort_with_a_counter_leg(record, path=_record_sink(args.local_out, terms.hashlock).found_at)
     # The coordinator needs a counter leg; nothing here calls it.
     rpc, eth_leg = _eth_leg(
         args,
@@ -1724,9 +1724,9 @@ def _coordinator(args, *, terms, eth_leg, rxd_leg, keys_out, record=None, phase=
     )
 
 
-def _record_sink(keys_out, hashlock: bytes) -> JsonFileRecordSink:
-    """This swap's record beside the run's local state, keyed by H (``swap_record_sink``, #504)."""
-    return swap_record_sink(keys_out, hashlock)
+def _record_sink(keys_out, hashlock: bytes):
+    """This swap's record beside the run's local state, keyed by H (#504); see ``two_host_record_sink``."""
+    return two_host_record_sink(keys_out, hashlock)
 
 
 def _refuse_by_persisted_state(args, terms, *, phase: str) -> None:

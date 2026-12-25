@@ -33,6 +33,10 @@ MOVED_RECORD_MARKER = "pyrxd swap record moved"
 
 _HEX_32 = re.compile(r"[0-9a-fA-F]{64}")
 
+#: What :func:`_read_json_bytes` returns as the value when there is no file. Not ``None``: a file holding
+#: JSON ``null`` parses to that, and it is an unreadable record, not an absent one.
+_NO_FILE: Any = object()
+
 #: ``os.link`` errors that mean the filesystem has no hard links (FAT, some network mounts).
 _NO_HARD_LINKS = frozenset({errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.ENOSYS})
 
@@ -59,6 +63,29 @@ class JsonFileRecordSink:
             raise ValueError("JsonFileRecordSink: legacy_path and hashlock go together (see swap_record_sink)")
         self._legacy_path = Path(legacy_path).expanduser() if legacy_path is not None else None
         self._hashlock_hex = bytes(hashlock).hex() if hashlock is not None else None
+        if self._legacy_path is not None:
+            self._refuse_a_name_too_long_for_its_siblings()
+
+    def _refuse_a_name_too_long_for_its_siblings(self) -> None:
+        """Refuse here, when a runner builds its sink, rather than at a write that comes after value
+        moved: the record name carries H, so a long ``--keys-out`` name that fit before may not now."""
+        longest = max(len(os.fsencode(p.name)) for p in (self.abort_note_path, self._kept_copy_path(999)))
+        try:
+            limit = os.pathconf(self._path.parent, "PC_NAME_MAX")
+        except (OSError, ValueError):
+            limit = 255
+        if longest > limit:
+            raise ValidationError(
+                f"the name of {self._legacy_path} is too long: the swap record's files beside it need names of up to "
+                f"{longest} bytes, and this filesystem allows {limit}. Use a --keys-out / --local-out whose file name "
+                f"is {longest - limit} bytes shorter; for a swap already begun, rename every file that starts with the "
+                "old name the same way."
+            )
+
+    def _kept_copy_path(self, n: int) -> Path:
+        """The *n*-th name for a kept copy of the old bytes (see :meth:`_move_the_legacy_record_here`)."""
+        legacy = self._legacy_path or self._path
+        return legacy.with_name(f"{legacy.name}.migrated-{self._hashlock_hex}" + ("" if n == 1 else f"-{n}"))
 
     @property
     def path(self) -> Path:
@@ -69,6 +96,18 @@ class JsonFileRecordSink:
         """Where pyrxd 0.30 and earlier kept this swap's record (``<beside>.swaprec.json``), read
         until the first write moves it here; ``None`` for a sink built on one plain path."""
         return self._legacy_path
+
+    @property
+    def found_at(self) -> Path:
+        """The file a reader should be pointed at: :attr:`path`, or :attr:`legacy_path` while this
+        swap's record (or a file there that cannot be read) is only at the old path."""
+        if self._legacy_path is None or self._path.exists():
+            return self._path
+        try:
+            kind = self._read_legacy()[0]
+        except (ValidationError, NetworkError):
+            return self._legacy_path
+        return self._legacy_path if kind == "this" else self._path
 
     def _read_legacy(self) -> tuple[str, dict[str, Any] | None, bytes]:
         """What is at :attr:`legacy_path`, from ONE read (so the bytes a move copies are the bytes it
@@ -84,7 +123,7 @@ class JsonFileRecordSink:
         if self._legacy_path is None:
             return "absent", None, b""
         raw, raw_bytes = _read_json_bytes(self._legacy_path)
-        if raw is None:
+        if raw is _NO_FILE:
             return "absent", None, b""
         if isinstance(raw, list) and raw and raw[0] == MOVED_RECORD_MARKER:
             info = raw[1] if len(raw) > 1 and isinstance(raw[1], dict) else {}
@@ -178,10 +217,9 @@ class JsonFileRecordSink:
             if note is not None:
                 with contextlib.suppress(FileExistsError):
                     self._atomic_create(self.abort_note_path, note, what="the abandon note")
-        stem = f"{self._legacy_path.name}.migrated-{self._hashlock_hex}"
         kept = None
         for n in range(1, 1000):
-            candidate = self._legacy_path.with_name(stem if n == 1 else f"{stem}-{n}")
+            candidate = self._kept_copy_path(n)
             try:
                 self._atomic_create(candidate, legacy_bytes, what="the kept copy of the swap record")
             except FileExistsError:
@@ -189,7 +227,9 @@ class JsonFileRecordSink:
             kept = candidate
             break
         if kept is None:
-            raise NetworkError(f"could not keep a copy of {self._legacy_path}: every {stem}-N name is taken")
+            raise NetworkError(
+                f"could not keep a copy of {self._legacy_path}: every {self._kept_copy_path(1).name}-N name is taken"
+            )
         _, now = _read_json_bytes(self._legacy_path)
         if now != legacy_bytes:
             if _read_legacy_kind_is_marker(now):
@@ -235,7 +275,7 @@ class JsonFileRecordSink:
         if not self._path.exists():
             return None
         prior = self.load()  # fails closed on torn / corrupt / non-object, with its own message
-        if prior is None:  # pragma: no cover - exists() was true, so load() returns a dict or raises
+        if prior is None:  # pragma: no cover - only a file removed since exists() reads as absent
             return None
         prior_h = (prior.get("terms") or {}).get("hashlock")
         incoming_h = (incoming.get("terms") or {}).get("hashlock")
@@ -416,7 +456,8 @@ class JsonFileRecordSink:
         """Write *payload* to *target* only if *target* does not exist (``FileExistsError`` if it
         does), durably and mode 600: a temporary file, fsynced, then hard-linked into place. Where
         the filesystem has no hard links, an ``O_EXCL`` create written in place instead: a write
-        that fails before the whole payload is in removes it, but a crash mid-write can leave it torn. Other errors are
+        that fails before the whole payload is in removes it, but a crash mid-write can leave it torn,
+        and a reader during the write sees it empty or partial (and refuses it). Other errors are
         ``NetworkError``, as :meth:`_atomic_replace` raises."""
         tmp = None
         try:
@@ -509,7 +550,7 @@ class JsonFileRecordSink:
             raise
         except Exception as exc:
             raise ValidationError(
-                f"the swap record at {self._path} could not be decoded into a SwapRecord: {exc}. "
+                f"the swap record at {self.found_at} could not be decoded into a SwapRecord: {exc}. "
                 "Inspect it by hand — the contract it references may hold real value."
             ) from exc
 
@@ -517,24 +558,21 @@ class JsonFileRecordSink:
 def _load_record_file(path: Path) -> dict | None:
     """The raw record dict in *path*, or None when there is no file; fails closed (see
     :meth:`JsonFileRecordSink.load`)."""
-    loaded = _read_json_file(path)
-    if loaded is not None and not isinstance(loaded, dict):
+    loaded = _read_json_bytes(path)[0]
+    if loaded is _NO_FILE:
+        return None
+    if not isinstance(loaded, dict):
         raise ValidationError(f"the swap record at {path} is a {type(loaded).__name__}, not an object")
     return loaded
 
 
-def _read_json_file(path: Path) -> Any:
-    """The JSON value in *path*, or None when there is no file; fails closed on anything unreadable."""
-    return _read_json_bytes(path)[0]
-
-
 def _read_json_bytes(path: Path) -> tuple[Any, bytes]:
-    """The JSON value in *path* and the bytes it was parsed from, from ONE read; ``(None, b"")`` when
+    """The JSON value in *path* and the bytes it was parsed from, from ONE read; ``(_NO_FILE, b"")`` when
     there is no file. Fails closed on anything unreadable."""
     try:
         raw_bytes = path.read_bytes()
     except FileNotFoundError:
-        return None, b""
+        return _NO_FILE, b""
     except OSError as exc:
         raise NetworkError(f"could not read the swap record at {path}: {exc}") from exc
     try:
@@ -547,7 +585,8 @@ def _read_json_bytes(path: Path) -> tuple[Any, bytes]:
     if not raw.strip():
         raise ValidationError(
             f"the swap record at {path} is EMPTY. A zero-length record is a torn write, "
-            "not an absent swap — refusing to treat it as 'nothing was funded'."
+            "not an absent swap — refusing to treat it as 'nothing was funded'. (On a filesystem without hard "
+            "links it may be another process's copy still being written: read it again once before acting.)"
         )
     try:
         loaded = json.loads(raw)

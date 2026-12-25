@@ -95,6 +95,7 @@ from _dust_swap_shared import (
     refuse_by_persisted_state,
     refuse_maker_abort_with_a_counter_leg,
     resolve_asset_locked_at_height,
+    two_host_record_sink,
     wait_for_covenant_via_leg,
 )
 
@@ -109,7 +110,6 @@ from pyrxd.btc_wallet.keys import generate_keypair
 from pyrxd.btc_wallet.payment import BtcUtxo
 from pyrxd.gravity.htlc_covenant import build_htlc_covenant_rxd
 from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg
-from pyrxd.gravity.record_sink import JsonFileRecordSink, swap_record_sink
 from pyrxd.gravity.seen_store import DurableSeenStore
 from pyrxd.gravity.swap_coordinator import (
     ESTIMATED_RXD_CLAIM_BURIAL_BLOCKS,
@@ -494,9 +494,9 @@ def _coordinator(args, *, terms, btc_leg, rxd_leg, keys_out, record=None, phase=
     )
 
 
-def _record_sink(keys_out, hashlock: bytes) -> JsonFileRecordSink:
-    """This swap's record beside the run's local state, keyed by H (``swap_record_sink``, #504)."""
-    return swap_record_sink(keys_out, hashlock)
+def _record_sink(keys_out, hashlock: bytes):
+    """This swap's record beside the run's local state, keyed by H (#504); see ``two_host_record_sink``."""
+    return two_host_record_sink(keys_out, hashlock)
 
 
 def _refuse_by_persisted_state(args, terms, *, phase: str) -> None:
@@ -1463,7 +1463,7 @@ async def maker_phase_abort(args) -> None:
         )
     fee_source = _require_fee_source(args, what="the maker's asset abort (--phase abort)")
     rxd_leg = _radiant_leg(args, taker_pkh=taker_pkh, maker_pkh=maker_pkh, fee_source=fee_source)
-    refuse_maker_abort_with_a_counter_leg(record, path=_record_sink(args.local_out, terms.hashlock).path)
+    refuse_maker_abort_with_a_counter_leg(record, path=_record_sink(args.local_out, terms.hashlock).found_at)
     # The coordinator needs a counter leg; nothing here calls it. maker_claim_privkey=None: this phase
     # must not be able to claim the taker's BTC. The funding UTXO is the recorded one at
     # PARAMS_MISMATCH, else a placeholder (the maker never funds the HTLC), as in --phase lock-claim.

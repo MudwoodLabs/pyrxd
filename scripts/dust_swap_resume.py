@@ -78,7 +78,7 @@ def _funding_txid_from_record(keys_out: str, hashlock: bytes) -> str:
     from pyrxd.gravity.record_sink import swap_record_sink
 
     sink = swap_record_sink(keys_out, hashlock)
-    path = sink.path
+    path = sink.found_at
     rec = sink.load_record()
     if rec is None:
         raise SystemExit(f"no --btc-htlc-funding-txid given and no swap record at {path}")

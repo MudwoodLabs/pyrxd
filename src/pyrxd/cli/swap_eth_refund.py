@@ -165,7 +165,7 @@ def load_eth_locator(record_path: Path | Any, facts: Any) -> tuple[Any, Any]:
     if not isinstance(record_path, JsonFileRecordSink) and not Path(record_path).is_file():
         raise ValidationError(f"no swap record at {record_path}. {missing}")
     sink = record_path if isinstance(record_path, JsonFileRecordSink) else JsonFileRecordSink(record_path)
-    record_path = sink.path
+    record_path = sink.found_at
     record = sink.load_record()
     if record is None:
         raise ValidationError(f"no swap record at {record_path} or {sink.legacy_path}. {missing}")
@@ -621,8 +621,8 @@ def swap_build_eth_refund_cmd(
         )
     from ..gravity.record_sink import swap_record_sink
 
-    record_file = record_path if record_path is not None else swap_record_sink(swap_file, _hashlock(facts))
     try:
+        record_file = record_path if record_path is not None else swap_record_sink(swap_file, _hashlock(facts))
         record, locator = load_eth_locator(record_file, facts)
         artifact = load_artifact(artifact_path)
         secret = _resolve_key_source(eth_key_file)

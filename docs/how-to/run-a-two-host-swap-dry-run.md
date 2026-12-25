@@ -285,7 +285,9 @@ the pending deploy or push handles. The exchange files only fill fields the reco
 the record and the exchange files disagree on the terms, the hashlock, the counter-leg contract
 or the covenant outpoint, the phase refuses and sends nothing. (An ETH locator's deploy
 transaction hash is not compared: it binds nothing, and the maker's own verification cannot know
-it.) Find out which one describes your swap before running it again. Each phase still drives the
+it.) A changed hashlock is caught by the other records beside `--local-out`: when this host has no
+record for the envelope's `H` but holds one of another swap that is not finished, the phase refuses.
+Use a fresh `--local-out` for each swap. Find out which one describes your swap before running it again. Each phase still drives the
 FSM state it always did, so a retry can rewind in memory (a claim retry after the reveal was
 recorded, a lock-claim retry), but the saved record never moves back from `secret_revealed` or a
 later state to an earlier one: a retry that stops part-way leaves the record of the reveal in
