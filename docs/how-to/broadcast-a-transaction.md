@@ -21,7 +21,7 @@ import asyncio
 from pyrxd.network.electrumx import ElectrumXClient
 from pyrxd.security.errors import NetworkError
 
-ELECTRUMX_URL = "wss://electrumx.radiant4people.com:50022/"
+ELECTRUMX_URL = "wss://electrumx2.radiant4people.com:50022/"
 
 
 async def main(signed_tx_hex: str) -> None:

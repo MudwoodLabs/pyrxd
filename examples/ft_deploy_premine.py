@@ -53,7 +53,7 @@ from pyrxd.keys import PrivateKey
 from pyrxd.network.electrumx import ElectrumXClient, script_hash_for_address
 
 DRY_RUN = os.environ.get("DRY_RUN", "1") != "0"
-ELECTRUMX_URL = os.environ.get("ELECTRUMX_URL", "wss://electrumx.radiant4people.com:50022/")
+ELECTRUMX_URL = os.environ.get("ELECTRUMX_URL", "wss://electrumx2.radiant4people.com:50022/")
 GLYPH_WIF = os.environ.get("GLYPH_WIF", "")
 STORE_DIR = os.environ.get("STORE_DIR", os.path.expanduser("~/.pyrxd/pending-mints"))
 RESUME_COMMIT_TXID = os.environ.get("COMMIT_TXID", "")
