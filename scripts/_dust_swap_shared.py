@@ -473,9 +473,29 @@ def _record_found_at(sink: Any) -> Any:
     return getattr(sink, "found_at", None) or getattr(sink, "path", "the swap record")
 
 
-#: States in which a record holds nothing its owner still has to act on. ASSET_REFUNDED_TAKER_ACTS ends
-#: the state machine, but the taker's own leg may still be locked.
+#: States that end a swap for the check below. ASSET_REFUNDED_TAKER_ACTS ends the state machine but not
+#: the taker's work (their own leg may still be locked), so it is left out. The rest can still have
+#: something left to look at: COMPLETED is written when the claim is sent, and ABORTED may be an
+#: operator's abandon. A maker's successful swap ends at SECRET_REVEALED, so it never counts as finished.
 FINISHED_STATES = TERMINAL_STATES - {SwapState.ASSET_REFUNDED_TAKER_ACTS}
+
+
+class _TwoHostRecordSink(JsonFileRecordSink):
+    """The record sink of :func:`two_host_record_sink`: it repeats that check before a write that would
+    start a new record, so of two phases started together for different hashlocks the later one stops at
+    its first write (before the BTC fund is broadcast). The check and the write are not one step: two
+    first writes at the same instant can both pass."""
+
+    def __init__(self, local_out: Any, hashlock: bytes) -> None:
+        plain = swap_record_sink(local_out, hashlock)
+        super().__init__(plain.path, legacy_path=plain.legacy_path, hashlock=hashlock)
+        self._local_out, self._hashlock = local_out, bytes(hashlock)
+
+    async def __call__(self, record: Any) -> None:
+        other = _another_swap_unfinished(self, self._local_out, self._hashlock)
+        if other is not None:
+            raise ValidationError(other)
+        await super().__call__(record)
 
 
 def two_host_record_sink(local_out: Any, hashlock: bytes) -> JsonFileRecordSink:
@@ -487,12 +507,23 @@ def two_host_record_sink(local_out: Any, hashlock: bytes) -> JsonFileRecordSink:
     (a second ``--phase fund`` would lock a second counter leg). A record for H, or only finished
     ones beside it, passes. A record that cannot be read may be the unfinished one, so it refuses.
     """
-    sink = swap_record_sink(local_out, hashlock)
+    try:
+        sink = _TwoHostRecordSink(local_out, hashlock)
+    except ValidationError as exc:  # a file name with no room for the record's
+        raise SystemExit(f"REFUSING: {exc} Nothing was sent.") from None
+    other = _another_swap_unfinished(sink, local_out, hashlock)
+    if other is not None:
+        raise SystemExit(f"REFUSING: {other}")
+    return sink
+
+
+def _another_swap_unfinished(sink: JsonFileRecordSink, local_out: Any, hashlock: bytes) -> str | None:
+    """Why :func:`two_host_record_sink` refuses *hashlock*, or ``None``."""
     try:
         if sink.load() is not None:
-            return sink
+            return None
     except (ValidationError, NetworkError):
-        return sink  # the phase reads this same sink and reports it in its own words
+        return None  # the phase reads this same sink and reports it in its own words
     base = Path(local_out).expanduser()
     name = re.compile(re.escape(base.name) + r"(\.[0-9a-f]{64})?\.swaprec\.json")
     for path in sorted(p for p in base.parent.iterdir() if name.fullmatch(p.name) and p != sink.path):
@@ -501,14 +532,14 @@ def two_host_record_sink(local_out: Any, hashlock: bytes) -> JsonFileRecordSink:
         except (ValidationError, NetworkError) as exc:
             state = f"unreadable: {exc}"
         if state is not None and state not in {s.value for s in FINISHED_STATES}:
-            raise SystemExit(
-                f"REFUSING: envelope.json is for swap {bytes(hashlock).hex()[:16]}…, which this host has no record "
-                f"of, and {path} is the record of a different swap run from this --local-out that is not finished "
-                f"(state {state}). Nothing was sent. If you did not start a new swap, the exchange files were "
-                "changed: restore the envelope.json of the swap you are running. If you did, use a different "
-                "--local-out for it."
+            return (
+                f"this phase is for swap {bytes(hashlock).hex()[:16]}…, which this host has no record of, and "
+                f"{path} is the record of a different swap run from this --local-out that is not finished (state "
+                f"{state}). Nothing was sent. If you did not start a new swap, the exchange files were changed: "
+                "restore the envelope.json of the swap you are running. If you did, give the new swap its own "
+                "--local-out: copy the --local-out file to a new name and pass that from now on."
             )
-    return sink
+    return None
 
 
 def _state_of_another_swaps_record(path: Path) -> str | None:
@@ -516,7 +547,7 @@ def _state_of_another_swaps_record(path: Path) -> str | None:
     is the marker at the old path. A marker that says a swap's record moved to a file that is missing
     refuses (``ValidationError``): that swap had a record, and its state is not known."""
     value = None
-    with contextlib.suppress(OSError, ValueError):
+    with contextlib.suppress(OSError, ValueError, RecursionError):  # load() below reports these
         value = json.loads(path.read_bytes())
     if isinstance(value, list) and value and value[0] == MOVED_RECORD_MARKER:
         moved = value[1].get("hashlock") if len(value) > 1 and isinstance(value[1], dict) else None

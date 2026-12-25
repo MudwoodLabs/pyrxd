@@ -74,6 +74,8 @@ class JsonFileRecordSink:
             limit = os.pathconf(self._path.parent, "PC_NAME_MAX")
         except (OSError, ValueError):
             limit = 255
+        if limit <= 0:  # the filesystem states no limit
+            return
         if longest > limit:
             raise ValidationError(
                 f"the name of {self._legacy_path} is too long: the swap record's files beside it need names of up to "
@@ -99,15 +101,18 @@ class JsonFileRecordSink:
 
     @property
     def found_at(self) -> Path:
-        """The file a reader should be pointed at: :attr:`path`, or :attr:`legacy_path` while this
-        swap's record (or a file there that cannot be read) is only at the old path."""
-        if self._legacy_path is None or self._path.exists():
+        """The file a message should name: :attr:`legacy_path` while this swap's record is only there,
+        or when the file there cannot be read (which refuses every read); else :attr:`path`. Never
+        raises: it is used while reporting an error."""
+        if self._legacy_path is None:
             return self._path
         try:
-            kind = self._read_legacy()[0]
+            only_there = self._read_legacy()[0] == "this" and not self._path.exists()
         except (ValidationError, NetworkError):
             return self._legacy_path
-        return self._legacy_path if kind == "this" else self._path
+        except OSError:
+            return self._path
+        return self._legacy_path if only_there else self._path
 
     def _read_legacy(self) -> tuple[str, dict[str, Any] | None, bytes]:
         """What is at :attr:`legacy_path`, from ONE read (so the bytes a move copies are the bytes it
@@ -593,7 +598,8 @@ def _read_json_bytes(path: Path) -> tuple[Any, bytes]:
     except json.JSONDecodeError as exc:
         raise ValidationError(
             f"the swap record at {path} is not valid JSON ({exc}). It may be a torn "
-            "write. Do NOT re-run the swap from scratch: the contract it referenced may hold "
+            "write (or, on a filesystem without hard links, another process's copy still being written: read it "
+            "again once). Do NOT re-run the swap from scratch: the contract it referenced may hold "
             "real value. Inspect the file by hand before doing anything else."
         ) from exc
     except (RecursionError, ValueError) as exc:  # nesting deeper than the decoder recurses, and the like
