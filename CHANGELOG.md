@@ -28,6 +28,16 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **One server can no longer block the autonomous claim.** With a status source that has
+  `spend_disposition`, `ClaimExecutor` takes its claim candidates from that read as well as from
+  `claim_status`, checks each on its own, and uses the depth of the deepest one that passes. New and
+  off by default: `corroborate_acceptance` on `RadiantChainIO.with_second_opinion`,
+  `make_radiant_claim_leg` and `sidecar_leg_resolver` sends a claim the broadcast client took to the
+  second opinions too, and the executor marks it seen only when one of them takes it. It also sends
+  them a claim the broadcast client gave no usable reply about (unreachable or timed out); if one
+  takes it, the claim is held and re-sent, not marked seen. It needs a broadcast client run by one
+  operator.
+
 - **The watchtower pages an unrecorded BTC fund once it is too late to refund (#982).** A fund that
   had not engaged was watched in silence even past t_rxd. The tower now pages `PAGE_SQUEEZED`
   (CRITICAL; situations `unrecorded_fund_too_late`, `unrecorded_fund_too_late_confirmed`,
@@ -126,6 +136,29 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a turn each time about 25 ms have gone into hashing; the last step looks the hashes up. A reply that
   is then refused has now been hashed first, up to a cap. What is verified, and every sentence shown, is
   unchanged.
+- **When an ElectrumX server cannot be reached, `pyrxd verify` now asks another configured URL of the
+  same operator, and `pyrxd setup` asks the other configured endpoints.** With the shipped mainnet
+  list, a certificate problem on the first server made
+  `verify` exit 2 ("could not establish which block the mark is in") and `setup` report ElectrumX
+  "NOT reachable", although the other servers answered. `verify` reads that are labelled with the
+  server that answered were pinned to one URL, and `setup` probed only the first. Now, when no
+  usable reply is received from a pinned server (it cannot be connected to, the connection is lost,
+  or the wait times out), `verify` and `glyph inspect --wave-name` ask the next configured URL of
+  the **same operator** and record that URL. They never move to another operator. In the lookup of
+  the mark's block, a server whose error reply was received is not replaced, nor is one that served
+  some of the block headers for the mark's height and then stopped. The block **proof** differs: one
+  request without a usable reply, when that leaves the block NOT VERIFIED, has the whole proof
+  asked again of the next server, even if this one served the requests before it. Without
+  `--wave-name` this covers the block lookup and the block proof; with it, the server for each side
+  is chosen before the name lookup, and a connection that drops part-way through that lookup is not
+  retried (a drop during its block proof reads NOT VERIFIED). `setup` asks the first configured
+  endpoint, then the others if it fails, names the first in configured order that gave a usable
+  reply, and adds `electrumx_answered_url` to its JSON. `electrumx_reachable` now means that some
+  configured endpoint gave a usable reply to the probe, so it can be true while the one in
+  `electrumx_url` (still the first configured) is down. A saved config needs no change.
+- New `TransportError`, a subclass of `NetworkError`, in `pyrxd.security.errors`: the
+  `ElectrumXClient` raises it when no usable reply to a request was received (connection failure,
+  lost connection or timeout, which may follow a reply pyrxd could not use).
 
 ## [0.30.0] — 2026-12-23
 

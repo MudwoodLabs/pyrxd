@@ -43,6 +43,7 @@ from ..security.errors import (
     PolicyRejection,
     RpcMethodNotFound,
     TlsPinMismatchError,
+    TransportError,
     ValidationError,
     redact,
 )
@@ -591,7 +592,7 @@ class ElectrumXClient:
                 # Ignore errors on close — the connection is being torn down.
                 logger.debug("Error closing ElectrumX WebSocket (ignored)")
 
-        self._fail_all_pending(NetworkError("ElectrumX connection closed"))
+        self._fail_all_pending(TransportError("ElectrumX connection closed"))
 
     # ---------------------------------------------------------------------- public API
 
@@ -1125,7 +1126,7 @@ class ElectrumXClient:
             return winner_ws
         if pin_exc is not None:
             raise pin_exc
-        raise NetworkError("Failed to connect to any ElectrumX server") from last_exc
+        raise TransportError("Failed to connect to any ElectrumX server") from last_exc
 
     def _fail_all_pending(self, exc: Exception) -> None:
         """Resolve every in-flight future with *exc*; clear the pending map."""
@@ -1217,11 +1218,11 @@ class ElectrumXClient:
                     fut.set_exception(NetworkError("ElectrumX response missing 'result' field"))
         except asyncio.CancelledError:
             # close() asked us to stop — propagate so the awaiter knows.
-            self._fail_all_pending(NetworkError("ElectrumX connection closed"))
+            self._fail_all_pending(TransportError("ElectrumX connection closed"))
             raise
         except (WebSocketException, OSError) as exc:
             logger.debug("ElectrumX reader loop ending: %s", exc)
-            self._fail_all_pending(NetworkError("ElectrumX connection lost"))
+            self._fail_all_pending(TransportError("ElectrumX connection lost"))
         finally:
             # Ensure next _call triggers a fresh connect.
             self._ws = None
@@ -1265,17 +1266,17 @@ class ElectrumXClient:
             try:
                 async with self._send_lock:
                     if self._ws is None:
-                        raise NetworkError("WebSocket connection is not available")
+                        raise TransportError("WebSocket connection is not available")
                     await asyncio.wait_for(self._ws.send(payload), timeout=self._timeout)
             except (WebSocketException, OSError) as exc:
-                raise NetworkError("ElectrumX request failed (send error)") from exc
+                raise TransportError("ElectrumX request failed (send error)") from exc
             except asyncio.TimeoutError:
-                raise NetworkError("ElectrumX request timed out (send)") from None
+                raise TransportError("ElectrumX request timed out (send)") from None
 
             try:
                 return await asyncio.wait_for(fut, timeout=self._timeout)
             except asyncio.TimeoutError:
-                raise NetworkError("ElectrumX request timed out") from None
+                raise TransportError("ElectrumX request timed out") from None
         finally:
             # Drop the pending entry whether we got a response, errored, or
             # timed out. If the reader has already popped it, this is a no-op.

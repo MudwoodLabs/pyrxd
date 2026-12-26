@@ -99,8 +99,9 @@ __all__ = [
 # it was. Raise ``claim_dust_ceiling`` explicitly, with the magnitude you mean, to arm the executor.
 MAINNET_DUST_CEILING_PHOTONS = 10_000
 
-#: Ticks a held claim is re-sent as the same bytes before the next rebuild: one only a second-opinion
-#: server took (#937), or one the broadcast client answered with another txid (#789). At the
+#: Ticks a held claim is re-sent as the same bytes before the next rebuild: one that only one
+#: server's word says it holds (#937, or an uncorroborated acceptance), or one the broadcast client
+#: answered with another txid (#789). At the
 #: watchtower's documented 30 s poll that is about 5 minutes, one Radiant block (PROJECTED from the
 #: 300 s block target, not measured against a live tower). Near the end of the claim window a held
 #: claim is also rebuilt once per new block (``ClaimExecutor._near_deadline``).
@@ -176,6 +177,7 @@ def make_radiant_claim_leg(
     network: str,
     audit_cleared: bool = False,
     second_opinion: tuple = (),
+    corroborate_acceptance: bool = False,
 ):
     """Build the per-swap ``RadiantCovenantLeg`` from a covenant sidecar + the operator's SHARED
     ``chain_io`` (a ``RadiantChainIO``) and ``fee_source``.
@@ -201,16 +203,24 @@ def make_radiant_claim_leg(
     ``second_opinion`` (#937; default empty: off) are broadcast clients, one per operator, that the
     claim's broadcast asks when the first endpoint rejects it, so a refusal from one lagging,
     stricter or lying server does not hold the claim back while another operator would relay it and
-    the maker's refund timelock runs. A claim only a second-opinion client took is never marked seen
+    the maker's refund timelock runs. A claim only a second-opinion client took is not marked seen
     (:class:`~pyrxd.gravity.radiant_leg.SecondOpinionTxid`), so a lying second opinion cannot
     disarm it either: the claim is retried until it is spent. The leg gets its
     own chain IO (:meth:`~pyrxd.gravity.radiant_leg.RadiantChainIO.with_second_opinion`); the shared
     ``chain_io`` is unchanged, so attended broadcasts through it still take the first rejection as
-    final. For a client over pyrxd's shipped mainnet endpoints, pass its ``per_source_clients()``."""
+    final. For a client over pyrxd's shipped mainnet endpoints, pass its ``per_source_clients()``.
+
+    ``corroborate_acceptance`` (default False) also sends a claim the first endpoint took, or says it
+    already has, to the ``second_opinion`` clients, and marks it seen only when one of them takes it
+    too, so one endpoint that says it accepted and drops the claim cannot end the retries. It also
+    sends the claim to them when the first endpoint gives no usable reply (unreachable or timed out),
+    so one endpoint that is down does not hold the claim back. It needs a
+    non-empty ``second_opinion`` and a ``chain_io`` client run by one operator
+    (:meth:`~pyrxd.gravity.radiant_leg.RadiantChainIO.with_second_opinion`)."""
     from pyrxd.gravity.radiant_leg import RadiantCovenantLeg
 
-    if second_opinion:
-        chain_io = chain_io.with_second_opinion(second_opinion)
+    if second_opinion or corroborate_acceptance is not False:
+        chain_io = chain_io.with_second_opinion(second_opinion, corroborate_acceptance=corroborate_acceptance)
     return RadiantCovenantLeg(
         network=network,
         taker_pkh=context.taker_pkh,
@@ -229,15 +239,16 @@ def sidecar_leg_resolver(
     network: str,
     audit_cleared: bool = False,
     second_opinion: tuple = (),
+    corroborate_acceptance: bool = False,
 ):
     """An async ``resolve_leg(swap_id, record)`` for the :class:`ClaimExecutor` that loads the per-swap
     covenant sidecar and builds the leg with the SHARED chain_io + fee_source. Returns ``None`` for a swap
     with no sidecar (→ the executor declines, dormant for that swap). This is the wiring the shell uses to
     arm the claim executor; until a sidecar exists for a swap, that swap stays alert-only.
-    ``second_opinion`` is forwarded to :func:`make_radiant_claim_leg`."""
-    if second_opinion:
+    ``second_opinion`` and ``corroborate_acceptance`` are forwarded to :func:`make_radiant_claim_leg`."""
+    if second_opinion or corroborate_acceptance is not False:
         # Refuse a bad set at wiring time, not on the first claim tick.
-        chain_io.with_second_opinion(second_opinion)
+        chain_io.with_second_opinion(second_opinion, corroborate_acceptance=corroborate_acceptance)
 
     async def _resolve(swap_id: str, record: SwapRecord):
         ctx = load_claim_context(blobs_dir, swap_id)
@@ -250,6 +261,7 @@ def sidecar_leg_resolver(
             network=network,
             audit_cleared=audit_cleared,
             second_opinion=second_opinion,
+            corroborate_acceptance=corroborate_acceptance,
         )
 
     return _resolve
@@ -270,7 +282,10 @@ class ClaimBytesSource(Protocol):
 
 @runtime_checkable
 class ClaimStatusSource(Protocol):
-    """Fresh BTC claim status + depth (the watchtower's ``BtcClaimSource``)."""
+    """Fresh BTC claim status + depth (the watchtower's ``BtcClaimSource``).
+
+    A source that also has ``spend_disposition(locator, *, hashlock, burial_blocks)`` (optional, as
+    in ``ChainObserver``) gives the executor its claim candidates, beside ``claim_status``'s."""
 
     async def claim_status(self, funding_txid: str, funding_vout: int):  # pragma: no cover - Protocol
         ...
@@ -393,7 +408,7 @@ class ClaimExecutor:
         # DEEPER of single-node and quorum; a None/raise (below quorum) fails CLOSED. None → single-source posture.
         self._rxd_depth_corroborator = rxd_depth_corroborator
         self._claim_dust_ceiling = int(claim_dust_ceiling)
-        # A held claim (one only a second-opinion server took, #937, or one answered with another txid,
+        # A held claim (one only one server's word says it holds, #937, or one answered with another txid,
         # #789), by covenant outpoint: its exact bytes and the ticks left to re-send them before the next
         # rebuild. In memory only: a restart forgets it and
         # rebuilds (see _resend_held for what that costs), which never disarms the claim.
@@ -494,37 +509,54 @@ class ClaimExecutor:
         if locator is None:
             return ExecOutcome.DECLINED, "no BTC locator on the record"
 
-        # 5. FRESH BTC claim status + raw bytes; re-derive the txid locally and match before trusting.
+        # ONE CONVERSION, the gate's — see the same note in `swap_coordinator`. `normalize_to`
+        # FLOORS, which under-counts a reserve and would declare the maker's BTC claim final a
+        # block early on the AUTONOMOUS path, where nothing human re-checks it.
+        from ..swap_coordinator import _reserve_to_blocks
+
+        required_depth = _reserve_to_blocks(self._policy.btc_claim_reorg_depth, self._policy.block_interval_s)
+
+        # 5-6. FRESH BTC claim candidates. Each one passes _checked_secret on its own, and one that
+        # fails is skipped: no single server's answer names the claim. Every candidate that passes
+        # carries the same p (it hashes to H); they differ only in depth, read at step 7.
+        p: bytes | None = None
+        claim_txids: list[str] = []
+        for candidate in await self._disposition_claims(record, locator, required_depth):
+            if candidate.txid in claim_txids:
+                continue
+            checked = self._checked_secret(candidate.txid, candidate.raw, locator, record.terms.hashlock)
+            if isinstance(checked, bytes):
+                p = checked
+                claim_txids.append(candidate.txid)
+            else:
+                logger.warning(
+                    "autonomous claim swap %s: claim candidate %s skipped: %s", swap_id, candidate.txid, checked[1]
+                )
+        # The claim_status nominee, with bytes from the claim-bytes source. Its refusal is the answer
+        # only when no candidate above passed.
+        refusal: tuple[ExecOutcome, str] | None = None
         try:
             status = await self._status.claim_status(locator.funding_outpoint.txid, locator.funding_outpoint.vout)
         except Exception as exc:
-            return ExecOutcome.FAILED, f"claim_status read failed: {type(exc).__name__}: {exc}"
-        if not getattr(status, "claimed", False) or getattr(status, "claim_txid", None) is None:
-            return ExecOutcome.DECLINED, "no maker BTC claim observed on a fresh read (stale tick-open verdict)"
-        claim_txid = status.claim_txid
-        try:
-            raw = await self._bytes.claim_tx_bytes(claim_txid)
-        except Exception as exc:
-            return ExecOutcome.FAILED, f"claim_tx_bytes fetch failed: {type(exc).__name__}: {exc}"
-        if not raw:
-            return ExecOutcome.FAILED, f"claim tx bytes for {claim_txid} not retrievable"
-        try:
-            if btc_txid_from_raw(raw) != claim_txid:
-                return ExecOutcome.FAILED, "fetched claim bytes do not hash to the reported claim_txid"
-            # Provenance: the claim tx MUST spend OUR funding outpoint (cross-swap-replay defence).
-            if locator.funding_outpoint.prevout_bytes() not in btc_input_outpoints_from_raw(raw):
-                return ExecOutcome.DECLINED, "claim tx does not spend this swap's funding outpoint"
-        except ValidationError as exc:
-            return ExecOutcome.FAILED, f"could not parse the fetched claim tx: {exc}"
-
-        # 6. Scrape p (by sha256(p)==H over the witness pushes, never by offset) and RE-verify it.
-        #    Keyless — a pure witness scan; the watchtower holds no BTC key.
-        try:
-            p = scrape_secret(raw, record.terms.hashlock)
-        except (ValidationError, ValueError) as exc:
-            return ExecOutcome.DECLINED, f"could not scrape p from the claim tx: {exc}"
-        if hashlib.sha256(bytes(p)).digest() != record.terms.hashlock:
-            return ExecOutcome.DECLINED, "scraped preimage does not hash to H; refusing to claim"
+            refusal = ExecOutcome.FAILED, f"claim_status read failed: {type(exc).__name__}: {exc}"
+        else:
+            if not getattr(status, "claimed", False) or getattr(status, "claim_txid", None) is None:
+                refusal = ExecOutcome.DECLINED, "no maker BTC claim observed on a fresh read (stale tick-open verdict)"
+            elif status.claim_txid not in claim_txids:
+                try:
+                    raw = await self._bytes.claim_tx_bytes(status.claim_txid)
+                except Exception as exc:
+                    refusal = ExecOutcome.FAILED, f"claim_tx_bytes fetch failed: {type(exc).__name__}: {exc}"
+                else:
+                    checked = self._checked_secret(status.claim_txid, raw, locator, record.terms.hashlock)
+                    if isinstance(checked, bytes):
+                        p = checked
+                        claim_txids.append(status.claim_txid)
+                    else:
+                        refusal = checked
+        if p is None:
+            assert refusal is not None  # noqa: S101 - no passing candidate means the nominee was refused
+            return refusal
 
         # 7. FRESH covenant read (idempotency + asset-lock height) and FRESH finality re-assess.
         try:
@@ -585,7 +617,7 @@ class ClaimExecutor:
                 )
         try:
             single_node_confs = await leg.chain_io.confirmations(outpoint.split(":")[0])
-            btc_confs = await self._status.confirmations(claim_txid)
+            btc_confs = await self._deepest_claim_depth(claim_txids)
         except Exception as exc:
             return ExecOutcome.FAILED, f"fresh depth read failed: {type(exc).__name__}: {exc}"
         cov_confs = single_node_confs
@@ -608,12 +640,6 @@ class ClaimExecutor:
             cov_confs = max(single_node_confs, corro)  # the DEEPER read; a lagging single node can't false-SAFE
             low_confs = min(single_node_confs, corro)
         now_rxd = funded_h + max(cov_confs, 1) - 1
-        # ONE CONVERSION, the gate's — see the same note in `swap_coordinator`. `normalize_to`
-        # FLOORS, which under-counts a reserve and would declare the maker's BTC claim final a
-        # block early on the AUTONOMOUS path, where nothing human re-checks it.
-        from ..swap_coordinator import _reserve_to_blocks
-
-        required_depth = _reserve_to_blocks(self._policy.btc_claim_reorg_depth, self._policy.block_interval_s)
         verdict = CounterClaimFinality.from_btc_depth(btc_confs, required_depth)
         try:
             finality = assess_claim_finality(
@@ -645,7 +671,7 @@ class ClaimExecutor:
         # A hold whose re-sends ran out (0 left) keeps its bytes but is due a rebuild.
         if held is not None and held[1] > 0 and (not near or not new_block):
             return await self._resend_held(swap_id, outpoint, held, leg)
-        from pyrxd.gravity.radiant_leg import RadiantEchoMismatch
+        from pyrxd.gravity.radiant_leg import RadiantEchoMismatch, _Uncorroborated
 
         # Kept until a rebuild is sent: when the pool cannot fund one, these bytes are re-sent instead.
         prior = held
@@ -656,10 +682,11 @@ class ClaimExecutor:
         try:
             txid = await leg.claim_asset(record, bytes(p))
         except asyncio.CancelledError as exc:
-            # The tick was cancelled after the broadcast client answered with another txid, while the
-            # second opinions were asked (RadiantChainIO.broadcast chains the mismatch as the cause):
-            # the bytes went out, so they are held as on a mismatch, not lost (Mythos pass on #986, F3.1).
-            if isinstance(exc.__cause__, RadiantEchoMismatch):
+            # The tick was cancelled while the second opinions were asked, after the broadcast client
+            # answered with another txid, took the claim or (corroborate_acceptance) gave no usable
+            # reply (RadiantChainIO.broadcast chains the mismatch, or _Uncorroborated, as the cause):
+            # the bytes may have gone out, so they are held, not lost (Mythos pass on #986, F3.1).
+            if isinstance(exc.__cause__, (RadiantEchoMismatch, _Uncorroborated)):
                 self._held[outpoint] = (exc.__cause__.raw, self._resend_ticks)
             raise
         except InsufficientFundsError as exc:
@@ -771,16 +798,17 @@ class ClaimExecutor:
             return ExecOutcome.FAILED, _why("broadcast_failed", f"claim broadcast failed: {exc}")
         # Mark the covenant outpoint seen ONLY AFTER a successful broadcast (fire-once; see step 7) — so a
         # transient failure above still retries, and a crash here costs at most ONE re-carve, not per-tick.
-        # Not when only a second-opinion client took it (#937): the broadcast client refused it, and the
-        # one client that answered may be lying, so its word alone must not end the retries. Instead the
-        # exact bytes are held and re-sent on later ticks (see _resend_held), which spends no new fee input.
+        # Not on a SecondOpinionTxid: only one server's word says the claim is held (the broadcast
+        # client refused it and a second opinion took it, #937, or the broadcast client took it and no
+        # second opinion did, or it gave no usable reply and a second opinion took it). That server may be lying, so its word alone must not end the retries.
+        # Instead the exact bytes are held and re-sent on later ticks (see _resend_held), which spends no new fee input.
         from pyrxd.gravity.radiant_leg import SecondOpinionTxid
 
         if isinstance(txid, SecondOpinionTxid):
             self._held[outpoint] = (txid.raw, self._resend_ticks)
             logger.warning(
-                "autonomous claim swap %s: claim %s was taken only by a second-opinion server after the "
-                "first endpoint refused it; not marked seen, its bytes are re-sent for up to %d ticks",
+                "autonomous claim swap %s: only one server's word says it holds claim %s; not marked "
+                "seen, its bytes are re-sent for up to %d ticks",
                 swap_id,
                 txid,
                 self._resend_ticks,
@@ -798,10 +826,62 @@ class ClaimExecutor:
         )
         return ExecOutcome.BROADCAST, _why("broadcast", f"covenant claim broadcast, txid {txid}")
 
+    async def _disposition_claims(self, record: SwapRecord, locator: Any, burial_blocks: int) -> tuple[Any, ...]:
+        """The claim-leaf spends a status source with ``spend_disposition`` saw, verified ones first;
+        empty when it has none or the read raises (the ``claim_status`` nominee is still tried)."""
+        read = getattr(self._status, "spend_disposition", None)
+        if not callable(read):
+            return ()
+        try:
+            disposition = await read(locator, hashlock=record.terms.hashlock, burial_blocks=burial_blocks)
+            return tuple(sorted(disposition.claims_seen, key=lambda c: not c.verified))
+        except Exception as exc:
+            logger.warning("autonomous claim: spend_disposition read failed: %s: %s", type(exc).__name__, exc)
+            return ()
+
+    @staticmethod
+    def _checked_secret(claim_txid: str, raw: Any, locator: Any, hashlock: bytes) -> bytes | tuple[ExecOutcome, str]:
+        """``p`` from *raw*, or why *raw* is not accepted as this swap's claim *claim_txid*."""
+        if not raw:
+            return ExecOutcome.FAILED, f"claim tx bytes for {claim_txid} not retrievable"
+        try:
+            if btc_txid_from_raw(raw) != claim_txid:
+                return ExecOutcome.FAILED, "fetched claim bytes do not hash to the reported claim_txid"
+            # Provenance: the claim tx MUST spend OUR funding outpoint (cross-swap-replay defence).
+            if locator.funding_outpoint.prevout_bytes() not in btc_input_outpoints_from_raw(raw):
+                return ExecOutcome.DECLINED, "claim tx does not spend this swap's funding outpoint"
+        except ValidationError as exc:
+            return ExecOutcome.FAILED, f"could not parse the fetched claim tx: {exc}"
+        # Scrape p (by sha256(p)==H over the witness pushes, never by offset) and RE-verify it.
+        # Keyless — a pure witness scan; the watchtower holds no BTC key.
+        try:
+            p = scrape_secret(raw, hashlock)
+        except (ValidationError, ValueError) as exc:
+            return ExecOutcome.DECLINED, f"could not scrape p from the claim tx: {exc}"
+        if hashlib.sha256(bytes(p)).digest() != hashlock:
+            return ExecOutcome.DECLINED, "scraped preimage does not hash to H; refusing to claim"
+        return bytes(p)
+
+    async def _deepest_claim_depth(self, claim_txids: list[str]) -> int:
+        """The greatest depth among *claim_txids*, so a shallow candidate does not hold back a buried
+        one. A candidate whose depth read raises is left out; when every read raises, the last error
+        is raised."""
+        depths: list[int] = []
+        failure: Exception | None = None
+        for claim_txid in claim_txids:
+            try:
+                depths.append(await self._status.confirmations(claim_txid))
+            except Exception as exc:
+                failure = exc
+        if not depths and failure is not None:
+            raise failure
+        return max(depths)
+
     async def _resend_held(
         self, swap_id: str, outpoint: str, held: tuple[bytes, int], leg
     ) -> tuple[ExecOutcome | None, str | None]:
-        """Re-send the exact bytes of a claim only a second-opinion server took (#937), or one the
+        """Re-send the exact bytes of a claim only one server's word says it holds (#937, or an
+        uncorroborated acceptance), or one the
         broadcast client answered with another txid (#789), instead of rebuilding it on a new fee input.
         A mismatch on the re-send spends one re-send, like a transport failure.
 
@@ -809,7 +889,8 @@ class ClaimExecutor:
         claim is mined, though every rebuild conflicts with the relayed claim and is refused: an honest
         second opinion could drain the pool other swaps' claims are funded from. Re-sending spends
         nothing new. The bytes are re-sent through the same chain IO, so the broadcast client is asked
-        first: if it now takes them, the claim is marked seen. While only a second opinion takes them,
+        first: if it now takes them (with ``corroborate_acceptance``, and a second opinion takes them
+        too), the claim is marked seen. While only one server's word says it holds them,
         they are re-sent for ``second_opinion_resend_ticks`` ticks; then each tick rebuilds on a new fee
         input (the bytes are kept until a rebuild is sent, and re-sent when the pool cannot fund one), so a lying second opinion (one that keeps nothing) delays a claim by
         at most that many ticks per rebuild, and the broadcast client sees a fresh claim each time. A
@@ -818,7 +899,8 @@ class ClaimExecutor:
         runs out (a server that timed out may still have relayed them). A second opinion's refusal
         or failure counts as not taking them, with one exception: a TLS pin mismatch on its
         broadcast that arrives in time is raised (see ``RadiantChainIO._ask_second_opinion``), and
-        then, as when the broadcast client fails in transport, the re-send only spends one tick. Every other outcome of a re-send, an
+        then, as when the broadcast client fails in transport and no second opinion takes them, the
+        re-send only spends one tick. Every other outcome of a re-send, an
         unexpected exception or a cancelled tick included, spends one of those ticks.
 
         What the hold does NOT remove: once it ends while the claim is still unmined and the broadcast
@@ -863,7 +945,7 @@ class ClaimExecutor:
                 ExecOutcome.DECLINED,
                 _why(
                     "held_claim",
-                    f"claim {txid} held only by a second-opinion server; re-sent the same bytes ({max(left - 1, 0)} re-sends left)",
+                    f"claim {txid} held on one server's word only; re-sent the same bytes ({max(left - 1, 0)} re-sends left)",
                 ),
             )
         self._held.pop(outpoint, None)
@@ -1129,5 +1211,5 @@ def _is_missing_utxo(exc: Exception) -> bool:
     """True ONLY if a NetworkError signals an ABSENT covenant UTXO (the SPK has no live UTXO = spent/
     settled or not-yet-funded), vs a transient read fault OR a fail-closed anomaly (a value mismatch, which
     must NOT read as benign settlement; several matches are selected, never raised). Matches the exact 'no
-    UTXO found' message radiant_leg raises at find_covenant_utxo (radiant_leg.py:702), not the mismatch."""
+    UTXO found' message radiant_leg raises at find_covenant_utxo (radiant_leg.py:799), not the mismatch."""
     return "no utxo found" in str(exc).lower()
