@@ -34,6 +34,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   covenant cannot be read and its outpoint is already recorded, `find_covenant_utxo` reads the
   recorded transaction instead and checks its hash, script and value. That read does not show the
   output is unspent; a node refuses a second spend.
+- **`swap build-claim` and `build-refund` work from named outputs when a listing cannot be read.**
+  If the covenant's listing fails and its outpoint is named (`--covenant-outpoint`) or recorded, or
+  the fee address's listing fails and `--fee-utxo` is given, that output is read from its
+  transaction and its hash, script and (for the covenant, where recorded) value are checked. The
+  output says it was not shown to be unspent; `--json` gains `covenant_unspent_checked` and
+  `fee_unspent_checked`, and `ignored_outputs` is `null` when the covenant's listing was not read.
 - **The watchtower pages an unrecorded BTC fund once it is too late to refund (#982).** A fund that
   had not engaged was watched in silence even past t_rxd. The tower now pages `PAGE_SQUEEZED`
   (CRITICAL; situations `unrecorded_fund_too_late`, `unrecorded_fund_too_late_confirmed`,

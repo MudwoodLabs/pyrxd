@@ -241,6 +241,12 @@ human sizing the fee is the only remaining control.
   output is identified as ``status`` identifies it; other outputs at the covenant script are
   reported and left alone, and ``--covenant-outpoint TXID:VOUT`` names the covenant when the
   recovery file does not. A covenant that is already spent is refused as spent.
+  If the covenant's UTXO listing fails and its outpoint is named or recorded, or the fee
+  address's listing fails and ``--fee-utxo TXID:VOUT`` names the fee output, that output is read
+  from its transaction instead (hash, script and, for the covenant, the recorded amount are
+  checked). That read does not show the output is unspent, and the command says so
+  (``covenant_unspent_checked`` / ``fee_unspent_checked`` in ``--json``); a node refuses a spend
+  of a spent output.
 - ``pyrxd swap build-eth-refund`` — sign the taker's ``refund()`` of the ETH or ERC-20
   counter-leg HTLC and print the raw transaction and its hash. It never broadcasts: send the
   printed transaction yourself (``cast publish``, or ``eth_sendRawTransaction`` on any RPC). The

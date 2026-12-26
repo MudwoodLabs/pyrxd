@@ -55,7 +55,11 @@ from typing import Any, Protocol, runtime_checkable
 from pyrxd.btc_wallet.htlc_leg import require_audit_cleared
 from pyrxd.btc_wallet.taproot import TimeUnit
 from pyrxd.glyph.types import GlyphRef
-from pyrxd.gravity.covenant_selection import earliest_confirmed_key
+from pyrxd.gravity.covenant_selection import (
+    confirmation_depth,
+    earliest_confirmed_key,
+    read_output_from_transaction,
+)
 from pyrxd.gravity.fee_policy import (
     DEFAULT_RADIANT_DEADLINE_FEE_POLICY,
     DeadlineFeePolicy,
@@ -629,24 +633,11 @@ class RadiantChainIO:
         return isinstance(served, (bytes, bytearray)) and bytes(served) == raw
 
     async def confirmations(self, txid: str) -> Confirmations:
-        info = await self._client.get_transaction_verbose(txid)
-        if not isinstance(info, dict):
-            raise NetworkError("get_transaction_verbose did not return a dict")
-        # This is the RXD covenant leg's confirmation gate, and it was a bare
-        # `int(info.get("confirmations", 0) or 0)`: a string "999999" coerced to a depth, and a
-        # JSON `Infinity` raised OverflowError — not a NetworkError, so it escaped every
-        # `except NetworkError` on a value-moving path as a bare traceback. The `or 0` keeps a
-        # present-but-falsy value reading as depth 0, which is the fail-closed direction.
-        raw = info.get("confirmations", 0) or 0
-        try:
-            depth = finite_int(raw)
-        except ValueError as exc:
-            raise NetworkError("node reported an unreadable confirmation depth; fail-closed") from exc
         # A DEPTH, tagged as one. `Confirmations` and `ChainHeight` are both ints and both
         # non-negative, and 0 means "unmined" under both readings — which is exactly why the
         # shim's conflation survived review. They order OPPOSITELY, so the checker now keeps
         # this return value out of every slot that wants a height.
-        return Confirmations(depth) if depth > 0 else Confirmations(0)
+        return Confirmations(await confirmation_depth(self._client, txid))
 
     async def covenant_outpoint_unspent(self, spk: bytes, outpoint: str) -> bool:
         """Whether ``outpoint`` is in the live UTXO set of ``spk``. An answer, not a guess: an empty
@@ -772,44 +763,25 @@ class RadiantChainIO:
         self, spk: bytes, pin_outpoint: str, expected_value: PhotonValue | None, listing_error: NetworkError
     ) -> tuple[str, PhotonValue, ChainHeight]:
         """:meth:`find_covenant_utxo`'s answer from the pinned transaction, after its listing failed."""
-        from pyrxd.transaction.transaction import Transaction
-
-        read_raw = getattr(self._client, "get_transaction", None)
-        read_tip = getattr(self._client, "get_tip_height", None)
-        if not callable(read_raw) or not callable(read_tip):
-            raise listing_error
         txid, vout = _split_outpoint(pin_outpoint)
-        try:
-            raw = bytes(await read_raw(Txid(txid)))
-            # Tip before depth: see the height note in find_covenant_utxo.
-            tip = finite_int(await read_tip())
-            depth = await self.confirmations(txid)
-        except TlsPinMismatchError:
-            raise
-        except (NetworkError, ValueError) as exc:
-            _LOG.warning("could not read the recorded covenant transaction %s either: %s", txid, exc)
-            raise listing_error from exc
-        refused = f"the covenant listing failed and the recorded covenant outpoint {pin_outpoint}"
-        if hash256(raw)[::-1].hex() != txid:
-            raise NetworkError(f"{refused} was served bytes that do not hash to its txid; fail-closed")
-        tx = Transaction.from_hex(raw)
-        if tx is None or vout >= len(tx.outputs):
-            raise NetworkError(f"{refused} is not an output of its transaction; fail-closed")
-        output = tx.outputs[vout]
-        if output.locking_script.serialize() != spk:
-            raise NetworkError(f"{refused} does not pay this scriptPubKey; fail-closed")
-        if expected_value is not None and output.satoshis != int(expected_value):
+        value, height, _tip = await read_output_from_transaction(
+            self._client,
+            txid,
+            vout,
+            spk,
+            listing_error=listing_error,
+            what=f"the covenant listing failed and the recorded covenant outpoint {pin_outpoint}",
+            depth=self.confirmations,
+        )
+        if expected_value is not None and value != int(expected_value):
             raise NetworkError("no covenant UTXO matches the expected carrier value; fail-closed")
-        height = tip - depth + 1 if depth > 0 else 0
-        if depth > 0 and height <= 0:
-            raise NetworkError(f"{refused} is reported deeper than the chain; fail-closed")
         _LOG.warning(
             "covenant listing failed (%s); read the recorded outpoint %s from its transaction instead. "
             "This does not show the output is unspent.",
             listing_error,
             pin_outpoint,
         )
-        return pin_outpoint, PhotonValue(int(output.satoshis)), ChainHeight(height)
+        return pin_outpoint, PhotonValue(value), ChainHeight(height)
 
     async def funding_evidence(
         self, outpoint: str, height: int, *, header_ranges: tuple[tuple[int, int], ...]

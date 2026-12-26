@@ -72,7 +72,9 @@ e.g. `age`/`gpg` to an offline key. Verify perms stay `0600` on restore.
    Anyone can pay the covenant's script, so both commands (and `swap status`) report other outputs
    there and ignore them. If the recovery file does not record `rxd_covenant_outpoint` and the
    command picked the wrong output, pass `--covenant-outpoint TXID:VOUT` (the covenant funding from
-   your run log). For an ETH or ERC-20 counter leg, `pyrxd swap build-eth-refund` signs the taker's
+   your run log). If a listing fails, name the outputs: `--covenant-outpoint` for the covenant and
+   `--fee-utxo TXID:VOUT` for the fee input. Each is read from its transaction, and the command
+   says it was not shown to be unspent. For an ETH or ERC-20 counter leg, `pyrxd swap build-eth-refund` signs the taker's
    `refund()` once the contract's timeout has passed and prints it the same way; it reads the
    contract from the swap record beside the recovery file and checks it on chain first.
 
