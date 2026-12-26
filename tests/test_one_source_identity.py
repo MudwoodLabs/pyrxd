@@ -651,6 +651,35 @@ def _plant_btc_disposition(a: str, b: str, _mp) -> int:
     return _refused_as_one_host(build)
 
 
+def _plant_btc_funding_conflict(a: str, b: str, mp) -> int:
+    """The funding-conflict reader behind ``abandon_unfunded`` (#983) asks each source itself, so it
+    refuses one host twice before reading anything."""
+    import asyncio
+    import concurrent.futures
+    from unittest.mock import AsyncMock
+
+    from pyrxd.btc_wallet import disposition
+    from pyrxd.network.bitcoin import MempoolSpaceFundingReader
+    from pyrxd.security.errors import NetworkError
+    from tests.test_abandon_unfunded_btc_conflict import _world
+
+    _t, htlc, funding, _chain, _kp, _u = _world()
+    readers = [MempoolSpaceFundingReader(base_url=_https(a)), MempoolSpaceFundingReader(base_url=_https(b))]
+    for r in readers:
+        r._http.outspend = AsyncMock(side_effect=NetworkError("offline"))  # no socket is opened
+        r._http.tx_status = AsyncMock(side_effect=NetworkError("offline"))
+
+    def build() -> int:
+        coro = disposition.read_btc_funding_conflict(
+            readers, funding, htlc_scriptpubkey=htlc.scriptpubkey, burial_blocks=1, quorum=1
+        )
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            pool.submit(asyncio.run, coro).result()
+        return len(readers)
+
+    return _refused_as_one_host(build)
+
+
 async def _plant_build_eth_source(a: str, b: str, mp) -> int:
     """The tower's ETH source (#850 PR 10): two ``--eth-rpc-url`` values build a ``MultiSourceEthRpc``.
     ``assert_chain`` and ``close`` are stubbed, so no socket is opened."""
@@ -888,6 +917,7 @@ PLANTERS: dict[str, Callable] = {
     "pyrxd.eth_wallet.disposition:_panel_of": _plant_disposition_panel,
     "pyrxd.cli.swap_eth_refund:_open_rpc": _plant_build_eth_refund_rpc,
     "pyrxd.btc_wallet.disposition:read_btc_counter_disposition": _plant_btc_disposition,
+    "pyrxd.btc_wallet.disposition:read_btc_funding_conflict": _plant_btc_funding_conflict,
 }
 
 
