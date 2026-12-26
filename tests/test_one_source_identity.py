@@ -45,6 +45,7 @@ import ast
 import contextlib
 import functools
 import inspect
+import os
 import pathlib
 import re
 import sys
@@ -52,6 +53,7 @@ from collections.abc import Callable
 
 import pytest
 
+from pyrxd.keys import PrivateKey
 from pyrxd.network.source_identity import SameSourceFailover, SourceKey, group_by_source, source_key, source_key_of
 from pyrxd.security.errors import NetworkError, ValidationError
 
@@ -882,8 +884,7 @@ async def _plant_claim_executor(a: str, b: str, mp) -> int:
     """The corroborator comes from the watchtower's REAL builder (`_build_rxd_source`, the only
     code that turns a URL list into an RXD quorum), not from a quorum this test assembles, and
     goes into the real `ClaimExecutor` constructor. `ClaimExecutor` keys nothing itself: it reads
-    depth from whatever corroborator it is handed. And nothing in production constructs it yet
-    (see gravity/watch/README.md), so this is the path it would be wired through."""
+    depth from whatever corroborator it is handed."""
     from pyrxd.gravity.swap_coordinator import MarginPolicy
     from pyrxd.gravity.watch.claim_executor import ClaimExecutor
 
@@ -897,6 +898,66 @@ async def _plant_claim_executor(a: str, b: str, mp) -> int:
         rxd_depth_corroborator=src,
     )
     return _count_rxd(ex._rxd_depth_corroborator)
+
+
+def _plant_check_claim_args(a: str, b: str, mp) -> int:
+    """``--arm-claim`` on mainnet needs two operators: refused is one source, accepted is two."""
+    from pyrxd.gravity.watch import run
+
+    wif = PrivateKey(os.urandom(32)).wif()
+    mp.setattr(run, "read_secret_file", lambda *_a, **_kw: wif)
+    argv = ["--records-dir", "/nonexistent", "--rxd-electrumx-url", a, "--rxd-electrumx-url", b]
+    argv += ["--measured", "--rxd-block-interval-fast-s", "36", "--rxd-reorg-cost-per-block", "100000000"]
+    argv += ["--arm-claim", "--acknowledge-unaudited-swap-stack", "--claim-max-photons", "1"]
+    argv += ["--claim-fee-wif-file", "/nonexistent", "--claim-fee-cap-photons", "1"]
+    args = run._parse_args(argv)
+    try:
+        run._check_claim_args(args, run._policy_from_args(args))
+    except ValidationError as exc:
+        if "two operators" not in str(exc):
+            raise
+        return 1
+    return 2
+
+
+async def _plant_build_claim_executor(a: str, b: str, mp) -> int:
+    """The clients come from the watchtower's REAL builder, and go into the REAL arming builder."""
+    from pyrxd.gravity.swap_coordinator import MarginPolicy
+    from pyrxd.gravity.watch import claim_arming, run
+
+    mp.setattr(run, "ElectrumXClient", _NoConnectElectrumX)
+    args = run._parse_args(
+        ["--records-dir", "/nonexistent", "--rxd-electrumx-url", a, "--rxd-electrumx-url", b, "--accept-single-source"]
+    )
+    used: list[int] = []
+
+    async def pool(**kw):
+        used.append(len(kw["clients"]))
+        return object()
+
+    async def proven(_self) -> None:
+        return None
+
+    mp.setattr(claim_arming, "load_claim_fee_pool", pool)
+    mp.setattr(claim_arming.ChainProvenClient, "prove", proven)
+    clients: list = []
+    async with contextlib.AsyncExitStack() as stack:
+        await run._build_rxd_source(args, stack, clients)
+        await claim_arming.build_claim_executor(
+            wif="unused",
+            clients=clients,
+            network="regtest",
+            fee_cap_photons=1,
+            fee_max_input_photons=1,
+            context_dir="/nonexistent",
+            claim_status_source=None,
+            claim_bytes_source=None,
+            policy=MarginPolicy.estimated(),
+            max_claim_photons=None,
+            accept_single_source=False,
+            rxd_depth_corroborator=None,
+        )
+    return used[0]
 
 
 _SCRIPT_MODULES: dict[str, object] = {}
@@ -992,6 +1053,8 @@ PLANTERS: dict[str, Callable] = {
     "pyrxd.gravity.watch.adapters:MultiSourceRxdChainSource.__init__": _plant_rxd_quorum,
     "pyrxd.eth_wallet.multi_rpc:MultiSourceEthRpc.__init__": _plant_eth_quorum,
     "pyrxd.gravity.watch.run:_build_funding_reader": _plant_build_funding_reader,
+    "pyrxd.gravity.watch.run:_check_claim_args": _plant_check_claim_args,
+    "pyrxd.gravity.watch.claim_arming:build_claim_executor": _plant_build_claim_executor,
     "pyrxd.gravity.watch.run:_build_eth_source": _plant_build_eth_source,
     "pyrxd.gravity.watch.run:_build_rxd_source": _plant_build_rxd_source,
     "pyrxd.gravity.watch.run:build_reconciler": _plant_build_reconciler,

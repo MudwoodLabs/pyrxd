@@ -31,6 +31,12 @@ logger = logging.getLogger(__name__)
 #: signature varies by a few bytes; tests/test_claim_fee_pool.py builds claims and compares.
 RXD_CLAIM_TX_BYTES = 267
 
+#: At most this many outputs have their transaction fetched for one pool.
+MAX_FETCHED_CANDIDATES = 64
+_FETCH_CONCURRENCY = 8
+#: At most this many skipped outputs are named in one message.
+_NAMED_SKIPS = 5
+
 _COMPRESSED_PUBKEY_BYTES = 33
 _READ_TIMEOUT_S = 15.0
 
@@ -55,27 +61,42 @@ async def _list(client: Any, script_hash: bytes) -> list[Any] | None:
         return None
 
 
+async def _served(client: Any, txid: str) -> bytes | None:
+    try:
+        return bytes(await asyncio.wait_for(client.get_transaction(Txid(txid)), _READ_TIMEOUT_S))
+    except Exception as exc:
+        logger.debug("claim fee pool: get_transaction %s failed (%s)", txid, type(exc).__name__)
+        return None
+
+
 async def _proven_output(clients: Sequence[Any], txid: str, vout: int, spk: bytes) -> tuple[int | None, str]:
-    """``(value, "")`` read from the bytes of ``txid``, or ``(None, why not)``."""
+    """``(value, "")`` read from the bytes of ``txid``, or ``(None, why not)``.
+
+    Every client is asked at once and the first bytes that hash to ``txid`` are used, so one client
+    that hangs delays nothing another can serve.
+    """
     reason = "no operator served the raw transaction"
-    for client in clients:
-        try:
-            raw = bytes(await asyncio.wait_for(client.get_transaction(Txid(txid)), _READ_TIMEOUT_S))
-        except Exception as exc:
-            logger.debug("claim fee pool: get_transaction %s failed (%s)", txid, type(exc).__name__)
-            continue
-        if hash256(raw)[::-1].hex() != txid:
-            reason = "the raw transaction served does not hash to the txid"
-            continue
-        tx = Transaction.from_hex(raw)
-        if tx is None:
-            return None, "the raw transaction does not parse"
-        if vout >= len(tx.outputs):
-            return None, "the transaction has no such output"
-        if tx.outputs[vout].locking_script.serialize() != spk:
-            return None, "the output's script is not the fee wallet's P2PKH"
-        return int(tx.outputs[vout].satoshis), ""
-    return None, reason
+    asked = [asyncio.ensure_future(_served(client, txid)) for client in clients]
+    try:
+        for next_answer in asyncio.as_completed(asked):
+            raw = await next_answer
+            if raw is None:
+                continue
+            if hash256(raw)[::-1].hex() != txid:
+                reason = "the raw transaction served does not hash to the txid"
+                continue
+            tx = Transaction.from_hex(raw)
+            if tx is None:
+                return None, "the raw transaction does not parse"
+            if vout >= len(tx.outputs):
+                return None, "the transaction has no such output"
+            if tx.outputs[vout].locking_script.serialize() != spk:
+                return None, "the output's script is not the fee wallet's P2PKH"
+            return int(tx.outputs[vout].satoshis), ""
+        return None, reason
+    finally:
+        for task in asked:
+            task.cancel()
 
 
 def _dispense_order(ranked: list[tuple[int, str, int]], cap: int) -> list[tuple[int, str, int]]:
@@ -110,8 +131,10 @@ async def load_claim_fee_pool(
     one of them lists it confirmed and its raw transaction shows it pays the wallet's P2PKH script;
     its value comes from those bytes. With ONE client nothing corroborates that it is unspent.
 
-    Inputs above ``max_input_photons`` or below ``min_input_photons`` are skipped with a warning. The
-    default minimum is the relay floor of a native RXD claim; an FT or NFT claim is larger.
+    Outputs that no listing puts between ``min_input_photons`` and ``max_input_photons``, or that
+    none lists confirmed, are left out before anything is fetched, with one warning for all of them.
+    At most :data:`MAX_FETCHED_CANDIDATES` outputs are fetched: those two or more operators list
+    confirmed first, then one from each operator in turn. The default minimum is the relay floor of a native RXD claim; an FT or NFT claim is larger.
 
     Outputs that two or more operators list confirmed are dispensed first, smallest first. With two
     or more clients, outputs that only ONE lists confirmed follow as a fallback, one from each
@@ -154,11 +177,15 @@ async def load_claim_fee_pool(
         raise NetworkError(f"claim fee pool: none of {len(clients)} operators answered the UTXO listing")
     confirmed_by: dict[tuple[str, int], list[int]] = {}
     listed_value: dict[tuple[str, int], int] = {}
+    in_band: dict[tuple[str, int], int] = {}  # the smallest listed value inside the size band
     for operator, records in enumerate(listings):
         confirmed: set[tuple[str, int]] = set()
         for record in records or ():
             outpoint = (str(record.tx_hash).lower(), int(record.tx_pos))
-            listed_value[outpoint] = max(listed_value.get(outpoint, 0), int(record.value))
+            said = int(record.value)
+            listed_value[outpoint] = max(listed_value.get(outpoint, 0), said)
+            if min_input_photons <= said <= max_input_photons:
+                in_band[outpoint] = min(in_band.get(outpoint, said), said)
             if int(record.height) > 0:
                 confirmed.add(outpoint)
         for outpoint in confirmed:
@@ -171,15 +198,68 @@ async def load_claim_fee_pool(
     balance_of = dict(listed_value)
 
     def skip(txid: str, vout: int, reason: str) -> None:
-        logger.warning("claim fee pool: not using %s:%d: %s", txid, vout, reason)
+        if len(skipped) < _NAMED_SKIPS:
+            logger.warning("claim fee pool: not using %s:%d: %s", txid, vout, reason)
         skipped.append(f"{txid}:{vout} ({reason})")
 
-    for txid, vout in sorted(listed_value):
-        listers = confirmed_by.get((txid, vout), [])
-        if not listers:
-            skip(txid, vout, "no operator lists it confirmed")
-            continue
-        value, why = await _proven_output(clients, txid, vout, spk)
+    # Sorted out from the listings alone, before anything is fetched.
+    outside: list[tuple[str, int]] = []
+    above = below = unconfirmed = 0
+    agreed: list[tuple[int, str, int]] = []  # (listed value, txid, vout)
+    lone: list[list[tuple[int, str, int]]] = [[] for _ in clients]
+    for outpoint in sorted(listed_value):
+        txid, vout = outpoint
+        listers = confirmed_by.get(outpoint, [])
+        if outpoint not in in_band:
+            outside.append(outpoint)
+            if listed_value[outpoint] > max_input_photons:
+                above += 1
+            else:
+                below += 1
+        elif not listers:
+            outside.append(outpoint)
+            unconfirmed += 1
+        elif len(listers) >= quorum:
+            agreed.append((in_band[outpoint], txid, vout))
+        else:
+            lone[listers[0]].append((in_band[outpoint], txid, vout))
+
+    turns = zip_longest(*(sorted(own) for own in lone))
+    candidates = sorted(agreed) + [item for turn in turns for item in turn if item is not None]
+    unfetched = candidates[MAX_FETCHED_CANDIDATES:]
+    candidates = candidates[:MAX_FETCHED_CANDIDATES]
+    if outside:
+        reasons = []
+        if above:
+            reasons.append(
+                f"{above} above max_input_photons={max_input_photons}, which would all be paid as fee; "
+                "split it into smaller outputs"
+            )
+        if below:
+            reasons.append(f"{below} below min_input_photons={min_input_photons}")
+        if unconfirmed:
+            reasons.append(f"{unconfirmed} that no operator lists it confirmed")
+        named = ", ".join(f"{txid}:{vout}" for txid, vout in outside[:_NAMED_SKIPS])
+        if len(outside) > _NAMED_SKIPS:
+            named += f" and {len(outside) - _NAMED_SKIPS} more"
+        logger.warning("claim fee pool: not using %s: %s", named, "; ".join(reasons))
+        skipped.append(f"{named} ({'; '.join(reasons)})")
+    if unfetched:
+        logger.warning(
+            "claim fee pool: %d more output(s) listed than the %d that are fetched; the rest are left out",
+            len(unfetched),
+            MAX_FETCHED_CANDIDATES,
+        )
+
+    gate = asyncio.Semaphore(_FETCH_CONCURRENCY)
+
+    async def prove(txid: str, vout: int) -> tuple[int | None, str]:
+        async with gate:
+            return await _proven_output(clients, txid, vout, spk)
+
+    proofs = await asyncio.gather(*(prove(txid, vout) for _, txid, vout in candidates))
+    for (_, txid, vout), (value, why) in zip(candidates, proofs, strict=True):
+        listers = confirmed_by[(txid, vout)]
         if value is None:
             skip(txid, vout, why)
             continue
@@ -218,7 +298,7 @@ async def load_claim_fee_pool(
         raise ValidationError(
             f"no usable claim fee input: {answered} of {len(clients)} operators answered, "
             f"{len(listed_value)} output(s) listed, none usable"
-            + (f": {'; '.join(skipped)}" if skipped else "")
+            + (f": {'; '.join(skipped[:_NAMED_SKIPS])}" if skipped else "")
             + f". Send confirmed outputs of {min_input_photons} to {max_input_photons} photons to the fee wallet."
         )
     smallest = min(value for value, _, _ in usable)

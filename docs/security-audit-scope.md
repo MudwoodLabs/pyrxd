@@ -22,9 +22,8 @@ it," consistent with running a Radiant node, and does **not** code-block mainnet
 Real-value safety is therefore a documented operator responsibility, not a code-enforced default
 (see `ASSUME-AS-IS-POSTURE` in §4). The one exception is the autonomous claim executor's
 `enable_autonomous_mainnet_custody` (default off), which still affirmatively gates unattended
-mainnet money-movement — and as of 0.14.0 that executor is additionally **unreachable from any
-shipped entrypoint** (`gravity/watch/run.py` builds only the `RefundExecutor`; no arming flag
-exists — `src/pyrxd/gravity/watch/README.md`).
+mainnet money-movement. The watchtower sets it only when started with `--arm-claim` and
+`--acknowledge-unaudited-swap-stack` (both off by default; `gravity/watch/claim_arming.py`).
 
 ## 0. How to use this brief
 
@@ -141,10 +140,11 @@ The audit should accept or challenge these explicitly — the code's safety argu
   (`watch/claim_executor.py`). The claim executor is **keyless for the asset** (`output[0]`
   pinned to the taker holder PKH → cannot redirect the asset; a stolen *fee* key burns only dust
   fees), **dormant-by-construction** (needs a wired resolver + a per-swap covenant sidecar),
-  **armed-by-exception** (`enable_autonomous_mainnet_custody`, default off) — and, verified at
-  this commit, **not reachable from any shipped entrypoint**: `watch/run.py` constructs only the
-  `RefundExecutor` and no arming flag exists (`watch/README.md` corrects its own earlier claim
-  that one did). R1's closure therefore rests on **taker/operator liveness within `t_rxd`**; see
+  **armed-by-exception** (`enable_autonomous_mainnet_custody`, default off). `pyrxd-watchtower`
+  reaches it only with `--arm-claim` (off by default), for plain RXD on BTC swaps, with a capped
+  fee pool it builds from a dedicated wallet (`watch/claim_arming.py`, `watch/claim_fee_pool.py`,
+  `watch/claim_client.py`): these are in audit scope with it. Without the flag, and for FT, NFT and
+  ETH swaps, R1's closure rests on **taker/operator liveness within `t_rxd`**; see
   `CAPFEE-TYPE-GATE` for the (recommended-not-enforced) fee-source cap.
 - **`ASSUME-NO-FEE-BUMP` (TM S21).** Radiant supports **neither RBF nor CPFP** (verified against
   `Radiant-Core` source and a live mainnet node — citations inline in `threat-model.md` S21 and
@@ -161,7 +161,7 @@ the seams an audit would certify before they are enabled:
 
 | Gate | Defaults off | Where |
 |---|---|---|
-| `enable_autonomous_mainnet_custody` | unattended mainnet asset-claim broadcast (additionally unreachable — no entrypoint arms it) | `gravity/watch/claim_executor.py`, `watch/run.py` |
+| `enable_autonomous_mainnet_custody` | unattended mainnet asset-claim broadcast (the watchtower sets it only with `--arm-claim`) | `gravity/watch/claim_executor.py`, `watch/run.py` |
 | `require_measured` margins (`MEDIUM-1`) | a real-value ETH swap on *estimated* margins | `gravity/swap_coordinator.py` |
 | value-scaled claim burial vs `accept_flat_burial` | a non-dust swap reorg-reversible at flat burial | `gravity/swap_coordinator.py` |
 | durable seen-store default (was `accept_nondurable_seen`) | replay/free-option window across restart | `gravity/seen_store.py`, value harnesses |
@@ -336,7 +336,7 @@ these would otherwise be missed).
 ### 9.3 Watchtower
 | ID | Sev | Status | Residual | Where |
 |---|---|---|---|---|
-| `WATCH-AUTONOMY-GATE` | high | deferred | Autonomy beyond dust is audit-gated; the v2 BTC refund is dormant-by-construction + dust-capped (10,000 sats); the claim executor is additionally unreachable from any entrypoint | `watch/executor.py`, `watch/run.py` |
+| `WATCH-AUTONOMY-GATE` | high | deferred | Autonomy beyond dust is audit-gated; the v2 BTC refund is dormant-by-construction + dust-capped (10,000 sats); the claim executor is reached only with `--arm-claim`, off by default | `watch/executor.py`, `watch/run.py` |
 | `WATCH-TWO-PARTY` | high | open | No genuine two-party adversarial run — every run so far is single-operator (plumbing proof, not adversarial proof). Verifier tooling exists (`scripts/swap_run_verify.py`) but has only checked single-operator runs | `watch/README.md` |
 | `WATCH-COFIRE` | medium | accepted | Below-quorum-inside-window can co-fire claim+refund into a "hold-that-loses" (accepted: hold + CRITICAL operator fallback) | `watch/README.md` |
 | `WATCH-ETH-SINGLESRC` | medium | open | Single-source ETH detection/finality in the tower (no ETH quorum — `MultiSourceEthRpc` is the still-open analogue of the shipped RXD quorum) — can *delay* a page, never lose one | `watch/eth_adapters.py` |

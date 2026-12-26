@@ -75,6 +75,16 @@ it does **not** block **risk you knowingly take**.
   affirmative consent the no-op removed. (B) resolves that: caps become consented defaults; arming
   is the single required affirmative act.
 
+## Wiring (the watchtower's `--arm-claim`)
+
+The tower can now arm the executor, off by default. Arming takes `--arm-claim` and
+`--acknowledge-unaudited-swap-stack`, a fee wallet and a cap, and on a value-bearing Radiant network
+an explicit `--claim-max-photons`, measured margins with a reorg cost and two ElectrumX operators.
+The CLI is stricter than the library in one place this note describes: it takes the fee inputs from a
+`CappedFeeWalletSource` it builds itself, and offers no way to set `accept_unbounded_reorg_risk`. It
+claims plain RXD on BTC swaps only. See the
+[runbook](../../runbooks/watchtower-operations.md#arming-the-autonomous-claim).
+
 ## Consequences
 
 - The doc record is corrected: `threat-model.md` no longer says "no ClaimExecutor in v1";

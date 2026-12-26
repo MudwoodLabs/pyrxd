@@ -38,9 +38,9 @@ When the pool is empty or the cap is reached, :meth:`next_fee_input` raises
 :class:`FeePoolExhaustedError` (fail-closed): the caller pages / refuses the autonomous action
 rather than dipping into a larger wallet.
 
-**Build-now, arm-never (pre-audit).** This primitive is built and tested so the trust boundary
-exists in code, but wire NO real pool key into a running tower until the external security audit
-clears. Until then it is exercised only with throwaway pools in tests.
+**Before an external audit.** ``pyrxd-watchtower --arm-claim`` builds a pool of this kind from a
+dedicated fee wallet. That flag is off by default and needs the operator to acknowledge that the
+swap stack has had no external audit.
 """
 
 from __future__ import annotations

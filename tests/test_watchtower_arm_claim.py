@@ -1,0 +1,1019 @@
+"""``--arm-claim``: the autonomous claim armed from the watchtower's own entry point.
+
+Everything goes through ``_amain``. The fakes sit at the network clients: the ElectrumX client, the
+BTC funding sources, the Esplora reads and the refund broadcaster. Keys are generated, the BTC claim
+is a real signed transaction (``tests._fake_btc_chain``) and the Radiant claim is the real one the
+leg builds.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pyrxd.btc_wallet import taproot as t
+from pyrxd.constants import GENESIS_BLOCK_HASHES, Network
+from pyrxd.gravity.htlc_covenant import (
+    build_htlc_covenant_ft,
+    build_htlc_covenant_nft,
+    build_htlc_covenant_rxd,
+)
+from pyrxd.gravity.swap_coordinator import MarginPolicy
+from pyrxd.gravity.swap_state import NegotiatedTerms, RecordRole, SwapRecord, SwapState
+from pyrxd.gravity.watch import CallbackAlertChannel, Decision, ExecOutcome, Intent, adapters, claim_arming
+from pyrxd.gravity.watch import run as w
+from pyrxd.gravity.watch.claim_context import write_claim_context
+from pyrxd.gravity.watch.claim_fee_pool import MAX_FETCHED_CANDIDATES, load_claim_fee_pool
+from pyrxd.gravity.watch.executor import PresignedRefund
+from pyrxd.hash import hash256
+from pyrxd.keys import PrivateKey
+from pyrxd.network.bitcoin import MultiSourceBtcFundingReader
+from pyrxd.network.electrumx import UtxoRecord
+from pyrxd.network.source_identity import source_key
+from pyrxd.script.script import Script
+from pyrxd.security.errors import NetworkError, PolicyRejection, ValidationError
+from pyrxd.transaction.transaction import Transaction
+from pyrxd.transaction.transaction_input import TransactionInput
+from pyrxd.transaction.transaction_output import TransactionOutput
+from tests._fake_btc_chain import REFUND_SPK, FakeBtcChain, FakeBtcSource, _xonly
+
+_OPERATORS = ("alpha", "beta", "gamma")
+_ESPLORAS = ("https://esplora.one.example", "https://esplora.two.example", "https://esplora.three.example")
+_AMOUNT = 4_000_000
+_FEE_INPUT = 5_000_000
+_TIP = 1_000
+_REF = b"\xab" * 32 + b"\x00\x00\x00\x00"
+
+
+def _funding(spk: bytes, value: int) -> tuple[str, bytes]:
+    tx = Transaction(
+        tx_inputs=[
+            TransactionInput(source_txid=os.urandom(32).hex(), source_output_index=0, unlocking_script=Script(b""))
+        ],
+        tx_outputs=[TransactionOutput(Script(spk), value)],
+    )
+    raw = tx.serialize()
+    return hash256(raw)[::-1].hex(), raw
+
+
+def _sh(spk: bytes) -> bytes:
+    return hashlib.sha256(spk).digest()[::-1]
+
+
+class _Op:
+    """One operator's server: what it says, and how it misbehaves."""
+
+    def __init__(self, chain: _Radiant, name: str) -> None:
+        self.chain = chain
+        self.url = f"wss://electrum.{name}.example"
+        self.lies: set[str] = set()
+        self.genesis = GENESIS_BLOCK_HASHES["mainnet"]
+        self.broadcasts: list[bytes] = []
+        self.listings = 0
+
+    async def _enter(self, timeout: float) -> None:
+        if "down" in self.lies:
+            raise NetworkError("connection refused")
+        if "hang" in self.lies:
+            await asyncio.sleep(timeout)  # what the real client's request timeout does
+            raise NetworkError("ElectrumX request timed out")
+
+
+class _FakeElectrumX:
+    def __init__(self, op: _Op, timeout: float) -> None:
+        self.op = op
+        self.timeout = timeout
+        self.source_key = source_key(op.url)
+
+    async def __aenter__(self) -> _FakeElectrumX:
+        return self
+
+    async def __aexit__(self, *_a: Any) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+    async def assert_chain(self, expected: str) -> str:
+        await self.op._enter(self.timeout)
+        if self.op.genesis != expected:
+            raise ValidationError("ElectrumX endpoint is on the wrong chain")
+        return expected
+
+    async def get_tip_height(self) -> int:
+        await self.op._enter(self.timeout)
+        return 1 if "low-tip" in self.op.lies else _TIP
+
+    async def get_transaction_verbose(self, txid: Any) -> dict:
+        await self.op._enter(self.timeout)
+        txid = str(txid)
+        if "hide" in self.op.lies or txid not in self.op.chain.confs:
+            raise NetworkError("unknown transaction")
+        confs = self.op.chain.confs[txid]
+        if "under-depth" in self.op.lies:
+            confs = 1
+        if "over-depth" in self.op.lies:
+            confs = 100_000
+        return {"confirmations": confs}
+
+    async def get_utxos(self, script_hash: bytes) -> list[UtxoRecord]:
+        await self.op._enter(self.timeout)
+        if "stuck-listing" in self.op.lies:
+            await asyncio.sleep(3600)  # past every timeout of its own
+        self.op.listings += 1
+        if "hide" in self.op.lies:
+            return []
+        listed = list(self.op.chain.utxos.get(bytes(script_hash), []))
+        if "invent" in self.op.lies:
+            # An earlier output of the same value, at the covenant or at the fee wallet.
+            listed += [
+                UtxoRecord(tx_hash=os.urandom(32).hex(), tx_pos=0, value=value, height=1)
+                for value in sorted({int(u.value) for u in listed})
+            ]
+        return listed
+
+    async def get_transaction(self, txid: Any) -> bytes:
+        await self.op._enter(self.timeout)
+        raw = self.op.chain.raws.get(str(txid))
+        if "hide" in self.op.lies or raw is None:
+            raise NetworkError("unknown transaction")
+        return raw
+
+    async def broadcast(self, raw: bytes) -> str:
+        if "hang-broadcast" in self.op.lies:
+            await asyncio.sleep(3600)
+        await self.op._enter(self.timeout)
+        txid = hash256(bytes(raw))[::-1].hex()
+        if "refuse" in self.op.lies:
+            raise PolicyRejection("refused", code=-26, reason="mempool min fee not met")
+        self.op.broadcasts.append(bytes(raw))
+        if "drop" not in self.op.lies:
+            self.op.chain.mempool[txid] = bytes(raw)
+            self.op.chain.raws[txid] = bytes(raw)
+        return txid
+
+
+class _Radiant:
+    def __init__(self, operators: int = 2) -> None:
+        self.utxos: dict[bytes, list[UtxoRecord]] = {}
+        self.raws: dict[str, bytes] = {}
+        self.confs: dict[str, int] = {}
+        self.mempool: dict[str, bytes] = {}
+        self.ops = [_Op(self, name) for name in _OPERATORS[:operators]]
+        self.opened: list[_FakeElectrumX] = []
+
+    def fund(self, spk: bytes, value: int, confs: int = 10) -> str:
+        txid, raw = _funding(spk, value)
+        self.raws[txid] = raw
+        self.confs[txid] = confs
+        self.utxos.setdefault(_sh(spk), []).append(
+            UtxoRecord(tx_hash=txid, tx_pos=0, value=value, height=_TIP - confs + 1)
+        )
+        return txid
+
+    def client(self, urls: list[str], **kw: Any) -> _FakeElectrumX:
+        (op,) = [o for o in self.ops if o.url == urls[0]]
+        client = _FakeElectrumX(op, kw.get("timeout", 30.0))
+        self.opened.append(client)
+        return client
+
+    @property
+    def sent(self) -> set[bytes]:
+        return {raw for op in self.ops for raw in op.broadcasts}
+
+
+class _Mux:
+    """One BTC source over several fake chains, routed by the txid asked about."""
+
+    def __init__(self, sources: list[FakeBtcSource]) -> None:
+        self.sources = sources
+        self.source_key = sources[0].source_key
+
+    def _for(self, txid: str) -> FakeBtcSource:
+        for source in self.sources:
+            if txid == source.chain.funding_txid or txid in source.chain.raws:
+                return source
+        return self.sources[0]
+
+    async def outpoint_spender(self, txid: str, vout: int) -> Any:
+        return await self._for(txid).outpoint_spender(txid, vout)
+
+    async def confirmations(self, txid: str) -> int:
+        return await self._for(txid).confirmations(txid)
+
+    async def tx_block(self, txid: str) -> Any:
+        return await self._for(txid).tx_block(txid)
+
+
+class _World:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, operators: int = 2) -> None:
+        self.dir = tmp_path / "records"
+        self.dir.mkdir()
+        self.rxd = _Radiant(operators)
+        self.chains: list[FakeBtcChain] = []
+        self.pages: list[Any] = []
+        self.refunds: list[bytes] = []
+        self.fee_key = PrivateKey(os.urandom(32))
+        self.fee_spk = b"\x76\xa9\x14" + self.fee_key.public_key().hash160() + b"\x88\xac"
+        self.wif_file = tmp_path / "fee.wif"
+        self.wif_file.write_text(self.fee_key.wif(network=Network.MAINNET))
+        self.wif_file.chmod(0o600)
+        #: Per Esplora index: how its outspend read and its funding source misbehave.
+        self.esplora_lies: dict[int, str] = {}
+        self.esplora_sources: list[list[FakeBtcSource]] = [[], [], []]
+        self.covenants: dict[str, Any] = {}
+        self.btc_timeouts: list[Any] = []
+        self.hanging_esplora: int | None = None
+        monkeypatch.setattr(w, "ElectrumXClient", self.rxd.client)
+        monkeypatch.setattr(w, "_build_funding_reader", self._reader)
+        monkeypatch.setattr(w, "mempool_space_outspend", self._outspend)
+        monkeypatch.setattr(adapters, "mempool_space_tx_hex", self._tx_hex)
+        monkeypatch.setattr(w, "_build_alert_channel", lambda args, session: CallbackAlertChannel(self._page))
+        refunds = self.refunds
+
+        class _Refunds:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+            async def broadcast(self, raw: bytes) -> str:
+                refunds.append(bytes(raw))
+                return t.btc_txid_from_raw(raw)
+
+            async def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(w, "MempoolSpaceBroadcaster", _Refunds)
+
+    async def _page(self, page: Any) -> None:
+        self.pages.append(page)
+
+    def said(self, swap_id: str = "swap-1") -> str:
+        return " ".join(p.message for p in self.pages if p.swap_id == swap_id)
+
+    def fund_fee_wallet(self, value: int = _FEE_INPUT) -> str:
+        return self.rxd.fund(self.fee_spk, value)
+
+    def _reader(self, network: str, esploras: list[str], quorum: int, timeout_s: Any = None) -> Any:
+        self.btc_timeouts.append(timeout_s)
+        if not self.chains:
+            # A run that gets this far with no swap set up should fail on what it did, not here.
+            return MultiSourceBtcFundingReader([FakeBtcSource(FakeBtcChain()) for _ in range(3)], quorum=2)
+        readers = [_Mux(sources) for sources in self.esplora_sources]
+        return MultiSourceBtcFundingReader(readers, quorum=min(quorum, 3))
+
+    def _chain_of(self, txid: str) -> FakeBtcChain:
+        return next(c for c in self.chains if txid == c.funding_txid or txid in c.raws)
+
+    async def _outspend(
+        self, session: Any, base_url: str, txid: str, vout: int, timeout_s: float = 15.0
+    ) -> tuple[bool, str | None]:
+        self.btc_timeouts.append(timeout_s)
+        if self.hanging_esplora == _ESPLORAS.index(base_url):
+            await asyncio.sleep(timeout_s)
+            raise NetworkError("timed out")
+        lie = self.esplora_lies.get(_ESPLORAS.index(base_url))
+        if lie == "down":
+            raise NetworkError("connection refused")
+        if lie == "bogus":
+            return True, "ee" * 32
+        spender = self._chain_of(txid).confirmed_spender()
+        return (False, None) if lie == "hide" or spender is None else (True, spender)
+
+    async def _tx_hex(self, session: Any, base_url: str, txid: str, **_kw: Any) -> bytes | None:
+        if self.esplora_lies.get(_ESPLORAS.index(base_url)) is not None:
+            return None
+        return self._chain_of(txid).raws.get(txid)
+
+    def lie_esplora(self, index: int, kind: str) -> None:
+        self.esplora_lies[index] = kind
+        for source in self.esplora_sources[index]:
+            if kind == "down":
+                source.down = True
+            elif kind in ("hide", "bogus"):
+                source.hide_spender = True
+            elif kind == "deep":
+                source.lie_depth = 10_000
+
+    def swap(
+        self,
+        swap_id: str = "swap-1",
+        *,
+        variant: str = "rxd",
+        claimed: bool = True,
+        state: SwapState = SwapState.BOTH_LOCKED,
+        pin: bool | str = True,
+        sidecar: bool = True,
+        role: RecordRole = RecordRole.TAKER,
+    ) -> SwapRecord:
+        chain = FakeBtcChain()
+        chain.locator = replace(chain.locator, network="bc")
+        self.chains.append(chain)
+        for sources in self.esplora_sources:
+            sources.append(FakeBtcSource(chain))
+        if claimed:
+            chain.submit(chain.claim_tx())
+            chain.mine(20)
+        else:
+            chain.mine(20)
+        taker, maker = os.urandom(20), os.urandom(20)
+        common = {"taker_pkh": taker, "maker_pkh": maker, "hashlock": chain.hashlock, "refund_csv": 144}
+        ref = {"genesis_txid": _REF[:32][::-1].hex(), "genesis_vout": 0}
+        if variant == "rxd":
+            covenant = build_htlc_covenant_rxd(amount=_AMOUNT, **common)
+        elif variant == "ft":
+            covenant = build_htlc_covenant_ft(amount=_AMOUNT, **ref, **common)
+        else:
+            covenant = build_htlc_covenant_nft(nft_carrier_value=_AMOUNT, **ref, **common)
+        terms = NegotiatedTerms(
+            hashlock=chain.hashlock,
+            btc_sats=100_000,
+            radiant_amount=_AMOUNT,
+            t_btc=chain.timeout,
+            t_rxd=t.Timelock(144, t.TimeUnit.BLOCKS),
+            asset_variant=variant,
+            genesis_ref=b"" if variant == "rxd" else _REF,
+            taker_dest_hash=covenant.expected_taker_hash,
+            maker_dest_hash=covenant.expected_maker_hash,
+            btc_claim_pubkey_xonly=_xonly(chain.maker),
+            btc_refund_pubkey_xonly=_xonly(chain.taker),
+        )
+        outpoint = None
+        if pin:
+            txid = self.rxd.fund(covenant.funded_spk, _AMOUNT)
+            outpoint = f"{txid}:0" if pin is True else str(pin)
+        record = SwapRecord(
+            state=state,
+            terms=terms,
+            counterchain_locator=chain.locator,
+            radiant_covenant_outpoint=outpoint,
+            radiant_covenant_spk_hex=covenant.funded_spk.hex() if pin else None,
+            role=role,
+        )
+        path = self.dir / f"{swap_id}.json"
+        path.write_text(json.dumps(record.to_dict()))
+        if sidecar:
+            write_claim_context(record_path=path, taker_pkh=taker, maker_pkh=maker)
+        self.covenants[swap_id] = covenant
+        return record
+
+    def argv(self, *extra: str, drop: tuple[str, ...] = (), operators: int | None = None) -> list[str]:
+        """The full honest mainnet command line; *drop* removes a flag and its value."""
+        pairs: list[tuple[str, ...]] = [("--records-dir", str(self.dir))]
+        pairs += [("--rxd-electrumx-url", op.url) for op in self.rxd.ops[:operators]]
+        pairs += [("--mempool-base-url", _ESPLORAS[0])]
+        pairs += [("--esplora-url", url) for url in _ESPLORAS[1:]]
+        pairs += [
+            ("--measured",),
+            ("--rxd-block-interval-fast-s", "36"),
+            ("--rxd-reorg-cost-per-block", "100000000"),
+            ("--arm-claim",),
+            ("--acknowledge-unaudited-swap-stack",),
+            ("--claim-max-photons", str(_AMOUNT)),
+            ("--claim-fee-wif-file", str(self.wif_file)),
+            ("--claim-fee-cap-photons", "20000000"),
+            ("--once",),
+        ]
+        return [word for pair in pairs if pair[0] not in drop for word in pair] + list(extra)
+
+    def assert_one_claim(self, swap_id: str = "swap-1") -> None:
+        covenant = self.covenants[swap_id]
+        claims = [
+            tx
+            for tx in (Transaction.from_hex(raw) for raw in self.rxd.sent)
+            if tx.outputs[0].locking_script.serialize() == covenant.taker_holder_script
+        ]
+        assert len(claims) == 1, (len(claims), self.said(swap_id))
+        assert len(claims[0].outputs) == 1 and claims[0].outputs[0].satoshis == _AMOUNT
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _World:
+    return _World(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def three(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _World:
+    return _World(tmp_path, monkeypatch, operators=3)
+
+
+class _WarpLoop(asyncio.SelectorEventLoop):
+    """A loop whose clock jumps to the next timer instead of sleeping to it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._jumped = 0.0
+        select = self._selector.select
+
+        def warp(timeout: float | None = None) -> Any:
+            if not timeout or timeout < 0:
+                return select(timeout)
+            events = select(0)
+            if not events:
+                self._jumped += timeout
+            return events
+
+        self._selector.select = warp  # type: ignore[method-assign]
+
+    def time(self) -> float:
+        return super().time() + self._jumped
+
+
+def _warp(coro: Any) -> Any:
+    loop = _WarpLoop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
+def _ticks(monkeypatch: pytest.MonkeyPatch, count: int, before: Any = None) -> list[float]:
+    """Run *count* ticks without waiting between them; *before(n)* runs at the start of tick n.
+    Returns the list the loop-clock duration of each finished tick is appended to."""
+    real = w.run_loop
+    seconds: list[float] = []
+
+    async def run_loop(reconciler: Any, **kw: Any) -> int:
+        hook, beat, started, n = kw["on_tick_start"], kw["on_heartbeat"], [0.0], [0]
+
+        def on_tick_start() -> None:
+            n[0] += 1
+            if before is not None:
+                before(n[0])
+            if hook is not None:
+                hook()
+            started[0] = asyncio.get_running_loop().time()
+
+        def on_heartbeat(i: int, results: Any) -> None:
+            seconds.append(asyncio.get_running_loop().time() - started[0])
+            beat(i, results)
+
+        kw.update(on_tick_start=on_tick_start, on_heartbeat=on_heartbeat, max_iterations=count, interval_s=0)
+        return await real(reconciler, **kw)
+
+    monkeypatch.setattr(w, "run_loop", run_loop)
+    return seconds
+
+
+# --------------------------------------------------------------------------- off by default
+
+
+async def test_a_default_run_builds_no_claim_executor_and_opens_no_fee_wallet(world, monkeypatch) -> None:
+    world.swap()
+    world.fund_fee_wallet()
+
+    def never(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("the claim is not armed")
+
+    monkeypatch.setattr(w, "build_claim_executor", never)
+    monkeypatch.setattr(w, "read_secret_file", never)
+    urls = [word for op in world.rxd.ops for word in ("--rxd-electrumx-url", op.url)]
+    esploras = ["--mempool-base-url", _ESPLORAS[0], "--esplora-url", _ESPLORAS[1], "--esplora-url", _ESPLORAS[2]]
+    assert await w._amain(["--records-dir", str(world.dir), *urls, *esploras, "--once"]) == 0
+    assert not world.rxd.sent
+    assert "did NOT attempt a claim" in world.said()
+    assert all(c.timeout == 30.0 for c in world.rxd.opened)
+    assert set(world.btc_timeouts) == {None, 15.0}
+
+
+# --------------------------------------------------------------------------- the honest path
+
+
+async def test_an_armed_tick_broadcasts_exactly_one_claim_paying_the_taker(world) -> None:
+    world.swap()
+    world.fund_fee_wallet()
+    assert await w._amain(world.argv()) == 0
+    world.assert_one_claim()
+    assert "broadcast the covenant claim" in world.said()
+    assert all(c.timeout == claim_arming.CLAIM_CLIENT_TIMEOUT_S for c in world.rxd.opened)
+    assert set(world.btc_timeouts) == {claim_arming.CLAIM_CLIENT_TIMEOUT_S}
+
+
+async def test_the_armed_executor_is_built_as_the_tower_is_configured(world, monkeypatch) -> None:
+    """The settings no tick here shows: the depth corroborator, single-source reads, the ceiling."""
+    built: list[Any] = []
+    real = w.build_claim_executor
+
+    async def build(**kw: Any) -> Any:
+        built.append(await real(**kw))
+        return built[-1]
+
+    monkeypatch.setattr(w, "build_claim_executor", build)
+    world.swap()
+    world.fund_fee_wallet()
+    assert await w._amain(world.argv("--accept-single-source")) == 0
+    (executor,) = built
+    assert isinstance(executor._rxd_depth_corroborator, adapters.MultiSourceRxdChainSource)
+    assert executor._accept_single_source is False and executor._accept_unbounded is False
+    assert executor._claim_dust_ceiling == _AMOUNT and executor._reorg_cost_per_block == 100_000_000
+
+
+def test_a_claim_already_sent_is_not_built_again(world, monkeypatch, caplog) -> None:
+    world.swap()
+    world.fund_fee_wallet()
+    world.fund_fee_wallet()
+    _ticks(monkeypatch, 3)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    world.assert_one_claim()
+    assert "already broadcast" in world.said()
+
+
+# --------------------------------------------------------------------------- refusals
+
+
+@pytest.mark.parametrize(
+    ("drop", "extra", "match"),
+    [
+        (("--acknowledge-unaudited-swap-stack",), (), "no external audit"),
+        (("--claim-fee-wif-file",), (), "needs --claim-fee-wif-file"),
+        (("--claim-fee-cap-photons",), (), "needs --claim-fee-cap-photons"),
+        (("--claim-max-photons",), (), "needs --claim-max-photons"),
+        ((), ("--claim-max-photons", "0"), "--claim-max-photons must be a positive"),
+        ((), ("--network", "signet"), "needs --network bc"),
+        (("--measured", "--rxd-block-interval-fast-s", "--rxd-reorg-cost-per-block"), (), "needs --measured"),
+        (("--rxd-reorg-cost-per-block",), ("--accept-flat-burial",), "needs a reorg cost"),
+        ((), ("--quorum", "1"), "needs --quorum 2"),
+        ((), ("--rxd-quorum", "1"), "needs --rxd-quorum 2"),
+    ],
+)
+async def test_each_refusal_comes_before_any_network_io(world, drop, extra, match) -> None:
+    world.swap()
+    world.fund_fee_wallet()
+    with pytest.raises(ValidationError, match=match):
+        await w._amain(world.argv(*extra, drop=drop))
+    assert not world.rxd.opened and not world.rxd.sent
+
+
+async def test_one_operator_is_refused_even_with_the_single_source_flags(world) -> None:
+    for extra in ((), ("--accept-single-source", "--auto-refund-on-single-source")):
+        with pytest.raises(ValidationError, match="servers of two operators"):
+            await w._amain(world.argv(*extra, operators=1))
+    for flag in ("--quorum", "--rxd-quorum"):
+        with pytest.raises(ValidationError, match=f"needs {flag} 2"):
+            await w._amain(world.argv(flag, "1", "--accept-single-source", "--auto-refund-on-single-source"))
+    assert not world.rxd.opened
+
+
+async def test_a_wif_file_that_does_not_hold_a_wif_refuses_to_start(world) -> None:
+    secret = "not-a-wif-" + os.urandom(8).hex()
+    world.wif_file.write_text(secret)
+    with pytest.raises(ValidationError, match="valid WIF") as info:
+        await w._amain(world.argv())
+    assert secret not in str(info.value)
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+    assert not world.rxd.opened
+
+
+def test_every_claim_flag_is_refused_without_arm_claim(tmp_path: Path) -> None:
+    parser = w._build_parser()
+    group = next(g for g in parser._action_groups if (g.title or "").startswith("autonomous claim"))
+    actions = [a for a in group._group_actions if a.dest != "arm_claim"]
+    assert sorted(a.dest for a in actions) == sorted(w._CLAIM_FLAGS)
+    named = {a.dest for a in parser._actions for o in a.option_strings if o.startswith("--claim")}
+    assert named and named <= set(w._CLAIM_FLAGS)
+    for action in actions:
+        flag = action.option_strings[0]
+        # The parser's own default where it has one: presence is what is refused.
+        value = [] if action.nargs == 0 else [str(action.default if action.default is not None else 1)]
+        argv = ["--records-dir", str(tmp_path), flag, *value]
+        with pytest.raises(ValidationError, match=f"{flag} only apply with --arm-claim"):
+            w._check_claim_args(w._parse_args(argv), MarginPolicy.estimated())
+    assert w._check_claim_args(w._parse_args(["--records-dir", str(tmp_path)]), MarginPolicy.estimated()) is None
+
+
+# --------------------------------------------------------------------------- the Radiant network drives the gates
+
+
+async def test_the_radiant_network_not_the_bitcoin_one_drives_the_gates(world) -> None:
+    for op in world.rxd.ops:
+        op.genesis = GENESIS_BLOCK_HASHES["testnet"]
+    with pytest.raises(ValidationError, match="needs --claim-max-photons"):
+        await w._amain(world.argv("--network", "signet", "--rxd-network", "testnet", drop=("--claim-max-photons",)))
+    with pytest.raises(ValidationError, match="needs --network bc"):
+        await w._amain(world.argv("--network", "signet"))
+    # testnet is value-bearing for the claim, but Bitcoin's network need not be mainnet.
+    world.swap()
+    world.fund_fee_wallet()
+    assert await w._amain(world.argv("--network", "signet", "--rxd-network", "testnet")) == 0
+    world.assert_one_claim()
+
+
+async def test_regtest_needs_no_mainnet_flags(world) -> None:
+    for op in world.rxd.ops:
+        op.genesis = GENESIS_BLOCK_HASHES["regtest"]
+    world.swap()
+    world.fund_fee_wallet()
+    drop = ("--measured", "--rxd-block-interval-fast-s", "--rxd-reorg-cost-per-block", "--claim-max-photons")
+    assert await w._amain(world.argv("--rxd-network", "regtest", drop=drop)) == 0
+    world.assert_one_claim()
+
+
+async def test_servers_on_another_chain_refuse_to_start(world) -> None:
+    world.swap()
+    for op in world.rxd.ops:
+        op.genesis = GENESIS_BLOCK_HASHES["testnet"]
+    with pytest.raises(ValidationError, match="wrong chain"):
+        await w._amain(world.argv())
+
+
+async def test_a_network_without_a_genesis_constant_refuses_only_mainnet(world, monkeypatch) -> None:
+    real = claim_arming.genesis_hash_for
+    monkeypatch.setattr(claim_arming, "genesis_hash_for", lambda n: None if n == "signet-like" else real(n))
+    client = world.rxd.client([world.rxd.ops[0].url])
+    with pytest.raises(claim_arming.WrongChainError, match="mainnet"):
+        await claim_arming.ChainProvenClient(client, "signet-like").prove()
+    world.rxd.ops[0].genesis = "00" * 32
+    await claim_arming.ChainProvenClient(client, "signet-like").prove()
+
+
+# --------------------------------------------------------------------------- what is not claimed
+
+
+@pytest.mark.parametrize("network", ["mainnet", "regtest"])
+@pytest.mark.parametrize("variant", ["ft", "nft"])
+async def test_a_token_swap_broadcasts_nothing_and_pages(world, variant, network) -> None:
+    for op in world.rxd.ops:
+        op.genesis = GENESIS_BLOCK_HASHES[network]
+    world.swap(variant=variant)
+    world.fund_fee_wallet()
+    assert await w._amain(world.argv("--rxd-network", network)) == 0
+    assert not world.rxd.sent and world.said()
+
+
+async def test_an_eth_swap_broadcasts_nothing_and_pages(world) -> None:
+    record = world.swap(sidecar=False)
+    eth = replace(
+        record.terms,
+        counter_chain="eth",
+        value_amount=10**15,
+        eth_timeout_unix_s=4_000_000_000,
+        btc_claim_pubkey_xonly=b"\x00" * 32,
+        btc_refund_pubkey_xonly=b"\x00" * 32,
+    )
+    path = world.dir / "swap-1.json"
+    path.write_text(json.dumps(replace(record, terms=eth, counterchain_locator=None).to_dict()))
+    world.fund_fee_wallet()
+    assert await w._amain(world.argv()) == 0
+    assert not world.rxd.sent and world.said()
+
+
+def _due() -> Decision:
+    return Decision(Intent.PAGE_CLAIM, reason="due", recommended_action="claim", autonomous_asset_claim=True)
+
+
+@pytest.mark.parametrize(
+    ("change", "kind"),
+    [
+        ({"variant": "ft"}, "not_claimed_automatically"),
+        ({"variant": "nft"}, "not_claimed_automatically"),
+        ({"role": RecordRole.MAKER, "sidecar": False}, "not_the_takers"),
+        ({"pin": False, "state": SwapState.BTC_LOCKED}, "covenant_unpinned"),
+        ({"pin": "<unverifiable>", "state": SwapState.PARAMS_MISMATCH}, "covenant_unpinned"),
+    ],
+)
+async def test_the_wrapper_declines_before_it_arms(world, change, kind) -> None:
+    record = world.swap(**change)
+
+    async def arm() -> Any:
+        raise AssertionError("must not arm for a swap it will not claim")
+
+    executor = claim_arming.ArmedClaimExecutor(arm)
+    assert await executor.execute("swap-1", record, _due()) is ExecOutcome.DECLINED
+    reason = executor.take_reason("swap-1")
+    assert reason is not None and reason.kind == kind
+
+
+async def test_a_pinned_rxd_record_reaches_the_arm(world) -> None:
+    record = world.swap()
+
+    async def arm() -> Any:
+        raise NetworkError("down")
+
+    executor = claim_arming.ArmedClaimExecutor(arm)
+    assert await executor.execute("swap-1", record, _due()) is ExecOutcome.DECLINED
+    assert executor.take_reason("swap-1").kind == "not_armed"
+
+
+async def test_an_unpinned_record_broadcasts_nothing_and_pages(world) -> None:
+    world.swap(pin=False, state=SwapState.BTC_LOCKED)
+    world.fund_fee_wallet()
+    assert await w._amain(world.argv()) == 0
+    assert not world.rxd.sent and world.said()
+
+
+async def test_an_arming_attempt_is_bounded(world) -> None:
+    async def arm() -> Any:
+        await asyncio.sleep(3600)
+
+    executor = claim_arming.ArmedClaimExecutor(arm, arm_timeout_s=0.05)
+    assert await asyncio.wait_for(executor.try_arm(), 5) is False
+
+
+# --------------------------------------------------------------------------- refund and claim together
+
+
+async def test_refund_and_claim_each_act_on_their_own_swap(world) -> None:
+    world.swap("swap-1")
+    refund = world.swap("swap-2", claimed=False, state=SwapState.BTC_LOCKED, pin=False, sidecar=False)
+    chain = world.chains[1]
+    raw = t.build_refund_tx(
+        locator=chain.locator,
+        refund_privkey=chain.taker._privkey.unsafe_raw_bytes(),
+        timeout=chain.timeout,
+        to_scriptpubkey=REFUND_SPK,
+        fee_sats=95_000,
+        aux_rand=t.fresh_aux_rand(),
+    )
+    assert refund.terms.t_btc == chain.timeout
+    (world.dir / "swap-2.refund.json").write_text(json.dumps(PresignedRefund(raw, "swap-2").to_dict()))
+    world.fund_fee_wallet()
+    assert await w._amain(world.argv("--refund-spk", REFUND_SPK.hex(), "--audit-cleared")) == 0
+    world.assert_one_claim("swap-1")
+    assert world.refunds == [raw], world.said("swap-2")
+    assert len(world.rxd.sent) == 1
+
+
+# --------------------------------------------------------------------------- one lying server
+
+_AT = pytest.mark.parametrize("at", [0, -1], ids=["first", "last"])
+_RADIANT_LIES = ("hide", "under-depth", "invent", "down", "low-tip", "refuse", "drop", "wrong-chain")
+
+
+def _lie(op: _Op, kind: str) -> None:
+    if kind == "wrong-chain":
+        op.genesis = GENESIS_BLOCK_HASHES["testnet"]
+    else:
+        op.lies.add(kind)
+
+
+@_AT
+@pytest.mark.parametrize("kind", _RADIANT_LIES)
+async def test_one_lying_radiant_operator_does_not_stop_the_claim(three, kind, at) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    _lie(three.rxd.ops[at], kind)
+    assert await w._amain(three.argv()) == 0
+    three.assert_one_claim()
+
+
+@_AT
+@pytest.mark.parametrize("kind", [*_RADIANT_LIES, "over-depth"])
+async def test_one_lying_radiant_operator_cannot_trigger_a_claim(three, kind, at) -> None:
+    three.swap(claimed=False)
+    three.fund_fee_wallet()
+    _lie(three.rxd.ops[at], kind)
+    assert await w._amain(three.argv()) == 0
+    assert not three.rxd.sent
+
+
+@_AT
+async def test_an_operator_over_reporting_depth_stops_the_claim_and_pages(three, at) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    three.rxd.ops[at].lies.add("over-depth")
+    assert await w._amain(three.argv()) == 0
+    assert not three.rxd.sent and three.said()
+
+
+@_AT
+@pytest.mark.parametrize("kind", ["down", "hang"])
+def test_with_two_operators_one_that_gives_no_answer_stops_the_claim_and_pages(world, monkeypatch, kind, at) -> None:
+    """The observer's RXD quorum is two, so two operators have none to spare."""
+    world.swap()
+    world.fund_fee_wallet()
+    world.rxd.ops[at].lies.add(kind)
+    _ticks(monkeypatch, 1)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    assert not world.rxd.sent and "quorum" in world.said()
+
+
+@_AT
+@pytest.mark.parametrize("kind", ["hide", "bogus", "down", "deep"])
+async def test_one_lying_esplora_does_not_stop_the_claim(world, kind, at) -> None:
+    world.swap()
+    world.fund_fee_wallet()
+    world.lie_esplora(at % 3, kind)
+    assert await w._amain(world.argv()) == 0
+    world.assert_one_claim()
+
+
+@_AT
+@pytest.mark.parametrize("kind", ["hide", "bogus", "down", "deep"])
+async def test_one_lying_esplora_cannot_trigger_a_claim(world, kind, at) -> None:
+    world.swap(claimed=False)
+    world.fund_fee_wallet()
+    world.lie_esplora(at % 3, kind)
+    assert await w._amain(world.argv()) == 0
+    assert not world.rxd.sent
+
+
+# --------------------------------------------------------------------------- arming later
+
+
+def test_an_empty_fee_wallet_starts_pages_and_claims_once_funded(world, monkeypatch, caplog) -> None:
+    caplog.set_level(logging.INFO)
+    world.swap()
+
+    def before(n: int) -> None:
+        if n == 2:
+            world.fund_fee_wallet()
+
+    _ticks(monkeypatch, 4, before)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    world.assert_one_claim()
+    assert "not armed" in world.said() and "broadcast the covenant claim" in world.said()
+    assert any(r.levelno == logging.CRITICAL and "NOT ARMED" in r.getMessage() for r in caplog.records)
+    assert sum("claim fee pool: 1 input(s)" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_servers_down_at_startup_do_not_stop_the_tower(world, monkeypatch) -> None:
+    world.swap()
+    world.fund_fee_wallet()
+    for op in world.rxd.ops:
+        op.lies.add("down")
+
+    def before(n: int) -> None:
+        if n == 2:
+            for op in world.rxd.ops:
+                op.lies.clear()
+
+    _ticks(monkeypatch, 3, before)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    world.assert_one_claim()
+
+
+async def test_a_record_without_a_claim_context_is_warned_about_once(world, monkeypatch, caplog) -> None:
+    world.swap(sidecar=False)
+    world.fund_fee_wallet()
+    _ticks(monkeypatch, 3)
+    assert await w._amain(world.argv(drop=("--once",))) == 0
+    assert sum("has no swap-1.claim.json" in r.getMessage() for r in caplog.records) == 1
+    assert not world.rxd.sent
+
+
+def test_the_missing_context_listing_never_raises(tmp_path: Path) -> None:
+    warned: set[str] = set()
+    claim_arming.warn_missing_contexts(tmp_path / "absent", tmp_path / "absent", warned)
+    assert warned == set()
+
+
+@_AT
+def test_an_operator_stuck_on_the_fee_wallet_does_not_hold_the_startup(three, monkeypatch, at) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    three.rxd.ops[at].lies.add("stuck-listing")
+
+    async def timed() -> float:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        await w._amain(three.argv())
+        return loop.time() - start
+
+    assert _warp(timed()) < 2 * claim_arming.ARM_TIMEOUT_S
+    assert claim_arming.ARM_TIMEOUT_S < 120
+
+
+# --------------------------------------------------------------------------- the tick budget
+
+
+@_AT
+def test_a_hanging_broadcast_is_bounded_and_the_second_operator_takes_the_claim(world, monkeypatch, at) -> None:
+    world.swap()
+    world.fund_fee_wallet()
+    world.rxd.ops[at].lies.add("hang-broadcast")
+    seconds = _ticks(monkeypatch, 1)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    world.assert_one_claim()
+    assert len(seconds) == 1 and seconds[0] < 30, seconds
+
+
+@_AT
+def test_one_operator_hanging_on_every_call_fits_the_tick_budget(three, monkeypatch, at) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    three.rxd.ops[at].lies.add("hang")
+    seconds = _ticks(monkeypatch, 1)
+    assert _warp(w._amain(three.argv(drop=("--once",)))) == 0
+    three.assert_one_claim()
+    assert len(seconds) == 1 and seconds[0] < claim_arming.CLAIM_TICK_WORST_CASE_S + 1 < 120, seconds
+    print(f"claim tick with one hanging operator ({at}): {seconds[0]:.0f} s")
+
+
+@pytest.mark.parametrize("which", [0, 2], ids=["first", "last"])
+def test_one_esplora_hanging_on_every_call_fits_the_tick_budget(three, monkeypatch, which) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    three.hanging_esplora = which
+    source = three.esplora_sources[which][0]
+
+    async def hang(*_a: Any, **_kw: Any) -> Any:
+        await asyncio.sleep(three.btc_timeouts[0])  # the timeout the reader was built with
+        raise NetworkError("timed out")
+
+    for name in ("outpoint_spender", "confirmations", "tx_block"):
+        setattr(source, name, hang)
+    seconds = _ticks(monkeypatch, 1)
+    assert _warp(w._amain(three.argv(drop=("--once",)))) == 0
+    three.assert_one_claim()
+    assert len(seconds) == 1 and seconds[0] < claim_arming.CLAIM_TICK_WORST_CASE_S + 1, seconds
+    print(f"claim tick with one hanging Esplora ({which}): {seconds[0]:.0f} s")
+
+
+# --------------------------------------------------------------------------- the fee pool load is bounded
+
+
+class _FeeOp:
+    """One operator's view of a fee wallet, counting what is fetched and how many at once."""
+
+    def __init__(self, name: str) -> None:
+        self.source_key = source_key(f"wss://electrum.{name}.example")
+        self.listing: list[UtxoRecord] = []
+        self.txs: dict[str, bytes] = {}
+        self.fetched: list[str] = []
+        self.busy = self.most_busy = 0
+        self.hangs = False
+
+    async def get_utxos(self, script_hash: bytes) -> list[UtxoRecord]:
+        if self.hangs:
+            await asyncio.sleep(3600)
+        return list(self.listing)
+
+    async def get_transaction(self, txid: Any) -> bytes:
+        self.fetched.append(str(txid))
+        self.busy += 1
+        self.most_busy = max(self.most_busy, self.busy)
+        try:
+            await asyncio.sleep(3600 if self.hangs else 0.001)
+        finally:
+            self.busy -= 1
+        if str(txid) not in self.txs:
+            raise NetworkError("unknown transaction")
+        return self.txs[str(txid)]
+
+
+def _fee_wallet() -> tuple[str, bytes, list[_FeeOp], str]:
+    key = PrivateKey(os.urandom(32))
+    spk = b"\x76\xa9\x14" + key.public_key().hash160() + b"\x88\xac"
+    ops = [_FeeOp(name) for name in _OPERATORS]
+    txid, raw = _funding(spk, _FEE_INPUT)
+    for op in ops:
+        op.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_FEE_INPUT, height=5))
+        op.txs[txid] = raw
+    return key.wif(network=Network.MAINNET), spk, ops, txid
+
+
+def _load_pool(wif: str, ops: list[_FeeOp]) -> Any:
+    return load_claim_fee_pool(wif=wif, clients=ops, total_cap_photons=20_000_000, max_input_photons=50_000_000)
+
+
+def _listed(value: int, height: int = 5) -> UtxoRecord:
+    return UtxoRecord(tx_hash=os.urandom(32).hex(), tx_pos=0, value=value, height=height)
+
+
+@_AT
+def test_a_flood_of_listed_outputs_is_bounded(caplog, at) -> None:
+    wif, _spk, ops, txid = _fee_wallet()
+    liar = ops[at]
+    out_of_band = [_listed(1_000) for _ in range(3000)] + [_listed(10**12) for _ in range(500)]
+    liar.listing += out_of_band + [_listed(_FEE_INPUT) for _ in range(2000)]
+    pool = _warp(_load_pool(wif, ops))
+    assert pool.next_fee_input().txid == txid
+    fetched = {t_ for op in ops for t_ in op.fetched}
+    assert len(fetched) == MAX_FETCHED_CANDIDATES and txid in fetched
+    assert not fetched & {u.tx_hash for u in out_of_band}
+    assert max(op.most_busy for op in ops) <= 8
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert sum("above max_input_photons" in m for m in warnings) == 1
+    assert len(warnings) < 12
+
+
+@_AT
+def test_an_operator_that_hangs_on_every_fetch_does_not_slow_the_load(at) -> None:
+    wif, _spk, ops, txid = _fee_wallet()
+    ops[at].hangs = True
+
+    async def timed() -> tuple[Any, float]:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        pool = await _load_pool(wif, ops)
+        return pool, loop.time() - start
+
+    pool, seconds = _warp(timed())
+    assert pool.next_fee_input().txid == txid
+    # One listing timeout, then fetches the other operators answer.
+    assert seconds < 20, seconds
+
+
+def test_the_reader_takes_the_request_timeout() -> None:
+    for network, url in (("bc", "https://mempool.space"), ("signet", "https://mempool.space/signet")):
+        readers = w._build_funding_reader(network, [url], 1, timeout_s=10.0).panel()[0]
+        assert [r._http._timeout_s for r in readers] == [10.0] * len(readers)
+        default = w._build_funding_reader(network, [url], 1).panel()[0]
+        assert {r._http._timeout_s for r in default} == {30.0}

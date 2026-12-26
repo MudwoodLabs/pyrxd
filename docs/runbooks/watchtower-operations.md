@@ -4,10 +4,10 @@ How to **run** the Gravity HTLC swap watchtower safely — start, restart, upgra
 take a maintenance window — without defeating its own safety design. For *vulnerability* handling see
 [`incident-response.md`](incident-response.md); this page is day-to-day operation.
 
-> **Posture.** The v1 watchtower is **alert-only and keyless** — it broadcasts nothing and pages the
-> operator with the exact one-shot coordinator step + deadline. The optional v2 autonomous paths (the
-> pre-signed BTC refund and the Radiant claim executor) are **dormant-by-construction and armed-by-
-> exception**; see [the as-is posture decision](../solutions/design-decisions/autonomous-claim-executor-as-is-posture.md).
+> **Posture.** By default the watchtower is **alert-only and keyless** — it broadcasts nothing and
+> pages the operator with the exact one-shot coordinator step + deadline. Two autonomous paths are off
+> unless you turn them on: the pre-signed BTC refund (`--refund-spk`) and the Radiant covenant claim
+> (`--arm-claim`, see [Arming the autonomous claim](#arming-the-autonomous-claim)). See [the as-is posture decision](../solutions/design-decisions/autonomous-claim-executor-as-is-posture.md).
 
 ## The three-process model (read this first)
 
@@ -81,8 +81,9 @@ into the same app or receiver changes nothing.
   shipped non-mainnet setup is) marks the page low-corroboration, so the executor sends nothing
   unless `--auto-refund-on-single-source` is set, and one source's "buried" is read as still
   pending: such a tower never sends the `RECONCILE` page, and near t_rxd it pages the refund as
-  unburied. A `ClaimExecutor` you wire yourself declines on the same low-corroboration mark, so
-  on such a network it never claims the covenant either. Run the coordinator step yourself once the refund is buried. The page says whether this tick's executor broadcast the refund: an
+  unburied. The autonomous claim declines on the same low-corroboration mark, so on such a network
+  it does not claim the covenant either, unless you give `--accept-single-source` (refused on
+  mainnet and testnet, where `--arm-claim` needs two sources of each kind). Run the coordinator step yourself once the refund is buried. The page says whether this tick's executor broadcast the refund: an
   alert-only or dormant tower says it did not, and the refund is then yours to send. A refund page
   for an unspent HTLC is CRITICAL, re-paged until you ACK it, once t_rxd is within
   `--safety-window-blocks` or past it (also from PARAMS_MISMATCH; from BOTH_LOCKED only once t_rxd
@@ -186,6 +187,85 @@ into the same app or receiver changes nothing.
 - **Roles change the pages.** A taker's refund is paged once the counter leg's deadline passes,
   whether or not the maker's covenant is on chain. A maker's record is paged to refund its covenant
   at t_rxd, never to run the taker's `taker_refund_btc` or `mutual_refund`.
+
+## Arming the autonomous claim
+
+Off by default. With `--arm-claim`, when the maker claims the BTC of a swap and the finality gate
+reads SAFE, the tower takes the preimage from that claim and broadcasts the Radiant covenant claim
+with a hot fee key. The swap stack has had **no external audit**, and this path has not been shown
+to work on mainnet. Read the rest of this section before turning it on.
+
+**What it covers.** Plain RXD on BTC swaps, for a record whose `role` is `taker` or `none` and that
+records the covenant outpoint. Every other swap still pages a person, FT, NFT and ETH swaps
+included. A token swap's `<swap_id>.claim.json` can be written, and
+`pyrxd-claim-context` says that the tower will not use it.
+
+**How to arm it, step by step.**
+
+1. **Make a fee wallet used for nothing else.** Put its WIF in a file only you can read
+   (`install -m 600 /dev/null fee.wif`, then write the key into it). Send it a few plain RXD
+   outputs, each between the claim's relay floor (about 2,670,000 photons for a compressed key)
+   and `--claim-fee-max-input-photons` (default 50,000,000). A claim has no change output, so its
+   whole fee input goes to the miner: prefer outputs near the floor. Wait for them to confirm.
+2. **Write each swap's claim context** beside its record:
+   `pyrxd-claim-context --record <swap_id>.json --taker <your address> --maker <their address>`.
+   The armed tower logs one warning for each record file that has none.
+3. **Start the tower with the claim flags**, for example on mainnet:
+
+   ```bash
+   pyrxd-watchtower --records-dir ~/.pyrxd/watchtower/swaps \
+       --measured --rxd-block-interval-fast-s 36 \
+       --rxd-difficulty <d> --rxd-usd-per-hash <u> --rxd-price-usd <p> \
+       --arm-claim --acknowledge-unaudited-swap-stack \
+       --claim-max-photons <largest swap you will let it claim> \
+       --claim-fee-wif-file ~/.pyrxd/watchtower/fee.wif --claim-fee-cap-photons <cap>
+   ```
+
+   Measure the block interval and reorg cost yourself; the figures above are placeholders or
+   examples. The startup line says `autonomous claim armed on mainnet`, or `NOT ARMED yet`.
+
+**What each flag bounds.**
+
+| Flag | Bounds |
+|---|---|
+| `--claim-max-photons` | The largest swap amount claimed. Required on mainnet and testnet; no default and no built-in upper limit. The reorg-cost ceiling below applies as well. |
+| `--rxd-difficulty` / `--rxd-reorg-cost-per-block` | A swap is declined when its amount exceeds what the claim burial protects at this reorg cost (safety factor 2). |
+| `--claim-fee-cap-photons` | The fee inputs one run of the process hands out, in total. A restart starts the count again, and it does not limit what a stolen key can spend. |
+| `--claim-fee-max-input-photons` | The largest single output used as a fee input. |
+| `--rxd-network` | The Radiant chain the claim is made on. `--network` is Bitcoin's and does not decide this. Each server must report this chain's genesis block or it is not used. |
+
+On mainnet the tower also requires `--network bc`, `--measured` with a reorg cost, `--quorum` and
+`--rxd-quorum` of 2 or more, and ElectrumX servers of two operators (the node reached over ssh
+cannot broadcast and does not count). Testnet has the same rules except `--network bc`.
+`--accept-single-source` and `--auto-refund-on-single-source` relax none of them.
+
+**Startup and failure.** A bad configuration refuses to start, including servers that all report
+another chain. Servers that do not answer, or a fee wallet with nothing usable, do **not** stop the
+tower: it logs `autonomous claim NOT ARMED: <reason>`, keeps paging, and tries again in a tick where
+a claim is due; the claim page carries the reason. Once armed it stays armed for the life of the
+process: the fee pool is read once, so **refilling the wallet needs a restart**.
+
+**What one server can and cannot do.**
+
+- It cannot redirect the asset, and it cannot make the tower claim when no BTC claim of the HTLC
+  carries the preimage.
+- With three or more Radiant operators, one that hides, invents, under-reports, refuses, drops or
+  hangs does not stop the claim. **With exactly two (the shipped default), one that gives no answer
+  stops it**, because the tower's RXD quorum is two: the swap pages a reconcile error. Add a third
+  operator, or your own node with `--rxd-include-node`, to have one to spare.
+- One that over-reports the covenant's depth makes the window read as closing, so the tower pages
+  instead of claiming.
+- One that lists spent or invented fee outputs can use up fee inputs and part of the cap.
+- One lying Esplora of three neither causes nor stops a claim.
+
+**Tick budget.** An armed tower gives each ElectrumX and Esplora request 10 s. The longest claim tick
+measured with fakes and one server hanging on every call was 100 s (a hanging Esplora; a hanging
+ElectrumX server took 80 s), under the default budget of 4 x `--poll-interval-s` = 120 s. Keep the
+budget above 100 s (the tower warns below it). Two servers hanging at once can exceed it.
+
+**With `--refund-spk` as well.** The two act on different swaps and different decisions: the refund
+sends your pre-signed BTC refund, the claim sends the Radiant covenant claim. Each keeps its own
+gates and caps.
 
 ## Running
 
@@ -377,11 +457,11 @@ first, confirming a fresh heartbeat, then un-muting the watchdog. The swaps don'
   — re-run `presign_refund.py` for each in-flight swap with the new key/SPK, and pass the matching
   `--refund-spk` to the tower. The sidecar carries **no key and no preimage**, but it is custody-
   sensitive (a signed tx that pays you) — protect it and your key file at rest.
-- **Autonomous claim hot fee key (v2).** The Radiant claim executor, when armed
-  (`enable_autonomous_mainnet_custody=True`, default off), pays fees from a hot key — use a
-  `CappedFeeWalletSource` so a compromise is bounded to a small pool, never the asset (the asset is
-  keyless and output-pinned to the taker). Rotate by refilling/replacing the **capped pool** (a manual,
-  audited op — never an auto top-up from the main wallet), then re-arm.
+- **Autonomous claim hot fee key.** With `--arm-claim` the tower pays claim fees from the key in
+  `--claim-fee-wif-file`. The asset cannot be redirected by it (the claim's output is fixed to the
+  taker), but the key can spend everything in its wallet, so keep only fee money there. To rotate
+  or refill, change the wallet by hand and restart the tower; see
+  [Arming the autonomous claim](#arming-the-autonomous-claim).
 
 ## Fee sizing — the 8-hour irreversibility window
 

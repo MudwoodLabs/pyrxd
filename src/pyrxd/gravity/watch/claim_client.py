@@ -30,8 +30,9 @@ class ClaimRxdClient:
     ``clients`` are ElectrumX-like clients of distinct operators (refused otherwise). Pass
     :attr:`others` to :meth:`~pyrxd.gravity.radiant_leg.RadiantChainIO.with_second_opinion`.
 
-    * :meth:`broadcast` uses the first client only. Its errors are unchanged, and a reply naming
-      another txid raises ``BroadcastEchoMismatch``.
+    * :meth:`broadcast` uses the first client only, under the same timeout as the reads: past it,
+      a ``NetworkError`` is raised, so the chain IO asks the second opinions. Its other errors are
+      unchanged, and a reply naming another txid raises ``BroadcastEchoMismatch``.
     * :meth:`get_transaction` returns the first client's answer that does not fail, in order.
     * :meth:`get_utxos` returns the union of every operator's list. An empty union with a failed
       client raises instead of returning ``[]``.
@@ -67,7 +68,12 @@ class ClaimRxdClient:
         self.others: tuple[Any, ...] = clients[1:]
 
     async def broadcast(self, raw_tx: bytes) -> str:
-        return verified_broadcast_txid(raw_tx, await self._clients[0].broadcast(raw_tx))
+        try:
+            return verified_broadcast_txid(
+                raw_tx, await asyncio.wait_for(self._clients[0].broadcast(raw_tx), self._read_timeout_s)
+            )
+        except TimeoutError:
+            raise NetworkError(f"the broadcast client did not answer within {self._read_timeout_s:g} s") from None
 
     async def get_transaction(self, txid: Any) -> Any:
         failures: list[str] = []

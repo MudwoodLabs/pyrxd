@@ -212,3 +212,14 @@ def test_a_party_that_is_neither_address_nor_hex_is_refused(
 def test_the_console_script_is_registered() -> None:
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
     assert 'pyrxd-claim-context = "pyrxd.gravity.watch.claim_context:main"' in pyproject
+
+
+@pytest.mark.parametrize("variant", ["rxd", "ft", "nft"])
+def test_a_token_swap_is_told_the_watchtower_does_not_claim_it(
+    tmp_path: Path, variant: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    taker, maker = _Party(), _Party()
+    path = _save(tmp_path, _record(taker, maker, variant=variant))
+    assert main(["--record", str(path), "--taker", taker.address, "--maker", maker.address]) == 0
+    said = capsys.readouterr().out
+    assert ("does not claim" in said) is (variant != "rxd")

@@ -114,6 +114,18 @@ async def test_broadcast_uses_the_first_client_only() -> None:
     assert [o.sent for o in ops] == [[b"\x01"], [], []]
 
 
+@pytest.mark.parametrize("reply_within", [None, 0.0], ids=["hangs", "answers"])
+async def test_a_broadcast_that_hangs_raises_a_network_error(reply_within: float | None) -> None:
+    ops = _ops()
+    ops[0].hang = reply_within is None
+    client = _client(ops, read_timeout_s=0.05)
+    if reply_within is None:
+        with pytest.raises(NetworkError, match="did not answer within"):
+            await asyncio.wait_for(client.broadcast(b"\x01"), 5)
+    else:
+        assert await client.broadcast(b"\x01") == hash256(b"\x01")[::-1].hex()
+
+
 async def test_a_broadcast_error_is_raised_unchanged() -> None:
     ops = _ops()
     ops[0].fail = rejection = PolicyRejection("refused")

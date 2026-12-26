@@ -380,6 +380,7 @@ typecheck = """mypy \
   src/pyrxd/btc_wallet/disposition.py \
   src/pyrxd/gravity/watch/decide.py \
   src/pyrxd/gravity/watch/quorum.py \
+  src/pyrxd/gravity/watch/claim_arming.py \
   src/pyrxd/gravity/watch/claim_client.py \
   src/pyrxd/gravity/watch/claim_fee_pool.py \
   src/pyrxd/gravity/watch/claim_context.py \

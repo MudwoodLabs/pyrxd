@@ -145,6 +145,9 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     print(f"wrote {dest}")
+    variant = json.loads(Path(args.record).read_text())["terms"].get("asset_variant", "rxd")
+    if variant != "rxd":
+        print(f"note: the watchtower does not claim this {variant!r} asset automatically; it pages you to claim it")
     return 0
 
 
