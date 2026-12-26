@@ -10,8 +10,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **`pyrxd-watchtower --arm-claim` (off by default) claims the Radiant covenant of a BTC swap with a
   hot fee key.** Plain RXD only; FT, NFT and ETH swaps still page. It needs
-  `--acknowledge-unaudited-swap-stack`, a dedicated fee wallet (`--claim-fee-wif-file`) and a cap
-  (`--claim-fee-cap-photons`), and on mainnet and testnet `--claim-max-photons`, `--measured` with a
+  `--acknowledge-unaudited-swap-stack`, a dedicated fee wallet (`--claim-fee-wif-file`), the outputs
+  of it to pay fees with (`--claim-fee-outpoint TXID:VOUT`, repeatable, 1 to 64; no other output of
+  the wallet is used) and a cap (`--claim-fee-cap-photons`), and on mainnet and testnet `--claim-max-photons`, `--measured` with a
   reorg cost, ElectrumX and Esplora servers of two operators each, and no `ws://` ElectrumX URL
   except one on the same machine. `pyrxd-claim-context` writes the per-swap context it reads.
   The swap stack has had no external audit, and this path has not been shown to work on mainnet. See

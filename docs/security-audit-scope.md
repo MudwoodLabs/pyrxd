@@ -142,7 +142,8 @@ The audit should accept or challenge these explicitly — the code's safety argu
   fees), **dormant-by-construction** (needs a wired resolver + a per-swap covenant sidecar),
   **armed-by-exception** (`enable_autonomous_mainnet_custody`, default off). `pyrxd-watchtower`
   reaches it only with `--arm-claim` (off by default), for plain RXD on BTC swaps, with a capped
-  fee pool it builds from a dedicated wallet (`watch/claim_arming.py`, `watch/claim_fee_pool.py`,
+  fee pool it builds from outputs of a dedicated wallet that the operator names
+  (`watch/claim_arming.py`, `watch/claim_fee_pool.py`,
   `watch/claim_client.py`): these are in audit scope with it. Without the flag, and for FT, NFT and
   ETH swaps, R1's closure rests on **taker/operator liveness within `t_rxd`**; see
   `CAPFEE-TYPE-GATE` for the (recommended-not-enforced) fee-source cap.

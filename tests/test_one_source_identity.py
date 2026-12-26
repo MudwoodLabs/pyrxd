@@ -910,6 +910,7 @@ def _plant_check_claim_args(a: str, b: str, mp) -> int:
     argv += ["--measured", "--rxd-block-interval-fast-s", "36", "--rxd-reorg-cost-per-block", "100000000"]
     argv += ["--arm-claim", "--acknowledge-unaudited-swap-stack", "--claim-max-photons", "1"]
     argv += ["--claim-fee-wif-file", "/nonexistent", "--claim-fee-cap-photons", "1"]
+    argv += ["--claim-fee-outpoint", "ab" * 32 + ":0"]
     args = run._parse_args(argv)
     try:
         run._check_claim_args(args, run._policy_from_args(args))
@@ -946,6 +947,7 @@ async def _plant_build_claim_executor(a: str, b: str, mp) -> int:
         await claim_arming.build_claim_executor(
             wif="unused",
             clients=clients,
+            fee_outpoints=["ab" * 32 + ":0"],
             network="regtest",
             fee_cap_photons=1,
             fee_max_input_photons=1,
@@ -1058,31 +1060,34 @@ async def _plant_fee_pool_vouching(a: str, b: str, mp) -> int:
             raise NetworkError("not served")
 
     counted: list[int] = []
-    real = claim_fee_pool._vouched_value
+    real = claim_fee_pool._confirmed_by_quorum
 
-    def spy(by_operator, quorum):
-        counted.append(len(by_operator))
-        return real(by_operator, quorum)
+    def spy(listings, quorum):
+        counted.append(sum(("ab" * 32, 0) in (listed or ()) for listed in listings))
+        return real(listings, quorum)
 
-    mp.setattr(claim_fee_pool, "_vouched_value", spy)
+    mp.setattr(claim_fee_pool, "_confirmed_by_quorum", spy)
     try:
         await claim_fee_pool.load_claim_fee_pool(
             wif=PrivateKey(os.urandom(32)).wif(),
             clients=[_Lister(a), _Lister(b)],
+            outpoints=["ab" * 32 + ":0"],
             total_cap_photons=10_000_000,
             max_input_photons=10_000_000,
         )
     except ValidationError as exc:
         if "same source" in str(exc):
             return 1
-        if "no usable claim fee input" not in str(exc):
+        raise
+    except NetworkError as exc:
+        if "no named output could be read" not in str(exc):
             raise
     (count,) = counted
     return count
 
 
 PLANTERS: dict[str, Callable] = {
-    "pyrxd.gravity.watch.claim_fee_pool:_vouched_value": _plant_fee_pool_vouching,
+    "pyrxd.gravity.watch.claim_fee_pool:_confirmed_by_quorum": _plant_fee_pool_vouching,
     "pyrxd.gravity.radiant_leg:RadiantChainIO.__init__": _plant_chain_io,
     "pyrxd.gravity.radiant_leg:RadiantChainIO.with_second_opinion": _plant_with_second_opinion,
     "pyrxd.gravity.watch.claim_executor:make_radiant_claim_leg": _plant_claim_leg,

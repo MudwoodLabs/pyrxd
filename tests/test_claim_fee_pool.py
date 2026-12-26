@@ -1,4 +1,4 @@
-"""``load_claim_fee_pool``: the capped claim fee pool built from a fee wallet's UTXOs.
+"""``load_claim_fee_pool``: the capped claim fee pool built from the fee outputs the operator names.
 
 The clients are fakes serving real serialized transactions. Every key is generated.
 """
@@ -18,10 +18,12 @@ from pyrxd.constants import Network
 from pyrxd.gravity.htlc_covenant import build_htlc_covenant_rxd
 from pyrxd.gravity.htlc_spend import FeeInput, build_htlc_claim_tx
 from pyrxd.gravity.watch.claim_fee_pool import (
+    MAX_FEE_OUTPOINTS,
     MAX_FEE_TX_BYTES,
     RXD_CLAIM_TX_BYTES,
     default_min_input_photons,
     load_claim_fee_pool,
+    parse_fee_outpoints,
 )
 from pyrxd.hash import hash256
 from pyrxd.keys import PrivateKey
@@ -88,20 +90,34 @@ class _Op:
         return self.txs[str(txid)]
 
 
-def _ops(n: int = 3) -> list[_Op]:
-    return [_Op(name) for name in ("alpha", "beta", "gamma")[:n]]
+class _Ops(list):
+    """The operators, and the outpoints the pool is told to use."""
+
+    def __init__(self, ops: list[_Op]) -> None:
+        super().__init__(ops)
+        self.named: list[str] = []
 
 
-def _fund(ops: list[_Op], key: PrivateKey, value: int, **kw: Any) -> str:
+def _ops(n: int = 3) -> _Ops:
+    return _Ops([_Op(name) for name in ("alpha", "beta", "gamma")[:n]])
+
+
+def _fund(ops: _Ops, key: PrivateKey, value: int, *, height: int = 5, name: bool = True) -> str:
     txid, raw = _funding(_spk(key), value)
     for op in ops:
-        op.list(txid, value, **kw)
+        op.list(txid, value, height=height)
         op.txs[txid] = raw
+    if name:
+        ops.named.append(f"{txid}:0")
     return txid
 
 
-async def _load(ops: list[_Op], key: PrivateKey, **kw: Any):
-    args: dict[str, Any] = {"total_cap_photons": _CAP, "max_input_photons": _MAX}
+async def _load(ops: _Ops, key: PrivateKey, **kw: Any):
+    args: dict[str, Any] = {
+        "outpoints": ops.named or [f"{os.urandom(32).hex()}:0"],
+        "total_cap_photons": _CAP,
+        "max_input_photons": _MAX,
+    }
     args.update(kw)
     return await load_claim_fee_pool(wif=_wif(key), clients=ops, **args)
 
@@ -148,117 +164,122 @@ async def test_one_info_line_and_the_wif_is_never_logged(caplog: pytest.LogCaptu
     assert _wif(key) not in caplog.text
 
 
-# --------------------------------------------------------------------------- lying operators
-
-
-def _invent(op: _Op, key: PrivateKey, value: int) -> str:
-    """One operator lists an output that only it knows, with a raw transaction that proves it."""
-    return _fund([op], key, value)
+# --------------------------------------------------------------------------- only named outputs
 
 
 @_LIAR_AT
-async def test_an_output_only_one_operator_lists_comes_last(at: int, caplog: pytest.LogCaptureFixture) -> None:
+async def test_an_output_that_is_not_named_is_never_used_whoever_lists_it(at: int) -> None:
     ops, key = _ops(), _key()
-    real = _fund(ops, key, _FLOOR * 2)
-    false = _invent(ops[at], key, _FLOOR)
-    assert [i.txid for i in _drain(await _load(ops, key))] == [real, false]
+    named = _fund(ops, key, _FLOOR * 2)
+    real = _fund(ops, key, _FLOOR, name=False)
+    invented, raw = _funding(_spk(key), _FLOOR)
+    ops[at].list(invented, _FLOOR)
+    ops[at].txs[invented] = raw
+    assert [i.txid for i in _drain(await _load(ops, key))] == [named]
+    assert all(real not in op.fetched and invented not in op.fetched for op in ops)
+
+
+# --------------------------------------------------------------------------- the listings only order
+
+_UNLISTED = "so they may be spent or unconfirmed; they are dispensed after the others"
+
+
+def _unlist(op: _Op, txid: str) -> None:
+    op.listing = [r for r in op.listing if r.tx_hash != txid]
+
+
+@pytest.mark.parametrize("n", [2, 3])
+@_LIAR_AT
+async def test_an_output_two_operators_list_confirmed_comes_before_a_smaller_one_they_do_not(
+    n: int, at: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    ops, key = _ops(n), _key()
+    big = _fund(ops, key, _FLOOR * 2)
+    small = _fund(ops, key, _FLOOR)
+    for op in ops:
+        if op is not ops[at]:
+            _unlist(op, small)  # only one operator still lists the small one
+    assert [i.txid for i in _drain(await _load(ops, key))] == [big, small]
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert warnings == [
-        "claim fee pool: 1 input(s) are listed confirmed, at that value, by only one operator; "
-        "they are dispensed as a fallback"
-    ]
+    assert warnings == [f"claim fee pool: 1 input(s) are not listed confirmed by two operators, {_UNLISTED}"]
 
 
-async def test_no_fallback_warning_when_every_output_is_corroborated(caplog: pytest.LogCaptureFixture) -> None:
+async def test_no_warning_when_every_named_output_is_listed(caplog: pytest.LogCaptureFixture) -> None:
     ops, key = _ops(2), _key()
     _fund(ops, key, _FLOOR)
     await _load(ops, key)
-    assert "only one operator" not in caplog.text
+    assert "spent or unconfirmed" not in caplog.text
 
 
-async def test_one_client_has_no_fallback(caplog: pytest.LogCaptureFixture) -> None:
+@_LIAR_AT
+async def test_one_of_three_operators_hiding_an_output_does_not_move_it_back(at: int) -> None:
+    ops, key = _ops(), _key()
+    big = _fund(ops, key, _FLOOR * 2)
+    small = _fund(ops, key, _FLOOR)
+    ops[at].listing.clear()
+    assert [i.txid for i in _drain(await _load(ops, key))] == [small, big]
+
+
+async def test_one_client_is_enough_to_put_an_output_first(caplog: pytest.LogCaptureFixture) -> None:
     ops, key = _ops(1), _key()
     big = _fund(ops, key, _FLOOR * 2)
     small = _fund(ops, key, _FLOOR)
-    assert [i.txid for i in _drain(await _load(ops, key))] == [small, big]
-    assert "only one operator" not in caplog.text
+    _unlist(ops[0], small)
+    assert [i.txid for i in _drain(await _load(ops, key))] == [big, small]
+    assert "not listed confirmed by the server" in caplog.text
 
 
 @_LIAR_AT
-async def test_one_of_two_operators_hiding_everything_does_not_empty_the_pool(at: int) -> None:
+@pytest.mark.parametrize("fault", ["down", "empty", "garbage", "hang"])
+async def test_one_listing_fault_leaves_every_named_output_in_the_pool(
+    at: int, fault: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(module, "_LOAD_TIMEOUT_S", 0.2)
     ops, key = _ops(2), _key()
     big = _fund(ops, key, _FLOOR * 2)
     small = _fund(ops, key, _FLOOR)
-    ops[at].listing.clear()
+    faulty = ops[at]
+
+    async def hang(_sh: bytes) -> list[UtxoRecord]:
+        await asyncio.sleep(3600)
+        return []
+
+    if fault == "down":
+        faulty.fail = NetworkError("down")
+    elif fault == "empty":
+        faulty.listing.clear()
+    elif fault == "garbage":
+        faulty.listing = [object()]  # type: ignore[list-item]
+    else:
+        faulty.get_utxos = hang  # type: ignore[method-assign]
     assert [i.txid for i in _drain(await _load(ops, key))] == [small, big]
 
 
-@_LIAR_AT
-async def test_one_of_two_operators_being_down_does_not_empty_the_pool(at: int) -> None:
-    ops, key = _ops(2), _key()
-    big = _fund(ops, key, _FLOOR * 2)
-    small = _fund(ops, key, _FLOOR)
-    ops[at].fail = NetworkError("down")
-    assert [i.txid for i in _drain(await _load(ops, key))] == [small, big]
-
-
-@_LIAR_AT
-async def test_invented_outputs_do_not_push_the_real_ones_back(at: int) -> None:
-    """The liar hides the real outputs too, so those are fallback inputs, listed by one operator."""
-    ops, key = _ops(2), _key()
-    real = [_fund(ops, key, _FLOOR * 3) for _ in range(2)]
-    ops[at].listing.clear()
-    invented = {_invent(ops[at], key, _FLOOR) for _ in range(8)}
-    order = [i.txid for i in _drain(await _load(ops, key))]
-    assert len(order) == 10
-    honest = 1 - ops.index(ops[at])
-    assert order[honest:4:2] == sorted(real)
-    assert {order[1 - honest], order[3 - honest]} <= invented
-
-
-@_LIAR_AT
-async def test_outputs_two_operators_list_come_before_any_fallback(at: int) -> None:
+async def test_every_listing_failing_still_loads_the_named_outputs(caplog: pytest.LogCaptureFixture) -> None:
     ops, key = _ops(), _key()
-    shared = _fund(ops, key, _FLOOR * 3)
-    invented = {_invent(ops[at], key, _FLOOR) for _ in range(3)}
-    hidden_by_two = _invent(ops[1], key, _FLOOR * 2)
-    order = [i.txid for i in _drain(await _load(ops, key))]
-    assert order[0] == shared and set(order[1:]) == invented | {hidden_by_two}
+    txid = _fund(ops, key, _FLOOR)
+    for op in ops:
+        op.fail = NetworkError("down")
+    assert [i.txid for i in _drain(await _load(ops, key))] == [txid]
+    assert "failed to list UTXOs" in caplog.text and _UNLISTED in caplog.text
+
+
+async def test_an_unconfirmed_named_output_comes_after_the_confirmed_ones() -> None:
+    ops, key = _ops(), _key()
+    pending = _fund(ops, key, _FLOOR, height=0)
+    confirmed = _fund(ops, key, _FLOOR * 2)
+    assert [i.txid for i in _drain(await _load(ops, key))] == [confirmed, pending]
 
 
 @_LIAR_AT
-async def test_an_invented_output_still_has_to_pass_the_proof_and_the_band(at: int) -> None:
-    ops, key = _ops(2), _key()
-    real = _fund(ops, key, _FLOOR)
-    _invent(ops[at], key, _MAX + 1)
-    _invent(ops[at], key, _FLOOR - 1)
-    ops[at].list(os.urandom(32).hex(), _FLOOR)  # no raw transaction anywhere
-    assert [i.txid for i in _drain(await _load(ops, key))] == [real]
-
-
-@_LIAR_AT
-async def test_a_false_listed_value_is_replaced_by_the_value_in_the_bytes(at: int) -> None:
+async def test_a_listed_value_is_ignored(at: int) -> None:
     ops, key = _ops(), _key()
     txid = _fund(ops, key, _FLOOR)
     ops[at].listing[0] = UtxoRecord(tx_hash=txid, tx_pos=0, value=_FLOOR * 2, height=5)
     assert [i.value for i in _drain(await _load(ops, key))] == [_FLOOR]
 
 
-@_LIAR_AT
-async def test_one_of_three_operators_hiding_an_output_does_not_drop_it(at: int) -> None:
-    ops, key = _ops(), _key()
-    txid = _fund(ops, key, _FLOOR)
-    ops[at].listing.clear()
-    assert [i.txid for i in _drain(await _load(ops, key))] == [txid]
-
-
-@_LIAR_AT
-async def test_with_two_operators_a_hidden_output_becomes_a_fallback(at: int) -> None:
-    ops, key = _ops(2), _key()
-    hidden = _fund(ops, key, _FLOOR)
-    other = _fund(ops, key, _FLOOR * 2)
-    ops[at].listing = [r for r in ops[at].listing if r.tx_hash != hidden]
-    assert [i.txid for i in _drain(await _load(ops, key))] == [other, hidden]
+# --------------------------------------------------------------------------- the raw transaction
 
 
 @_LIAR_AT
@@ -269,13 +290,31 @@ async def test_wrong_bytes_from_one_operator_are_passed_over(at: int) -> None:
     assert [i.value for i in _drain(await _load(ops, key))] == [_FLOOR]
 
 
-async def test_bytes_nobody_serves_right_leave_the_output_unused() -> None:
+@pytest.mark.parametrize("served", ["nothing", "wrong-bytes"])
+async def test_no_named_transaction_read_is_a_network_error(served: str) -> None:
     ops, key = _ops(), _key()
     txid = _fund(ops, key, _FLOOR)
     for op in ops:
-        op.txs[txid] = _funding(_spk(key), _FLOOR * 2)[1]
-    with pytest.raises(ValidationError, match="does not hash to the txid"):
+        if served == "nothing":
+            del op.txs[txid]
+        else:
+            op.txs[txid] = _funding(_spk(key), _FLOOR * 2)[1]
+    with pytest.raises(NetworkError, match="no named output could be read"):
         await _load(ops, key)
+
+
+async def test_a_named_output_not_served_leaves_the_others_and_says_a_restart_is_needed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ops, key = _ops(), _key()
+    real = _fund(ops, key, _FLOOR)
+    missing = f"{os.urandom(32).hex()}:0"
+    ops.named.append(missing)
+    assert [i.txid for i in _drain(await _load(ops, key))] == [real]
+    said = [r.getMessage() for r in caplog.records if missing in r.getMessage()]
+    assert said == [
+        f"claim fee pool: not using {missing}: no operator served the raw transaction; restart the tower to try it again"
+    ]
 
 
 async def test_an_output_paying_another_script_is_not_used() -> None:
@@ -284,6 +323,7 @@ async def test_an_output_paying_another_script_is_not_used() -> None:
     for op in ops:
         op.list(txid, _FLOOR)
         op.txs[txid] = raw
+    ops.named.append(f"{txid}:0")
     with pytest.raises(ValidationError, match="not the fee wallet's P2PKH"):
         await _load(ops, key)
 
@@ -291,18 +331,9 @@ async def test_an_output_paying_another_script_is_not_used() -> None:
 async def test_an_output_index_the_transaction_lacks_is_not_used() -> None:
     ops, key = _ops(), _key()
     txid = _fund(ops, key, _FLOOR)
-    for op in ops:
-        op.listing = [UtxoRecord(tx_hash=txid, tx_pos=3, value=_FLOOR, height=5)]
+    ops.named[0] = f"{txid}:3"
     with pytest.raises(ValidationError, match="no such output"):
         await _load(ops, key)
-
-
-async def test_an_unconfirmed_output_is_not_used() -> None:
-    ops, key = _ops(), _key()
-    pending = _fund(ops, key, _FLOOR, height=0)
-    confirmed = _fund(ops, key, _FLOOR * 2)
-    assert [i.txid for i in _drain(await _load(ops, key))] == [confirmed]
-    assert pending != confirmed
 
 
 async def test_one_client_is_enough_on_its_own() -> None:
@@ -311,16 +342,9 @@ async def test_one_client_is_enough_on_its_own() -> None:
     assert [i.txid for i in _drain(await _load(ops, key))] == [txid]
 
 
-async def test_a_failing_operator_is_dropped_and_the_others_still_load() -> None:
-    ops, key = _ops(), _key()
-    _fund(ops, key, _FLOOR)
-    ops[0].fail = NetworkError("down")
-    assert len(_drain(await _load(ops, key))) == 1
-
-
 async def test_one_operator_twice_is_refused() -> None:
     key = _key()
-    ops = [_Op("alpha"), _Op("alpha")]
+    ops = _Ops([_Op("alpha"), _Op("alpha")])
     _fund(ops, key, _FLOOR)
     with pytest.raises(ValidationError, match="same source"):
         await _load(ops, key)
@@ -354,10 +378,14 @@ async def test_a_minimum_the_caller_gives_replaces_the_default() -> None:
     assert [i.value for i in _drain(await _load(ops, key, min_input_photons=1))] == [_FLOOR - 1]
 
 
-async def test_nothing_usable_is_refused_with_what_was_found() -> None:
+async def test_nothing_usable_is_refused_with_the_reasons() -> None:
     ops, key = _ops(), _key()
-    with pytest.raises(ValidationError, match=r"3 of 3 operators answered, 0 output\(s\) listed"):
+    low = _fund(ops, key, _FLOOR - 1)
+    high = _fund(ops, key, _MAX + 1)
+    with pytest.raises(ValidationError, match="no usable claim fee input") as info:
         await _load(ops, key)
+    assert f"{low}:0" in str(info.value) and "below min_input_photons" in str(info.value)
+    assert f"{high}:0" in str(info.value) and "split it into smaller outputs" in str(info.value)
 
 
 async def test_a_smallest_input_above_the_cap_is_refused() -> None:
@@ -374,39 +402,25 @@ async def test_a_smallest_input_equal_to_the_cap_is_dispensed() -> None:
     assert [i.value for i in _drain(source)] == [_FLOOR * 2]
 
 
-async def test_a_fallback_above_the_cap_does_not_block_one_that_fits() -> None:
+async def test_a_first_input_above_the_cap_does_not_block_one_that_fits() -> None:
     ops, key = _ops(2), _key()
-    _invent(ops[0], key, _FLOOR * 3)
-    fits = _invent(ops[1], key, _FLOOR)
+    listed = _fund(ops, key, _FLOOR * 3)
+    fits = _fund(ops, key, _FLOOR)
+    _unlist(ops[0], fits)  # the large one is ordered first
     source = await _load(ops, key, total_cap_photons=_FLOOR * 2)
     assert source.remaining_photons == _FLOOR
-    assert [i.txid for i in _drain(source)] == [fits]
+    assert [i.txid for i in _drain(source)] == [fits] and listed != fits
 
 
 async def test_an_input_that_no_longer_fits_the_cap_does_not_block_a_later_one() -> None:
-    """The head fits the cap, but not what is left of it after the input before."""
+    """The second fits the cap, but not what is left of it after the first."""
     ops, key = _ops(2), _key()
     first = _fund(ops, key, _FLOOR)
-    _invent(ops[0], key, _FLOOR * 2)
-    later = _invent(ops[1], key, _FLOOR)
+    second = _fund(ops, key, _FLOOR * 2)
+    later = _fund(ops, key, _FLOOR)
+    _unlist(ops[0], later)
     source = await _load(ops, key, total_cap_photons=_FLOOR * 2)
-    assert [i.txid for i in _drain(source)] == [first, later]
-
-
-async def test_no_operator_answering_is_a_network_error() -> None:
-    ops, key = _ops(2), _key()
-    _fund(ops, key, _FLOOR)
-    for op in ops:
-        op.fail = NetworkError("down")
-    with pytest.raises(NetworkError, match="none of 2 operators answered"):
-        await _load(ops, key)
-
-
-async def test_one_operator_answering_with_nothing_is_not_a_network_error() -> None:
-    ops, key = _ops(2), _key()
-    ops[0].fail = NetworkError("down")
-    with pytest.raises(ValidationError, match=r"1 of 2 operators answered, 0 output\(s\) listed"):
-        await _load(ops, key)
+    assert [i.txid for i in _drain(source)] == [first, later] and second != later
 
 
 async def test_a_balance_above_the_cap_is_warned_about(caplog: pytest.LogCaptureFixture) -> None:
@@ -414,7 +428,7 @@ async def test_a_balance_above_the_cap_is_warned_about(caplog: pytest.LogCapture
     _fund(ops, key, _FLOOR)
     _fund(ops, key, _FLOOR * 50)  # skipped as oversized, still spendable by the key
     await _load(ops, key, total_cap_photons=_FLOOR * 2)
-    assert f"the wallet lists {_FLOOR * 51} photons" in caplog.text
+    assert f"the named outputs hold {_FLOOR * 51} photons" in caplog.text
 
 
 async def test_a_balance_within_the_cap_is_not_warned_about(caplog: pytest.LogCaptureFixture) -> None:
@@ -457,7 +471,9 @@ async def test_a_bad_wif_is_refused_without_repeating_it(spoil) -> None:
     good = _wif(_key())
     bad = spoil(good)
     with pytest.raises(ValidationError, match="WIF is invalid") as info:
-        await load_claim_fee_pool(wif=bad, clients=ops, total_cap_photons=_CAP, max_input_photons=_MAX)
+        await load_claim_fee_pool(
+            wif=bad, clients=ops, outpoints=["ab" * 32 + ":0"], total_cap_photons=_CAP, max_input_photons=_MAX
+        )
     error = info.value
     assert error.__cause__ is None and error.__suppress_context__
     assert not bad or bad not in str(error)
@@ -571,8 +587,8 @@ async def test_oversized_transactions_from_one_operator_are_not_parsed(
     decoys = set()
     for _ in range(4):
         txid, raw = _sized(_spk(key), _FLOOR, MAX_FEE_TX_BYTES + 1)
-        ops[at].list(txid, _FLOOR)
         ops[at].txs[txid] = raw
+        ops.named.append(f"{txid}:0")
         decoys.add(txid)
     assert [i.txid for i in _drain(await _load(ops, key))] == [real]
     assert decoys <= set(ops[at].fetched)
@@ -591,7 +607,7 @@ class _SlowOp(_Op):
 
 @_LIAR_AT
 async def test_an_oversized_answer_does_not_stop_a_good_one_for_the_same_txid(at: int, parsed: list[int]) -> None:
-    ops, key = [_SlowOp("alpha"), _SlowOp("beta"), _SlowOp("gamma")], _key()
+    ops, key = _Ops([_SlowOp("alpha"), _SlowOp("beta"), _SlowOp("gamma")]), _key()
     ops[at] = _Op(("alpha", "beta", "gamma")[at])  # the liar answers first
     txid = _fund(ops, key, _FLOOR)
     ops[at].txs[txid] = bytes(MAX_FEE_TX_BYTES + 1)
@@ -605,8 +621,8 @@ async def test_the_size_limit_is_inclusive(over: int, used: bool, parsed: list[i
     ops, key = _ops(), _key()
     txid, raw = _sized(_spk(key), _FLOOR, MAX_FEE_TX_BYTES + over)
     for op in ops:
-        op.list(txid, _FLOOR)
         op.txs[txid] = raw
+    ops.named.append(f"{txid}:0")
     if used:
         assert [i.txid for i in _drain(await _load(ops, key))] == [txid]
         assert set(parsed) == {MAX_FEE_TX_BYTES}
@@ -628,93 +644,85 @@ async def test_the_outputs_of_one_transaction_are_read_once(parsed: list[int]) -
     txid, raw = _tx([(_spk(key), _FLOOR)] * 20)
     for op in ops:
         op.txs[txid] = raw
-        for vout in range(20):
-            op.list(txid, _FLOOR, vout=vout)
+    ops.named += [f"{txid}:{vout}" for vout in range(20)]
     assert sorted((i.txid, i.vout) for i in _drain(await _load(ops, key))) == [(txid, v) for v in range(20)]
     assert [op.fetched for op in ops] == [[txid]] * 3
     assert len(parsed) == 1
 
 
-async def test_a_coinbase_with_many_outputs_is_read_once(parsed: list[int]) -> None:
+async def test_a_coinbase_is_not_used_and_is_read_once(parsed: list[int]) -> None:
     ops, key = _ops(), _key()
     real = _fund(ops, key, _FLOOR * 2)
-    txid, raw = _tx([(_spk(key), _FLOOR)] * 800, coinbase=True)
+    txid, raw = _tx([(_spk(key), _FLOOR)] * 20, coinbase=True)
     for op in ops:
         op.txs[txid] = raw
-        for vout in range(800):
-            op.list(txid, _FLOOR, vout=vout)
+    ops.named += [f"{txid}:{vout}" for vout in range(20)]
     assert [i.txid for i in _drain(await _load(ops, key))] == [real]
     assert all(op.fetched.count(txid) == 1 for op in ops)
     assert len(parsed) == 2
 
 
-@_LIAR_AT
-async def test_each_queue_reads_for_itself(at: int) -> None:
-    """One output of the transaction is vouched for and another is one operator's claim."""
+# --------------------------------------------------------------------------- the outpoints
+
+
+def test_outpoints_are_parsed_with_the_txid_in_lower_case() -> None:
+    assert parse_fee_outpoints(["AB" * 32 + ":007", "cd" * 32 + ":4294967295"]) == [
+        ("ab" * 32, 7),
+        ("cd" * 32, 0xFFFFFFFF),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        7,
+        "ab" * 32,
+        "ab" * 31 + ":0",
+        "ab" * 32 + ":-1",
+        "ab" * 32 + ":1\n",
+        " " + "ab" * 32 + ":1",
+        "ab" * 32 + ":4294967296",
+        "ab" * 32 + ":" + "0" * 11,
+    ],
+)
+def test_a_bad_outpoint_is_refused_without_repeating_it(bad: Any) -> None:
+    with pytest.raises(ValidationError, match="number 2 is not TXID:VOUT") as info:
+        parse_fee_outpoints(["cd" * 32 + ":0", bad])
+    assert "abab" not in str(info.value)
+
+
+@pytest.mark.parametrize("values", [[], "ab" * 32 + ":0"])
+def test_no_outpoints_or_a_bare_string_is_refused(values: Any) -> None:
+    with pytest.raises(ValidationError, match="from 1 to 64"):
+        parse_fee_outpoints(values)
+
+
+def test_the_most_outpoints_is_64() -> None:
+    many = [f"{os.urandom(32).hex()}:0" for _ in range(65)]
+    assert MAX_FEE_OUTPOINTS == 64 and len(parse_fee_outpoints(many[:64])) == 64
+    with pytest.raises(ValidationError, match="from 1 to 64"):
+        parse_fee_outpoints(many)
+
+
+def test_the_same_outpoint_twice_is_refused() -> None:
+    with pytest.raises(ValidationError, match="number 2 is given twice"):
+        parse_fee_outpoints(["ab" * 32 + ":0", "AB" * 32 + ":00"])
+
+
+async def test_a_load_cancelled_while_waiting_leaves_no_tasks() -> None:
     ops, key = _ops(), _key()
-    txid, raw = _tx([(_spk(key), _FLOOR)] * 2)
+    _fund(ops, key, _FLOOR)
+
+    async def hang(_arg: Any) -> Any:
+        await asyncio.sleep(3600)
+
     for op in ops:
-        op.txs[txid] = raw
-        op.list(txid, _FLOOR, vout=0)
-    ops[at].list(txid, _FLOOR, vout=1)
-    assert [i.vout for i in _drain(await _load(ops, key))] == [0, 1]
-    assert [len(op.fetched) for op in ops] == [2 if op is ops[at] else 1 for op in ops]
-
-
-@pytest.mark.parametrize("first", ["unserved", "wrong-bytes", "oversized"])
-async def test_a_read_without_matching_bytes_is_not_remembered(first: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(module, "_FETCH_CONCURRENCY", 1)  # the second output is asked after the first failed
-    ops, key = _ops(1), _key()
-    txid, raw = _tx([(_spk(key), _FLOOR)] * 2)
-    ops[0].txs[txid] = raw
-    for vout in range(2):
-        ops[0].list(txid, _FLOOR, vout=vout)
-    serve = ops[0].get_transaction
-
-    async def fail_once(asked: str) -> bytes:
-        good = await serve(asked)
-        if len(ops[0].fetched) > 1:
-            return good
-        if first == "unserved":
-            raise NetworkError("timed out")
-        return bytes(100 if first == "wrong-bytes" else MAX_FEE_TX_BYTES + 1)
-
-    ops[0].get_transaction = fail_once  # type: ignore[method-assign]
-    assert [i.vout for i in _drain(await _load(ops, key))] == [1]
-    assert ops[0].fetched == [txid, txid]
-
-
-async def test_cancelling_one_worker_leaves_the_shared_read_to_the_others() -> None:
-    ops, key = _ops(1), _key()
-    txid = _fund(ops, key, _FLOOR)
-    release = asyncio.Event()
-    serve = ops[0].get_transaction
-
-    async def held(asked: str) -> bytes:
-        await release.wait()
-        return await serve(asked)
-
-    ops[0].get_transaction = held  # type: ignore[method-assign]
-    queue = module._Queue(tuple(ops))
-    first, second = (asyncio.ensure_future(module._proven_output(queue, txid, 0, _spk(key))) for _ in range(2))
+        op.get_transaction = op.get_utxos = hang  # type: ignore[method-assign]
+    load = asyncio.ensure_future(_load(ops, key))
     for _ in range(5):
         await asyncio.sleep(0)
-    first.cancel()
-    release.set()
-    assert await second == (_FLOOR, "")
-    assert first.cancelled() and ops[0].fetched == [txid]
-
-
-async def test_answers_already_read_let_other_tasks_run() -> None:
-    ops, key = _ops(1), _key()
-    txid, raw = _tx([(_spk(key), _FLOOR)], coinbase=True)
-    ops[0].txs[txid] = raw
-    queue = module._Queue(tuple(ops))
-    queue.waiting.extend((_FLOOR, txid, vout) for vout in range(500))
-    work = asyncio.ensure_future(module._work(queue, _spk(key), _FLOOR, _MAX))
-    turns = 0
-    while not work.done():
-        await asyncio.sleep(0)
-        turns += 1
-    await work
-    assert len(queue.failed) == 500 and turns >= 500, turns
+    load.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await load
+    assert len(asyncio.all_tasks()) == 1

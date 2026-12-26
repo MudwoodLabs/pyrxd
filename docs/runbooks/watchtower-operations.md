@@ -207,6 +207,12 @@ included. A token swap's `<swap_id>.claim.json` can be written, and
    outputs, each between the claim's relay floor (about 2,670,000 photons for a compressed key)
    and `--claim-fee-max-input-photons` (default 50,000,000). A claim has no change output, so its
    whole fee input goes to the miner: prefer outputs near the floor. Wait for them to confirm.
+
+   Then note each output as `TXID:VOUT`: the txid of the transaction that funded the wallet, and
+   the index of the output in it. Your sending wallet shows the txid, and
+   `getrawtransaction <txid> true` on a node lists each output with its index (`vout[].n`). The
+   tower uses only the outputs you name with `--claim-fee-outpoint`, from 1 to 64 of them. Anything
+   else sent to the wallet is ignored.
 2. **Write each swap's claim context** beside its record:
    `pyrxd-claim-context --record <swap_id>.json --taker <your address> --maker <their address>`.
    The armed tower logs one warning for each record file that has none.
@@ -218,7 +224,8 @@ included. A token swap's `<swap_id>.claim.json` can be written, and
        --rxd-difficulty <d> --rxd-usd-per-hash <u> --rxd-price-usd <p> \
        --arm-claim --acknowledge-unaudited-swap-stack \
        --claim-max-photons <largest swap you will let it claim> \
-       --claim-fee-wif-file ~/.pyrxd/watchtower/fee.wif --claim-fee-cap-photons <cap>
+       --claim-fee-wif-file ~/.pyrxd/watchtower/fee.wif --claim-fee-cap-photons <cap> \
+       --claim-fee-outpoint <txid>:0 --claim-fee-outpoint <txid>:1
    ```
 
    Measure the block interval and reorg cost yourself; the figures above are placeholders or
@@ -231,6 +238,7 @@ included. A token swap's `<swap_id>.claim.json` can be written, and
 | `--claim-max-photons` | The largest swap amount claimed. Required on mainnet and testnet; no default and no built-in upper limit. The reorg-cost ceiling below applies as well. |
 | `--rxd-difficulty` / `--rxd-reorg-cost-per-block` | A swap is declined when its amount exceeds what the claim burial protects at this reorg cost (safety factor 2). |
 | `--claim-fee-cap-photons` | The fee inputs one run of the process hands out, in total. A restart starts the count again, and it does not limit what a stolen key can spend. |
+| `--claim-fee-outpoint` | The fee inputs: no other output of the wallet is used. |
 | `--claim-fee-max-input-photons` | The largest single output used as a fee input. |
 | `--rxd-network` | The Radiant chain the claim is made on. `--network` is Bitcoin's and does not decide this. A server that does not report this chain's genesis block is not used for the claim; the tower's own depth reads still ask it, so remove it. |
 
@@ -243,29 +251,29 @@ Testnet has the same rules except `--network bc`.
 `--accept-single-source` and `--auto-refund-on-single-source` relax none of them.
 
 **Startup and failure.** A bad configuration refuses to start, including servers that all report
-another chain. Servers that do not answer, or a fee wallet with nothing usable, do **not** stop the
-tower: it logs `autonomous claim NOT ARMED: <reason>`, keeps paging, and tries again in a tick where
-a claim is due; the claim page carries the reason. Once armed it stays armed for the life of the
-process: the fee pool is read once, so **refilling the wallet needs a restart**, and so does raising
-the cap. An exhausted pool's page says so.
-Outputs that confirm after arming are ignored until then, so fund the wallet in **one transaction**
-with several outputs, and keep that transaction at or below 100,000 bytes: the outputs of a larger one
-are skipped. Outputs of a coinbase transaction are skipped with a warning: they cannot be
-spent until mature, and the tower does not track that, so do not mine straight to the fee wallet.
-Very many coinbase or unprovable outputs, from many transactions, can use up the time the tower has to
-prove the fee wallet's outputs and leave the claim unarmed.
+another chain and a `--claim-fee-outpoint` that is malformed or given twice. Servers that do not
+answer, or no usable named output, do **not** stop the tower: it logs
+`autonomous claim NOT ARMED: <reason>`, keeps paging, and tries again in a tick where a claim is
+due; the claim page carries the reason.
+
+At arming, each named output is checked against the transaction that created it: it must pay the fee
+wallet's P2PKH script, not come from a coinbase (the tower does not track maturity), be within the
+size band, and that transaction must be at most 100,000 bytes. Each one that fails is named in a
+warning with its reason. If at least one passes, the tower arms with those that pass. Once armed it
+stays armed for the life of the process, so **naming a new output needs a restart**, as does one that
+no server served at arming, and raising the cap. An exhausted pool's page says to restart.
+
+The wallet's UTXO listing only orders the named outputs: those that two operators list as confirmed
+are used first, the others after them with a warning that they may be spent or unconfirmed, smallest
+first in each group. The check of the creating transaction does not show that an output is still
+unspent. **At the next restart, remove outputs the tower has spent from the command line.** A spent
+one that gets used costs one refused claim attempt and its value against the cap in that run. Let the
+cap cover at least two of your inputs, so one refused attempt does not use all of it.
+
 After a claim is mined the record still reads as open, so the tower keeps paging that the covenant is
 spent. An ACK holds that page for at most the safety window (`--safety-window-blocks` times
 `--rxd-block-interval-fast-s`; 216 s for 6 blocks of 36 s), then it pages again, until you update the
 record.
-
-**Fee inputs only one server vouches for.** Outputs that two or more operators list confirmed with the
-same value are used first. The cap they leave is split equally between the operators that list an
-output no other confirms at that value (an operator that is down lists none). What is beyond an operator's share is used after everyone's share. An operator's
-share smaller than one real output can still block: the others' outputs can use up the cap first. So
-**let the cap hold at least one input per operator** (two operators and 5,000,000-photon outputs: a
-cap of at least 10,000,000, more when corroborated outputs take part of it). The tower warns when it
-arms if a share is too small.
 
 **What one server can and cannot do.**
 
@@ -277,13 +285,11 @@ arms if a share is too small.
   operator, or your own node with `--rxd-include-node`, to have one to spare.
 - One that over-reports the covenant's depth makes the window read as closing, so the tower pages
   instead of claiming.
-- One that lists spent or invented fee outputs can use up fee inputs and part of the cap: up to its
-  share first, and more only after the other operators' shares have had their turn.
-- One that names an invented fee input and then hangs on the broadcast can delay the claim while those
-  bytes are held and re-sent (ten ticks by default), not stop it. This needs the tick budget given
-  below: a budget that runs out during every send does stop the claim.
-- Anyone can send the fee wallet real outputs. Small ones are used first, and 64 of them leave larger
-  outputs out of the pool; if a claim then needs a larger fee, it refuses one input per attempt.
+- A listing cannot add a fee input or remove one you named; it can change their order. So a server
+  that lists a spent named output and hides an unspent one can cost a refused claim attempt first
+  (with two operators). If that server also accepts the refused claim and drops it, the next one
+  waits while those bytes are held and re-sent (ten ticks by default). This needs the tick budget
+  given below: a budget that runs out during every send does stop the claim.
 - One lying Esplora of three neither causes nor stops a claim.
 
 **Tick budget.** An armed tower gives each ElectrumX and Esplora request 10 s. Swaps are read one
@@ -500,7 +506,8 @@ first, confirming a fresh heartbeat, then un-muting the watchdog. The swaps don'
 - **Autonomous claim hot fee key.** With `--arm-claim` the tower pays claim fees from the key in
   `--claim-fee-wif-file`. The asset cannot be redirected by it (the claim's output is fixed to the
   taker), but the key can spend everything in its wallet, so keep only fee money there. To rotate
-  or refill, change the wallet by hand and restart the tower; see
+  or refill, change the wallet by hand and restart the tower with the new `--claim-fee-outpoint`
+  values; see
   [Arming the autonomous claim](#arming-the-autonomous-claim).
 
 ## Fee sizing — the 8-hour irreversibility window

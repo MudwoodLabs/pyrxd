@@ -33,7 +33,7 @@ from pyrxd.gravity.swap_state import NegotiatedTerms, RecordRole, SwapRecord, Sw
 from pyrxd.gravity.watch import CallbackAlertChannel, Decision, ExecOutcome, Intent, adapters, claim_arming
 from pyrxd.gravity.watch import run as w
 from pyrxd.gravity.watch.claim_context import write_claim_context
-from pyrxd.gravity.watch.claim_fee_pool import MAX_FEE_TX_BYTES, MAX_FETCHED_CANDIDATES, load_claim_fee_pool
+from pyrxd.gravity.watch.claim_fee_pool import MAX_FEE_TX_BYTES, load_claim_fee_pool
 from pyrxd.gravity.watch.executor import PresignedRefund
 from pyrxd.hash import hash256
 from pyrxd.keys import PrivateKey
@@ -140,6 +140,11 @@ class _FakeElectrumX:
         if "stuck-listing" in self.op.lies:
             await asyncio.sleep(3600)  # past every timeout of its own
         self.op.listings += 1
+        if bytes(script_hash) == self.op.chain.fee_script_hash:
+            if "fee-listing-down" in self.op.lies:
+                raise NetworkError("listing failed")
+            if "fee-listing-hangs" in self.op.lies:
+                await asyncio.sleep(3600)
         if "hide" in self.op.lies:
             return []
         listed = list(self.op.chain.utxos.get(bytes(script_hash), []))
@@ -173,7 +178,8 @@ class _FakeElectrumX:
         if "refuse" in self.op.lies:
             raise PolicyRejection("refused", code=-26, reason="mempool min fee not met")
         if self.op.checks_inputs and any(
-            i.source_txid not in self.op.chain.raws for i in Transaction.from_hex(bytes(raw)).inputs
+            i.source_txid not in self.op.chain.raws or (i.source_txid, i.source_output_index) in self.op.chain.spent
+            for i in Transaction.from_hex(bytes(raw)).inputs
         ):
             raise PolicyRejection("refused", code=-25, reason="Missing inputs")
         self.op.broadcasts.append(bytes(raw))
@@ -192,6 +198,8 @@ class _Radiant:
         self.ops = [_Op(self, name) for name in _OPERATORS[:operators]]
         self.opened: list[_FakeElectrumX] = []
         self.fee_script_hash = b""
+        #: Outpoints a transaction outside this run already spent.
+        self.spent: set[tuple[str, int]] = set()
 
     def fund(self, spk: bytes, value: int, confs: int = 10) -> str:
         txid, raw = _funding(spk, value)
@@ -247,6 +255,8 @@ class _World:
         self.fee_key = PrivateKey(os.urandom(32))
         self.fee_spk = b"\x76\xa9\x14" + self.fee_key.public_key().hash160() + b"\x88\xac"
         self.rxd.fee_script_hash = _sh(self.fee_spk)
+        #: The outpoints ``argv`` names with ``--claim-fee-outpoint``.
+        self.named: list[str] = []
         self.wif_file = tmp_path / "fee.wif"
         self.wif_file.write_text(self.fee_key.wif(network=Network.MAINNET))
         self.wif_file.chmod(0o600)
@@ -282,8 +292,11 @@ class _World:
     def said(self, swap_id: str = "swap-1") -> str:
         return " ".join(p.message for p in self.pages if p.swap_id == swap_id)
 
-    def fund_fee_wallet(self, value: int = _FEE_INPUT) -> str:
-        return self.rxd.fund(self.fee_spk, value)
+    def fund_fee_wallet(self, value: int = _FEE_INPUT, *, name: bool = True) -> str:
+        txid = self.rxd.fund(self.fee_spk, value)
+        if name:
+            self.named.append(f"{txid}:0")
+        return txid
 
     def _reader(self, network: str, esploras: list[str], quorum: int, timeout_s: Any = None) -> Any:
         self.btc_timeouts.append(timeout_s)
@@ -402,6 +415,8 @@ class _World:
             ("--acknowledge-unaudited-swap-stack",),
             ("--claim-max-photons", str(_AMOUNT)),
             ("--claim-fee-wif-file", str(self.wif_file)),
+            # With nothing funded yet, a name no server has a transaction for.
+            *(("--claim-fee-outpoint", o) for o in self.named or [f"{os.urandom(32).hex()}:0"]),
             ("--claim-fee-cap-photons", "20000000"),
             ("--once",),
         ]
@@ -557,6 +572,7 @@ def test_a_claim_already_sent_is_not_built_again(world, monkeypatch, caplog) -> 
     [
         (("--acknowledge-unaudited-swap-stack",), (), "no external audit"),
         (("--claim-fee-wif-file",), (), "needs --claim-fee-wif-file"),
+        (("--claim-fee-outpoint",), (), "needs --claim-fee-outpoint"),
         (("--claim-fee-cap-photons",), (), "needs --claim-fee-cap-photons"),
         (("--claim-max-photons",), (), "needs --claim-max-photons"),
         ((), ("--claim-max-photons", "0"), "--claim-max-photons must be a positive"),
@@ -841,13 +857,19 @@ async def test_one_lying_esplora_cannot_trigger_a_claim(world, kind, at) -> None
 # --------------------------------------------------------------------------- arming later
 
 
-def test_an_empty_fee_wallet_starts_pages_and_claims_once_funded(world, monkeypatch, caplog) -> None:
+def test_a_named_output_not_broadcast_yet_pages_and_is_claimed_with_once_it_is(world, monkeypatch, caplog) -> None:
     caplog.set_level(logging.INFO)
     world.swap()
+    txid, raw = _funding(world.fee_spk, _FEE_INPUT)
+    world.named.append(f"{txid}:0")
 
     def before(n: int) -> None:
         if n == 2:
-            world.fund_fee_wallet()
+            world.rxd.raws[txid] = raw
+            world.rxd.confs[txid] = 1
+            world.rxd.utxos[world.rxd.fee_script_hash] = [
+                UtxoRecord(tx_hash=txid, tx_pos=0, value=_FEE_INPUT, height=_TIP)
+            ]
 
     _ticks(monkeypatch, 4, before)
     assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
@@ -994,8 +1016,14 @@ def _fee_wallet() -> tuple[str, bytes, list[_FeeOp], str]:
     return key.wif(network=Network.MAINNET), spk, ops, txid
 
 
-def _load_pool(wif: str, ops: list[_FeeOp]) -> Any:
-    return load_claim_fee_pool(wif=wif, clients=ops, total_cap_photons=20_000_000, max_input_photons=50_000_000)
+def _load_pool(wif: str, ops: list[_FeeOp], *txids: str) -> Any:
+    return load_claim_fee_pool(
+        wif=wif,
+        clients=ops,
+        outpoints=[f"{txid}:0" for txid in txids],
+        total_cap_photons=20_000_000,
+        max_input_photons=50_000_000,
+    )
 
 
 def _listed(value: int, height: int = 5) -> UtxoRecord:
@@ -1003,19 +1031,13 @@ def _listed(value: int, height: int = 5) -> UtxoRecord:
 
 
 @_AT
-def test_a_flood_of_listed_outputs_is_bounded(caplog, at) -> None:
+def test_a_flood_of_listed_outputs_adds_nothing_and_is_never_fetched(at) -> None:
     wif, _spk, ops, txid = _fee_wallet()
     liar = ops[at]
-    out_of_band = [_listed(1_000) for _ in range(3000)] + [_listed(10**12) for _ in range(500)]
-    liar.listing += out_of_band + [_listed(_FEE_INPUT) for _ in range(2000)]
-    pool = _warp(_load_pool(wif, ops))
-    assert pool.next_fee_input().txid == txid
-    assert all(set(op.fetched) == {txid} for op in ops if op is not liar)
-    assert not set(liar.fetched) & {u.tx_hash for u in out_of_band}
-    assert max(op.most_busy for op in ops) <= 8
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert sum("above max_input_photons" in m for m in warnings) == 1
-    assert len(warnings) < 12
+    liar.listing += [_listed(1_000) for _ in range(3000)] + [_listed(_FEE_INPUT) for _ in range(2000)]
+    pool = _warp(_load_pool(wif, ops, txid))
+    assert pool.next_fee_input().txid == txid and pool.remaining_inputs == 0
+    assert all(op.fetched == [txid] for op in ops)
 
 
 @_AT
@@ -1026,12 +1048,12 @@ def test_an_operator_that_hangs_on_every_fetch_does_not_slow_the_load(at) -> Non
     async def timed() -> tuple[Any, float]:
         loop = asyncio.get_running_loop()
         start = loop.time()
-        pool = await _load_pool(wif, ops)
+        pool = await _load_pool(wif, ops, txid)
         return pool, loop.time() - start
 
     pool, seconds = _warp(timed())
     assert pool.next_fee_input().txid == txid
-    # One listing timeout, then fetches the other operators answer.
+    # The other operators serve the transaction; the hanging listing is waited for up to the limit.
     assert seconds < 20, seconds
 
 
@@ -1067,6 +1089,7 @@ def test_a_flood_and_stall_does_not_stop_arming_at_startup(three, monkeypatch, a
 @_AT
 def test_a_flood_and_stall_does_not_stop_arming_on_a_due_tick(three, monkeypatch, at) -> None:
     three.swap()
+    three.fund_fee_wallet()
     for op in three.rxd.ops:
         op.lies.add("down")
 
@@ -1074,7 +1097,6 @@ def test_a_flood_and_stall_does_not_stop_arming_on_a_due_tick(three, monkeypatch
         if n == 1:
             for op in three.rxd.ops:
                 op.lies.clear()
-            three.fund_fee_wallet()
             _flood_and_stall(three, three.rxd.ops[at])
 
     seconds = _ticks(monkeypatch, 1, before)
@@ -1083,11 +1105,11 @@ def test_a_flood_and_stall_does_not_stop_arming_on_a_due_tick(three, monkeypatch
     assert seconds and seconds[0] < 120, seconds
 
 
-def _timed_load(wif: str, ops: list[_FeeOp]) -> tuple[Any, float]:
+def _timed_load(wif: str, ops: list[_FeeOp], txids: list[str]) -> tuple[Any, float]:
     async def timed() -> tuple[Any, float]:
         loop = asyncio.get_running_loop()
         start = loop.time()
-        pool = await _load_pool(wif, ops)
+        pool = await _load_pool(wif, ops, *txids)
         return pool, loop.time() - start
 
     return _warp(timed())
@@ -1118,7 +1140,7 @@ def test_one_operator_down_and_one_flooding_and_stalling_keeps_the_honest_output
     ops[liar].listing = decoys
     ops[liar].txs = {}
     ops[liar].hangs_on = {u.tx_hash for u in decoys} | real
-    pool, seconds = _timed_load(wif, ops)
+    pool, seconds = _timed_load(wif, ops, sorted(real))
     held = []
     while pool.remaining_inputs:
         held.append(pool._CappedFeeWalletSource__pool[len(held)].txid)
@@ -1161,22 +1183,6 @@ def test_one_operators_decoys_do_not_use_up_the_cap(world, monkeypatch, at, valu
     taker = world.covenants["swap-1"].taker_holder_script
     held = [Transaction.from_hex(raw).outputs[0].locking_script.serialize() for raw in world.rxd.mempool.values()]
     assert held and set(held) == {taker}, world.said()
-
-
-@pytest.mark.parametrize(("cap", "warns"), [(9_999_999, True), (10_000_000, False)])
-async def test_a_share_too_small_for_an_operators_input_is_warned_at_arming(caplog, cap, warns) -> None:
-    wif, spk, ops, _first = _fee_wallet()
-    two = ops[:2]
-    for op in two:
-        op.listing = []
-        txid, raw = _funding(spk, _FEE_INPUT)
-        for server in two:
-            server.txs[txid] = raw
-        op.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_FEE_INPUT, height=5))
-    with caplog.at_level(logging.WARNING):
-        await load_claim_fee_pool(wif=wif, clients=two, total_cap_photons=cap, max_input_photons=50_000_000)
-    said = [r.getMessage() for r in caplog.records if "at least one input per operator" in r.getMessage()]
-    assert bool(said) is warns, said
 
 
 # --------------------------------------------------------------------------- what a value-bearing claim refuses
@@ -1336,30 +1342,11 @@ def test_the_tick_budget_warning_follows_the_number_of_active_swaps(world, monke
 # --------------------------------------------------------------------------- outputs that fail their proof
 
 
-_DUST_LISTED_AS = 2_670_000
-
-
-@pytest.mark.parametrize("operators", [2, 3])
-@_AT
-def test_a_liar_listing_the_wallets_dust_as_usable_does_not_stop_the_claim(
-    tmp_path, monkeypatch, at, operators
-) -> None:
-    world = _World(tmp_path, monkeypatch, operators=operators)
-    world.swap()
-    world.fund_fee_wallet()
-    for _ in range(MAX_FETCHED_CANDIDATES + 6):
-        world.fund_fee_wallet(1_000)
-    liar = world.rxd.ops[at]
-    liar.fee_view = [
-        replace(u, value=_DUST_LISTED_AS) if u.value == 1_000 else u for u in world.rxd.utxos[world.rxd.fee_script_hash]
-    ]
-    _ticks(monkeypatch, 1)
-    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
-    world.assert_one_claim()
+_SMALL = 2_670_000
 
 
 def _coinbase(world: _World, values: list[int]) -> None:
-    """One coinbase transaction paying the fee wallet *values*, listed confirmed by every server."""
+    """One named coinbase transaction paying the fee wallet *values*, listed confirmed by every server."""
     tx = Transaction(
         tx_inputs=[
             TransactionInput(
@@ -1375,42 +1362,18 @@ def _coinbase(world: _World, values: list[int]) -> None:
     world.rxd.utxos.setdefault(world.rxd.fee_script_hash, []).extend(
         UtxoRecord(tx_hash=txid, tx_pos=n, value=value, height=_TIP - 2) for n, value in enumerate(values)
     )
+    world.named += [f"{txid}:{n}" for n in range(len(values))]
 
 
-@pytest.mark.parametrize("count", [6, MAX_FETCHED_CANDIDATES + 16], ids=["fill-the-cap", "fill-the-fetch-limit"])
-def test_coinbase_outputs_are_not_used(world, monkeypatch, caplog, count) -> None:
+def test_named_coinbase_outputs_are_not_used(world, monkeypatch, caplog) -> None:
     world.swap()
     world.fund_fee_wallet()
-    _coinbase(world, [_DUST_LISTED_AS] * count)
+    _coinbase(world, [_SMALL] * 6)
     _ticks(monkeypatch, 1)
     assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
     world.assert_one_claim()
     said = [r.getMessage() for r in caplog.records if "coinbase" in r.getMessage()]
     assert said and "mature" in said[0], said
-
-
-@_AT
-def test_a_liars_decoys_are_asked_only_of_the_liar(at) -> None:
-    wif, _spk, ops, txid = _fee_wallet()
-    liar = ops[at]
-    decoys = [_listed(_FEE_INPUT) for _ in range(MAX_FETCHED_CANDIDATES + 6)]
-    liar.listing += decoys
-    pool = _warp(_load_pool(wif, ops))
-    assert pool.next_fee_input().txid == txid
-    for op in ops:
-        if op is not liar:
-            assert set(op.fetched) == {txid}
-
-
-def test_real_floor_outputs_fill_the_pool_and_still_claim(world, monkeypatch) -> None:
-    """Anyone can send the fee wallet real outputs. They sort first and are spendable fee inputs."""
-    world.swap()
-    world.fund_fee_wallet()
-    for _ in range(MAX_FETCHED_CANDIDATES + 6):
-        world.fund_fee_wallet(_DUST_LISTED_AS)
-    _ticks(monkeypatch, 1)
-    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
-    world.assert_one_claim()
 
 
 # --------------------------------------------------------------------------- a tick cancelled in the first broadcast
@@ -1508,44 +1471,6 @@ def test_the_budget_rule_covers_ended_records_the_tick_reads(three, monkeypatch,
     print(f"claim tick, hanging Esplora ({which}), {due} due, {legacy} ended: {seconds[0]:.0f} s of {needed:.0f}")
 
 
-@_AT
-def test_a_liar_giving_real_outputs_other_values_does_not_move_them_to_its_share(at) -> None:
-    wif, spk, ops, _first = _fee_wallet()
-    two = ops[:2]
-    liar = two[at]
-    honest = two[-1 - at]
-    for op in two:
-        op.listing = []
-    real = set()
-    for _ in range(2):
-        txid, raw = _funding(spk, _FEE_INPUT)
-        real.add(txid)
-        for op in two:
-            op.txs[txid] = raw
-        honest.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_FEE_INPUT, height=5))
-        liar.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_DUST_LISTED_AS, height=5))
-    for _ in range(8):
-        txid, raw = _funding(spk, _DUST_LISTED_AS)
-        liar.txs[txid] = raw
-        liar.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_DUST_LISTED_AS, height=5))
-    pool = _warp(load_claim_fee_pool(wif=wif, clients=two, total_cap_photons=20_000_000, max_input_photons=50_000_000))
-    first_four = [pool.next_fee_input().txid for _ in range(4)]
-    assert real <= set(first_four), first_four
-
-
-def test_floor_outputs_past_the_fetch_limit_leave_larger_ones_out() -> None:
-    """What the docstring says remains."""
-    wif, spk, ops, _large = _fee_wallet()
-    for _ in range(MAX_FETCHED_CANDIDATES):
-        txid, raw = _funding(spk, _DUST_LISTED_AS)
-        for op in ops:
-            op.txs[txid] = raw
-            op.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_DUST_LISTED_AS, height=5))
-    pool = _warp(_load_pool(wif, ops))
-    assert pool.funded_photons == MAX_FETCHED_CANDIDATES * _DUST_LISTED_AS
-    assert pool.remaining_inputs == MAX_FETCHED_CANDIDATES
-
-
 @pytest.mark.parametrize("corroborate", [False, True])
 async def test_a_cancel_in_the_first_send_carries_the_bytes_only_with_corroboration(world, corroborate) -> None:
     op = world.rxd.ops[0]
@@ -1566,33 +1491,16 @@ async def test_a_cancel_in_the_first_send_carries_the_bytes_only_with_corroborat
 
 
 @_AT
-def test_one_server_cannot_get_an_output_vouched_for(at) -> None:
-    """Real dust the honest servers list below the band and the liar lists inside it."""
-    wif, spk, ops, txid = _fee_wallet()
-    liar = ops[at]
-    txid_dust, raw = _funding(spk, 1_000)
-    for op in ops:
-        op.txs[txid_dust] = raw
-        said = _DUST_LISTED_AS if op is liar else 1_000
-        op.listing.append(UtxoRecord(tx_hash=txid_dust, tx_pos=0, value=said, height=5))
-    pool = _warp(_load_pool(wif, ops))
-    assert pool.next_fee_input().txid == txid
-    assert pool.remaining_inputs == 0
-    assert all(set(op.fetched) == {txid} for op in ops if op is not liar)
-
-
-@_AT
-def test_the_deadline_ends_a_shared_read_in_flight_without_leftovers(caplog, at) -> None:
+def test_the_limit_ends_a_read_in_flight_without_leftovers(caplog, at) -> None:
     wif, _spk, ops, real = _fee_wallet()
     liar = ops[at]
     stuck = os.urandom(32).hex()
-    liar.listing += [UtxoRecord(tx_hash=stuck, tx_pos=v, value=_FEE_INPUT, height=5) for v in range(12)]
     liar.hangs_on = {stuck}
 
     async def load() -> tuple[Any, float, int]:
         loop = asyncio.get_running_loop()
         start = loop.time()
-        pool = await _load_pool(wif, ops)
+        pool = await _load_pool(wif, ops, real, stuck)
         return pool, loop.time() - start, len(asyncio.all_tasks()) - 1
 
     with caplog.at_level(logging.DEBUG):
@@ -1602,38 +1510,220 @@ def test_the_deadline_ends_a_shared_read_in_flight_without_leftovers(caplog, at)
     assert 10 <= seconds < 11, seconds
     assert left == 0 and liar.busy == 0
     assert liar.fetched.count(stuck) == 1
-    assert sum("not proven within 10 s" in r.getMessage() for r in caplog.records) > 0
+    said = [r.getMessage() for r in caplog.records if "within 10 s" in r.getMessage()]
+    assert said and "restart the tower" in said[0], said
     assert [r.getMessage() for r in caplog.records if r.name == "asyncio" and r.levelno >= logging.WARNING] == []
 
 
-@pytest.mark.parametrize("count", [8, 40, 1600])
+@pytest.mark.parametrize("count", [8, 63])
 @_AT
 def test_one_oversized_transaction_does_not_crowd_out_the_real_input(caplog, at, count) -> None:
-    """Every server lists its outputs, and one never answers for it."""
+    """Its outputs are named too, and one server never answers for it."""
     wif, spk, ops, real = _fee_wallet()
     tx = Transaction(
         tx_inputs=[
             TransactionInput(source_txid=os.urandom(32).hex(), source_output_index=0, unlocking_script=Script(b""))
         ],
-        tx_outputs=[TransactionOutput(Script(spk), _DUST_LISTED_AS)] * count
+        tx_outputs=[TransactionOutput(Script(spk), _SMALL)] * count
         + [TransactionOutput(Script(bytes(MAX_FEE_TX_BYTES)), 0)],
     )
     raw = tx.serialize()
     big = hash256(raw)[::-1].hex()
     for op in ops:
         op.txs[big] = raw
-        op.listing += [UtxoRecord(tx_hash=big, tx_pos=v, value=_DUST_LISTED_AS, height=5) for v in range(count)]
     ops[at].hangs_on = {big}
-    pool = _warp(_load_pool(wif, ops))
+    pool = _warp(
+        load_claim_fee_pool(
+            wif=wif,
+            clients=ops,
+            outpoints=[f"{real}:0", *(f"{big}:{v}" for v in range(count))],
+            total_cap_photons=20_000_000,
+            max_input_photons=50_000_000,
+        )
+    )
     assert pool.next_fee_input().txid == real and pool.remaining_inputs == 0
     assert [op.fetched.count(big) for op in ops] == [1, 1, 1]
     assert f"larger than {MAX_FEE_TX_BYTES} bytes" in caplog.text
 
 
-def test_two_operators_giving_different_values_do_not_vouch(caplog) -> None:
-    wif, _spk, ops, txid = _fee_wallet()
-    two = ops[:2]
-    two[1].listing = [UtxoRecord(tx_hash=txid, tx_pos=0, value=_DUST_LISTED_AS, height=5)]
-    pool = _warp(load_claim_fee_pool(wif=wif, clients=two, total_cap_photons=20_000_000, max_input_photons=50_000_000))
-    assert pool.next_fee_input().value == _FEE_INPUT
-    assert any("by only one operator" in r.getMessage() for r in caplog.records)
+# --------------------------------------------------------------------------- the named outputs, through the tower
+
+_OPS = pytest.mark.parametrize("operators", [2, 3])
+
+
+def _claim_inputs(world: _World) -> set[str]:
+    """The fee outpoints spent by the claims an honest server holds."""
+    covenant = world.covenants["swap-1"]
+    held = [Transaction.from_hex(raw) for raw in world.rxd.mempool.values()]
+    claims = [tx for tx in held if tx.outputs[0].locking_script.serialize() == covenant.taker_holder_script]
+    return {f"{i.source_txid}:{i.source_output_index}" for tx in claims for i in tx.inputs[1:]}
+
+
+def _run_ticks(world: _World, monkeypatch: pytest.MonkeyPatch, count: int = 1) -> None:
+    _ticks(monkeypatch, count)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+
+
+@_OPS
+@pytest.mark.parametrize("fault", ["fee-listing-down", "fee-listing-hangs"])
+def test_a_listing_that_fails_on_every_server_still_claims(tmp_path, monkeypatch, caplog, operators, fault) -> None:
+    world = _World(tmp_path, monkeypatch, operators=operators)
+    world.swap()
+    world.fund_fee_wallet()
+    for op in world.rxd.ops:
+        op.lies.add(fault)
+    _run_ticks(world, monkeypatch)
+    world.assert_one_claim()
+    assert "may be spent or unconfirmed" in caplog.text
+
+
+@_OPS
+@_AT
+@pytest.mark.parametrize("fault", ["fee-listing-down", "fee-listing-hangs"])
+def test_a_listing_that_fails_on_one_server_still_claims(tmp_path, monkeypatch, operators, at, fault) -> None:
+    world = _World(tmp_path, monkeypatch, operators=operators)
+    world.swap()
+    world.fund_fee_wallet()
+    world.rxd.ops[at].lies.add(fault)
+    _run_ticks(world, monkeypatch)
+    world.assert_one_claim()
+
+
+@_OPS
+@_AT
+def test_a_flood_of_listed_dust_still_claims_with_the_named_output(tmp_path, monkeypatch, operators, at) -> None:
+    world = _World(tmp_path, monkeypatch, operators=operators)
+    world.swap()
+    world.fund_fee_wallet()
+    real = [world.fund_fee_wallet(1_000, name=False) for _ in range(100)]
+    liar = world.rxd.ops[at]
+    liar.fee_view = [*world.rxd.utxos[world.rxd.fee_script_hash], *(_listed(_SMALL) for _ in range(5000))]
+    _run_ticks(world, monkeypatch)
+    world.assert_one_claim()
+    assert real and _claim_inputs(world) == set(world.named)
+
+
+@_AT
+def test_one_server_hanging_on_everything_still_claims(three, monkeypatch, at) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    three.rxd.ops[at].lies |= {"hang", "hang-broadcast"}
+    _run_ticks(three, monkeypatch)
+    three.assert_one_claim()
+
+
+@_OPS
+@_AT
+@pytest.mark.parametrize("answer", ["wrong", "huge", "oversized-and-hashing"])
+def test_one_server_serving_other_bytes_for_a_named_txid_still_claims(
+    tmp_path, monkeypatch, operators, at, answer
+) -> None:
+    world = _World(tmp_path, monkeypatch, operators=operators)
+    world.swap()
+    txid = world.fund_fee_wallet()
+    served = {
+        "wrong": _funding(world.fee_spk, _FEE_INPUT * 2)[1],
+        "huge": bytes(20 * MAX_FEE_TX_BYTES),
+        "oversized-and-hashing": bytes(MAX_FEE_TX_BYTES + 1),
+    }[answer]
+    world.rxd.ops[at].own_raws[txid] = served
+    _run_ticks(world, monkeypatch)
+    world.assert_one_claim()
+
+
+@_OPS
+@_AT
+def test_an_output_that_is_not_named_is_never_used(tmp_path, monkeypatch, operators, at) -> None:
+    world = _World(tmp_path, monkeypatch, operators=operators)
+    world.swap()
+    world.fund_fee_wallet()
+    unnamed = world.fund_fee_wallet(_SMALL, name=False)  # real, smaller, listed by every server
+    world.rxd.ops[at].lies.add("refuse")
+    _run_ticks(world, monkeypatch, 4)
+    assert _claim_inputs(world) == set(world.named) and f"{unnamed}:0" not in _claim_inputs(world)
+
+
+#: Ticks by which the tower has sent a claim that an honest server holds, when one of the named
+#: outputs is spent and a liar lists it and hides the good one.
+_SPENT_BOUND = {(2, "refuse"): 2, (2, "drop"): 12, (3, "refuse"): 1, (3, "drop"): 1}
+
+
+@_OPS
+@_AT
+@pytest.mark.parametrize("broadcast", ["refuse", "drop"])
+def test_a_liar_listing_a_spent_named_output_and_hiding_the_good_one(
+    tmp_path, monkeypatch, operators, at, broadcast
+) -> None:
+    world = _World(tmp_path, monkeypatch, operators=operators)
+    world.swap()
+    good = world.fund_fee_wallet()
+    spent, raw = _funding(world.fee_spk, _SMALL)  # smaller, so it is first where the listings tie
+    world.rxd.raws[spent] = raw
+    world.rxd.spent.add((spent, 0))
+    world.named.append(f"{spent}:0")
+    liar = world.rxd.ops[at]
+    liar.fee_view = [UtxoRecord(tx_hash=spent, tx_pos=0, value=_SMALL, height=5)]
+    liar.lies.add(broadcast)
+    for op in world.rxd.ops:
+        op.checks_inputs = op is not liar
+    held_at: list[int] = []
+
+    def before(n: int) -> None:
+        if not held_at and _claim_inputs(world):
+            held_at.append(n - 1)
+
+    _ticks(monkeypatch, 15, before)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    assert _claim_inputs(world) == {f"{good}:0"}, world.said()
+    assert held_at and held_at[0] <= _SPENT_BOUND[operators, broadcast], held_at
+    print(f"spent named output, {operators} operators, liar {at}, {broadcast}: claim held after tick {held_at[0]}")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "ab" * 32,
+        "ab" * 31 + ":0",
+        "ab" * 33 + ":0",
+        "zz" * 32 + ":0",
+        "ab" * 32 + ":",
+        "ab" * 32 + ":-1",
+        "ab" * 32 + ":+1",
+        "ab" * 32 + ":0x1",
+        "ab" * 32 + ": 1",
+        "ab" * 32 + ":1\n",
+        "ab" * 32 + ":\u0661",
+        "ab" * 32 + ":4294967296",
+        "ab" * 32 + ":0:0",
+    ],
+)
+async def test_a_bad_fee_outpoint_refuses_to_start(world, bad) -> None:
+    world.swap()
+    with pytest.raises(ValidationError, match="is not TXID:VOUT"):
+        await w._amain(world.argv("--claim-fee-outpoint", bad))
+    assert not world.rxd.opened
+
+
+@pytest.mark.parametrize("good", ["AB" * 32 + ":0", "ab" * 32 + ":4294967295", "ab" * 32 + ":007"])
+async def test_a_well_formed_fee_outpoint_starts(world, good) -> None:
+    args = w._parse_args(world.argv("--claim-fee-outpoint", good))
+    assert w._check_claim_args(args, w._policy_from_args(args)) is not None
+
+
+@pytest.mark.parametrize("second", ["ab" * 32 + ":1", "AB" * 32 + ":01"])
+async def test_a_fee_outpoint_given_twice_refuses_to_start(world, second) -> None:
+    with pytest.raises(ValidationError, match="given twice"):
+        await w._amain(world.argv("--claim-fee-outpoint", "ab" * 32 + ":1", "--claim-fee-outpoint", second))
+    assert not world.rxd.opened
+    args = w._parse_args(world.argv("--claim-fee-outpoint", "ab" * 32 + ":1", "--claim-fee-outpoint", "ab" * 32 + ":2"))
+    assert w._check_claim_args(args, w._policy_from_args(args)) is not None
+
+
+async def test_at_most_64_fee_outpoints(world) -> None:
+    world.named = [f"{os.urandom(32).hex()}:0" for _ in range(64)]
+    args = w._parse_args(world.argv())
+    assert w._check_claim_args(args, w._policy_from_args(args)) is not None
+    with pytest.raises(ValidationError, match="from 1 to 64"):
+        await w._amain(world.argv("--claim-fee-outpoint", "ab" * 32 + ":0"))
+    assert not world.rxd.opened

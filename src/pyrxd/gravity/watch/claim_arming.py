@@ -2,7 +2,7 @@
 
 :class:`ArmedClaimExecutor` is what the tower runs when ``--arm-claim`` is given. It builds the
 :class:`~pyrxd.gravity.watch.claim_executor.ClaimExecutor` once (:func:`build_claim_executor`): a
-start on which a server or the fee wallet is not usable leaves the tower running and paging, and the
+start on which a server or the named fee outputs are not usable leaves the tower running and paging, and the
 next due claim tries again.
 
 It claims plain RXD on a BTC swap, for a record that is not the maker's and that pins its covenant
@@ -121,6 +121,7 @@ async def build_claim_executor(
     wif: str,
     clients: Sequence[Any],
     network: str,
+    fee_outpoints: Sequence[str],
     fee_cap_photons: int,
     fee_max_input_photons: int,
     context_dir: str | Path,
@@ -135,8 +136,8 @@ async def build_claim_executor(
 
     Raises:
         WrongChainError: every server that was asked is on another chain.
-        NetworkError: no server proved its chain, or none listed the fee wallet.
-        ValidationError: the fee wallet has nothing usable.
+        NetworkError: no server proved its chain, or none served a named fee transaction.
+        ValidationError: no named fee output is usable.
     """
     proven = [ChainProvenClient(c, network) for c in clients]
     results = await asyncio.gather(*(p.prove() for p in proven), return_exceptions=True)
@@ -153,6 +154,7 @@ async def build_claim_executor(
     pool = await load_claim_fee_pool(
         wif=wif,
         clients=proven,
+        outpoints=fee_outpoints,
         total_cap_photons=fee_cap_photons,
         max_input_photons=fee_max_input_photons,
     )

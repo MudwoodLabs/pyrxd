@@ -98,6 +98,7 @@ from pyrxd.gravity.watch.claim_arming import (
     build_claim_executor,
     warn_missing_contexts,
 )
+from pyrxd.gravity.watch.claim_fee_pool import MAX_FEE_OUTPOINTS, parse_fee_outpoints
 from pyrxd.gravity.watch.cli_secrets import read_secret_file
 from pyrxd.gravity.watch.cli_secrets import resolve_secret as _resolve_secret
 from pyrxd.gravity.watch.decide import _required_btc_depth_blocks
@@ -560,6 +561,8 @@ _SUPPLIED_ATTR = "_supplied_policy_flags"
 #: Identity sentinel: argparse applies an action's default only when the dest is MISSING from the
 #: namespace, so a dest still holding this after a parse was not on the command line.
 _UNSET = object()
+#: The ``append`` flags among those whose presence is checked.
+_REPEATABLE_FLAGS = frozenset({"claim_fee_outpoint"})
 
 
 def _supplied_policy_flags(argv: Sequence[str] | None) -> frozenset[str]:
@@ -582,10 +585,11 @@ def _supplied_policy_flags(argv: Sequence[str] | None) -> frozenset[str]:
 
 
 def _supplied_flags(argv: Sequence[str] | None, dests: Sequence[str]) -> frozenset[str]:
-    """Which of *dests* (``store`` or ``store_true`` flags) are present on ``argv``."""
-    seeded = argparse.Namespace(**{dest: _UNSET for dest in dests})
-    parsed = _build_parser().parse_args(argv, namespace=seeded)
-    return frozenset(dest for dest in dests if getattr(parsed, dest) is not _UNSET)
+    """Which of *dests* are present on ``argv``: ``store``, ``store_true`` or ``append`` flags."""
+    # argparse appends to what the namespace already holds, so a repeatable flag starts from None.
+    absent = {dest: None if dest in _REPEATABLE_FLAGS else _UNSET for dest in dests}
+    parsed = _build_parser().parse_args(argv, namespace=argparse.Namespace(**absent))
+    return frozenset(dest for dest in dests if getattr(parsed, dest) is not absent[dest])
 
 
 #: The flags that configure the autonomous claim; each is refused without ``--arm-claim``.
@@ -594,6 +598,7 @@ _CLAIM_FLAGS: tuple[str, ...] = (
     "rxd_network",
     "claim_max_photons",
     "claim_fee_wif_file",
+    "claim_fee_outpoint",
     "claim_fee_cap_photons",
     "claim_fee_max_input_photons",
     "claim_context_dir",
@@ -635,6 +640,7 @@ def _check_claim_args(args: argparse.Namespace, policy: MarginPolicy) -> str | N
         )
     for flag, value in (
         ("--claim-fee-wif-file", args.claim_fee_wif_file),
+        ("--claim-fee-outpoint", args.claim_fee_outpoint),
         ("--claim-fee-cap-photons", args.claim_fee_cap_photons),
     ):
         if value is None:
@@ -646,6 +652,7 @@ def _check_claim_args(args: argparse.Namespace, policy: MarginPolicy) -> str | N
     ):
         if number is not None and number <= 0:
             raise ValidationError(f"{flag} must be a positive number of photons")
+    parse_fee_outpoints(args.claim_fee_outpoint)
     urls = _rxd_urls(args)
     if not urls:
         raise ValidationError("--arm-claim needs --rxd-electrumx-url: the operator's own node cannot broadcast")
@@ -1227,13 +1234,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     claim.add_argument("--claim-fee-wif-file", help="0600 file holding the WIF of a wallet used only for claim fees")
     claim.add_argument(
+        "--claim-fee-outpoint",
+        action="append",
+        metavar="TXID:VOUT",
+        help=f"an output of the fee wallet to pay claim fees with (repeat, 1 to {MAX_FEE_OUTPOINTS}); no other "
+        "output of the wallet is used",
+    )
+    claim.add_argument(
         "--claim-fee-cap-photons", type=int, help="most photons of fee inputs this process hands out in total"
     )
     claim.add_argument(
         "--claim-fee-max-input-photons",
         type=int,
         default=50_000_000,
-        help="largest fee-wallet output used (a claim pays its whole fee input to the miner)",
+        help="largest named fee output used (a claim pays its whole fee input to the miner)",
     )
     claim.add_argument("--claim-context-dir", help="dir of <swap_id>.claim.json files (default: --records-dir)")
     return p
@@ -1381,6 +1395,7 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
                 wif=claim_wif,
                 clients=electrumx_clients,
                 network=args.rxd_network,
+                fee_outpoints=args.claim_fee_outpoint,
                 fee_cap_photons=args.claim_fee_cap_photons,
                 fee_max_input_photons=args.claim_fee_max_input_photons,
                 context_dir=args.claim_context_dir or args.records_dir,

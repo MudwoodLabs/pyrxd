@@ -74,7 +74,8 @@ autonomy item stays dormant-by-construction pre-audit (the v2 watchtower's keyle
 same posture).
 
 **Since `pyrxd-watchtower --arm-claim`:** an operator can wire a real pool key into a running tower.
-The flag is off by default and needs an acknowledgement that there has been no external audit.
+The flag is off by default and needs an acknowledgement that there has been no external audit. The
+pool holds only the outputs the operator names with `--claim-fee-outpoint`.
 
 ## What an auditor must still verify (residual for the auditor brief)
 

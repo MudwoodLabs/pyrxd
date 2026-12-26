@@ -22,8 +22,8 @@ The cases:
 2. The same setup without the claim flags: nothing is broadcast and the claim is paged.
 3. The first operator's server answers a broadcast with the right txid and drops the transaction:
    the claim is in the node's mempool after that one tick (``--once``).
-4. The fee wallet is empty at startup: the tower runs and pages, then claims after the wallet is
-   funded, in the same process.
+4. The transaction that makes the named fee output does not exist at startup: the tower runs and
+   pages, then claims after that transaction is broadcast, in the same process.
 5. The claim is mined below the covenant's refund height; at that height the maker's refund is
    refused by the node, while the same refund of an unclaimed covenant is accepted.
 
@@ -445,7 +445,28 @@ class _Swap:
         if armed:
             argv += ["--arm-claim", "--acknowledge-unaudited-swap-stack", "--rxd-network", "regtest"]
             argv += ["--claim-fee-wif-file", str(self.wif_file), "--claim-fee-cap-photons", str(3 * _FEE)]
+            for outpoint in self.fee_outpoints:
+                argv += ["--claim-fee-outpoint", outpoint]
         return argv + (["--once"] if once else [])
+
+
+class _Unsent:
+    """The node, except that a transaction is kept here instead of sent."""
+
+    def __init__(self, node: _RegtestNode) -> None:
+        self.node, self.raw = node, ""
+
+    def cli(self, *args: Any, **kw: Any) -> Any:
+        if args[0] != "sendrawtransaction":
+            return self.node.cli(*args, **kw)
+        self.raw = args[1]
+        return hash256(bytes.fromhex(self.raw))[::-1].hex()
+
+    def relay_rate(self) -> int:
+        return self.node.relay_rate()
+
+    def mine(self, n: int = 1) -> None:
+        pass
 
 
 class _Tower:
@@ -583,16 +604,20 @@ def test_3_a_first_operator_that_drops_the_claim_does_not_hold_it_back(stack, ne
     _assert_the_claim(swap, txid)
 
 
-def test_4_an_empty_fee_wallet_pages_and_claims_once_funded_without_a_restart(stack, net, tmp_path) -> None:
+def test_4_a_fee_output_broadcast_after_the_start_is_claimed_with_without_a_restart(stack, net, tmp_path) -> None:
     swap = _Swap(stack, net, tmp_path, fee_inputs=0)
+    held = _Unsent(stack.node)
+    funding = _pay_to_spk(held, _p2pkh(swap.fee_key), _FEE)  # type: ignore[arg-type]
+    swap.fee_outpoints.append(f"{funding}:0")
     with _Tower(swap, swap.argv()) as tower:
         tower.wait("the not-armed page", lambda: "the autonomous claim is not armed" in tower.said())
         tower.wait_ticks(2)
         assert stack.mempool() == []
-        assert "autonomous claim NOT ARMED: ValidationError: no usable claim fee input" in tower.said()
+        assert "autonomous claim NOT ARMED: NetworkError: claim fee pool: no named output could be read" in tower.said()
         assert "autonomous claim is armed" not in tower.said()
         pid = tower.proc.pid
-        swap.fund_fee()
+        assert stack.node.cli("sendrawtransaction", held.raw) == funding
+        stack.mine(1)
         txid = _claim_in_mempool(tower, stack)
         assert tower.proc.pid == pid and tower.proc.poll() is None
         said = tower.finish()

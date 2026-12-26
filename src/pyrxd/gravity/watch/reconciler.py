@@ -222,8 +222,8 @@ def _claim_outcome_note(outcome: ExecOutcome | None, reason: str | None, kind: s
     if outcome is ExecOutcome.FAILED and kind == "fee_pool_exhausted":
         return (
             f" This tick the tower's covenant claim FAILED{detail}. No new claim can be built until the fee source "
-            "can fund an input. pyrxd-watchtower reads its fee wallet once: refill it or raise "
-            "--claim-fee-cap-photons, then restart the tower (a fee source you wired yourself: whatever funds "
+            "can fund an input. pyrxd-watchtower reads its named fee outputs once: name new ones "
+            "(--claim-fee-outpoint) or raise --claim-fee-cap-photons, then restart the tower (a fee source you wired yourself: whatever funds "
             "it). Claim the asset yourself if it has not landed well before the deadline."
         )
     if outcome is ExecOutcome.FAILED:

@@ -78,11 +78,11 @@ it does **not** block **risk you knowingly take**.
 ## Wiring (the watchtower's `--arm-claim`)
 
 The tower can now arm the executor, off by default. Arming takes `--arm-claim` and
-`--acknowledge-unaudited-swap-stack`, a fee wallet and a cap, and on a value-bearing Radiant network
+`--acknowledge-unaudited-swap-stack`, a fee wallet, the outputs of it to use and a cap, and on a value-bearing Radiant network
 an explicit `--claim-max-photons`, measured margins with a reorg cost and ElectrumX and Esplora servers
 of two operators each.
 The CLI is stricter than the library in one place this note describes: it takes the fee inputs from a
-`CappedFeeWalletSource` it builds itself, and offers no way to set `accept_unbounded_reorg_risk`. It
+`CappedFeeWalletSource` it builds itself from the outputs named with `--claim-fee-outpoint`, and offers no way to set `accept_unbounded_reorg_risk`. It
 claims plain RXD on BTC swaps only. See the
 [runbook](../../runbooks/watchtower-operations.md#arming-the-autonomous-claim).
 
