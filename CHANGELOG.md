@@ -82,6 +82,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   filesystem that allows 255) is refused when the record is first opened.
 - The `eth` extra now requires `urllib3>=2.8.1` (was `>=2.8.0`), the urllib3 security release for
   GHSA-rhw4-jf8v-p749, GHSA-8qhf-47q9-4g2j, GHSA-3964-798m-7ccq and GHSA-c576-wqhc-7pm8.
+- pyrxd now requires `cbor2>=6.2.1` (was `>=6.2.0.post2`). 6.2.1 fixes a segfault on Python 3.12
+  and 3.13 when decoding a self-referential CBOR tag from untrusted data (GHSA-6rgc-8hxm-rj7p).
 
 ### Fixed
 
