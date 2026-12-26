@@ -245,7 +245,9 @@ human sizing the fee is the only remaining control.
   counter-leg HTLC and print the raw transaction and its hash. It never broadcasts: send the
   printed transaction yourself (``cast publish``, or ``eth_sendRawTransaction`` on any RPC). The
   contract and its terms come from the swap record the ETH runners write beside the recovery
-  file (``<swap-file>.swaprec.json``, or ``--record``), which must be for the same hashlock and
+  file (``<swap-file>.<H>.swaprec.json``, where ``<H>`` is the hashlock in hex; a record pyrxd
+  0.30 or earlier saved at ``<swap-file>.swaprec.json`` is still read; or ``--record``), which
+  must be for the same hashlock and
   chain and not a maker's. Before signing, the code at the contract must be exactly the runtime
   those terms imply (``--artifact`` is the EthHtlc or Erc20Htlc artifact it was deployed from),
   its getters must return them, and it must not be settled. It refuses before the timeout (read

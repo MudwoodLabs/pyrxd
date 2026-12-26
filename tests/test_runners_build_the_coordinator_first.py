@@ -593,7 +593,7 @@ async def test_a_resumed_eth_run_near_its_deadline_is_not_refused_for_a_wait_alr
     import json
     import time as real_time
 
-    from pyrxd.gravity.record_sink import JsonFileRecordSink
+    from pyrxd.gravity.record_sink import JsonFileRecordSink, swap_record_path
 
     mod = _load("eth_swap_run")
     events: list[str] = []
@@ -632,7 +632,8 @@ async def test_a_resumed_eth_run_near_its_deadline_is_not_refused_for_a_wait_alr
         await _run(mod.run_sepolia_dust(mod._args()))
 
     # An interrupted fund: the record carries the pending deploy.
-    sink = JsonFileRecordSink(keys_out + ".swaprec.json")
+    record_file = swap_record_path(keys_out, record.terms.hashlock)
+    sink = JsonFileRecordSink(record_file)
     await sink(
         dataclasses.replace(
             record, pending_counter_contract="0x" + "44" * 20, pending_counter_deploy_tx="0x" + "ab" * 32
@@ -641,7 +642,7 @@ async def test_a_resumed_eth_run_near_its_deadline_is_not_refused_for_a_wait_alr
     built.clear()
     assert await _run(mod.run_sepolia_dust(mod._args())) == "stopped at wait_for_covenant_funding"
     assert len(built) == 2 and all(c.record.pending_counter_contract for c in built)
-    Path(keys_out + ".swaprec.json").unlink()
+    record_file.unlink()
 
     # A covenant already funded 100 deep, read off the node.
     shim = sys.modules["radiant_mainnet_chainio"]

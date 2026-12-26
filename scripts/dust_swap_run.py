@@ -55,7 +55,7 @@ from pyrxd.btc_wallet.keys import generate_keypair
 from pyrxd.btc_wallet.payment import BtcUtxo
 from pyrxd.gravity.htlc_covenant import build_htlc_covenant_rxd
 from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg
-from pyrxd.gravity.record_sink import JsonFileRecordSink
+from pyrxd.gravity.record_sink import swap_record_sink
 from pyrxd.gravity.seen_store import DurableSeenStore
 from pyrxd.gravity.swap_coordinator import (
     CoordinatorConfig,
@@ -193,7 +193,7 @@ def _build_coordinator(
         # back AFTER, and if that read fails the record is the only durable pointer to the BTC it
         # sent: dust_swap_resume.py reads the txid from this file. The coordinator refuses a
         # value-bearing BTC fund without it.
-        persist=JsonFileRecordSink(str(Path(args.keys_out).expanduser()) + ".swaprec.json"),
+        persist=swap_record_sink(args.keys_out, terms.hashlock),
     )
 
 

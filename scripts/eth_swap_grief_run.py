@@ -63,7 +63,7 @@ from radiant_mainnet_chainio import SshTrRadiantClient, mainnet_proof_client
 from pyrxd.btc_wallet import taproot as bt
 from pyrxd.gravity.eth_rxd_timelock import CrossClockMargin
 from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg
-from pyrxd.gravity.record_sink import FileFundLock, JsonFileRecordSink
+from pyrxd.gravity.record_sink import FileFundLock, swap_record_sink
 from pyrxd.gravity.swap_coordinator import CoordinatorConfig, MarginPolicy, SwapCoordinator
 from pyrxd.gravity.swap_state import NegotiatedTerms, SwapRecord, SwapState  # noqa: F401
 
@@ -207,7 +207,7 @@ async def run(args) -> None:
             radiant_leg=rxd_leg,
             indexer=None,
             seen_store=InMemSeen(),
-            persist=JsonFileRecordSink(str(Path(args.keys_out).expanduser()) + ".swaprec.json"),
+            persist=swap_record_sink(args.keys_out, terms.hashlock),
             config=config,
             # The ETH deadline is absolute: the coordinator judges its ordering from the clock when built.
             now_unix_s=int(time.time()),
@@ -282,7 +282,7 @@ async def run(args) -> None:
             print(
                 "  NOT FINISHED: the record is still both_locked and the covenant refund has not gone. Do NOT re-run "
                 "this script: it has no resume (with the same --keys-out it refuses to overwrite it; with a new one "
-                "it starts a second swap). The record is saved at <--keys-out>.swaprec.json; finish from it with a "
+                "it starts a second swap). The record is saved at <--keys-out>.<H>.swaprec.json; finish from it with a "
                 "SwapCoordinator built with role=None (as this run was: a TAKER role never refunds the covenant), "
                 "calling mutual_refund until the record is mutual_refund."
             )
