@@ -10,8 +10,9 @@ record's own bytes pay, as a lock, and pages:
   ``resume_interrupted_fund``, with no autonomy and situation tags of their own;
 * a fund that went quiet (``PAGE_RESUME_FUND``, WARN, once) when some source sees it ``G`` deep;
 * nothing for a healthy fund in flight, and no covenant read until the BTC side gives a reason. A
-  fund not yet engaged stays silent near t_rxd too: a known gap (combined Mythos pass, 1.1), pinned
-  below and tracked for a design of its own.
+  fund not yet engaged pages CRITICAL once one confirming now could no longer be refunded before t_rxd
+  (#982), read from the covenant's depth as a quorum of RXD sources vouches for it; a source without
+  that read keeps the old silence (combined Mythos pass, 1.1).
 
 The chain is ``tests._fake_btc_chain`` with a real funding transaction paying a real Taproot HTLC
 built from the terms' keys. Reads go through the production ``MultiSourceBtcFundingReader`` (quorum 2
@@ -24,6 +25,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import time
 
 import pytest
 
@@ -35,15 +37,21 @@ from pyrxd.gravity.watch.alerts import _ACK_LINE_RE, DedupAlerter, Severity
 from pyrxd.gravity.watch.decide import (
     SITUATION_BTC_REFUND_DUE,
     SITUATION_CLAIM_RACE,
+    SITUATION_CLAIM_RACE_UNASSESSABLE,
     SITUATION_UNRECORDED_FUND_PREFIX,
     SITUATION_UNRECORDED_FUND_STOPPED,
+    SITUATION_UNRECORDED_FUND_TOO_LATE,
+    SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED,
+    SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED_SPENT,
+    SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT,
+    SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX,
     Intent,
     Observations,
     decide,
 )
 from pyrxd.gravity.watch.executor import ExecOutcome, PresignedRefund, RefundExecutor
 from pyrxd.gravity.watch.quorum import ChainObserver
-from pyrxd.gravity.watch.reconciler import Reconciler
+from pyrxd.gravity.watch.reconciler import SITUATION_RECONCILE_ERROR, Reconciler, reconcile_error_repage_s
 from pyrxd.gravity.watch.unrecorded_fund import (
     DEFAULT_UNRECORDED_FUND_GRACE_BLOCKS,
     is_unrecorded_btc_fund,
@@ -54,7 +62,7 @@ from pyrxd.gravity.watch.unrecorded_fund import (
 from pyrxd.network.bitcoin import MultiSourceBtcFundingReader
 from pyrxd.security.errors import NetworkError, ValidationError
 from pyrxd.security.units import ChainHeight, Confirmations
-from tests._fake_btc_chain import AMOUNT_SATS, REFUND_SPK, FakeBtcChain, FakeBtcSource, _xonly
+from tests._fake_btc_chain import AMOUNT_SATS, REFUND_SPK, T_BTC_BLOCKS, FakeBtcChain, FakeBtcSource, _xonly
 from tests.test_swap_coordinator import _terms
 from tests.test_watch_btc_spender_classification import BURIAL, COV_CONFS, T_RXD, TIP, _outspend, _policy
 
@@ -220,7 +228,7 @@ class _Tower:
         """What a runner still alive (or ``resume_interrupted_fund``) does once the fund confirms."""
         self.write(self.record().with_counter_lock(self.chain.locator).with_state(SwapState.BTC_LOCKED))
 
-    def reconciler(self, *, executor=None) -> Reconciler:
+    def reconciler(self, *, executor=None, clock=time.monotonic) -> Reconciler:
         return Reconciler(
             store=self.store,
             observer=self.observer,
@@ -228,6 +236,7 @@ class _Tower:
             policy=_policy(),
             safety_window_blocks=6,
             executor=executor,
+            clock=clock,
         )
 
     async def observe(self) -> Observations:
@@ -468,17 +477,461 @@ async def test_one_source_claiming_an_unseen_fund_near_t_rxd_pages_critical_and_
 
 
 @pytest.mark.parametrize("seen", [True, False], ids=["in-mempool", "seen-by-no-source"])
-async def test_known_gap_a_fund_not_yet_engaged_near_t_rxd_is_watched(tmp_path, seen):
-    """Pinned known gap (combined Mythos pass, 1.1): a fund not yet engaged (unconfirmed, or seen by no
-    source) is watched in silence near t_rxd, though bytes that confirm then let the maker refund the
-    covenant and still claim the BTC. Two attempts to page it were wrong (too late; the tower's margin
-    is not the runner's), so it waits for a design. When that lands, this test changes."""
+async def test_a_source_without_the_quorum_read_keeps_a_fund_not_yet_engaged_silent(tmp_path, seen):
+    """Before #982 every tower watched a fund not yet engaged in silence near t_rxd (combined Mythos pass,
+    1.1). The page now needs the covenant's depth from a quorum of RXD sources; a source without that
+    read (one source, or a reader that cannot vouch) keeps the old silence, and reads no covenant."""
     w = _Tower(tmp_path, depth=0)
     w.chain.funding_seen = seen
     w.near_t_rxd()
     (res,) = await w.reconciler().tick()
     assert res.decision.intent is Intent.WATCH and w.channel.sent == []
     assert w.rxd.covenant_reads == 0
+
+
+# --------------------------------------------------------------------------- too late to refund (#982)
+
+
+class _QuorumRxd(_Rxd):
+    """A Radiant source that also answers the covenant's depth by quorum (``None``: too few see it)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.vouched: int | None = COV_CONFS
+        self.vouched_fails = False
+        self.vouched_reads = 0
+
+    async def covenant_confirmations_by_quorum(self, outpoint: str) -> Confirmations | None:
+        self.vouched_reads += 1
+        if self.vouched_fails:
+            raise NetworkError("covenant depth below quorum")
+        return None if self.vouched is None else Confirmations(self.vouched)
+
+
+def _quorum_tower(tmp_path, **kw) -> _Tower:
+    w = _Tower(tmp_path, **kw)
+    w.rxd = _QuorumRxd()
+    w.build_observer()
+    return w
+
+
+def _age_to(w: _Tower, confs: int) -> None:
+    w.rxd.tip = LOCKED_AT + confs - 1
+    w.rxd.cov_confs = confs
+    w.rxd.vouched = confs
+
+
+def _first_paging_depth(funding_depth: int = 0) -> int:
+    """The covenant depth from which a fund of this module's terms, *funding_depth* deep by a quorum (0:
+    confirming now), could no longer have its refund buried before t_rxd less the safety window, by the
+    rule itself: ``max(0, t_btc - d) + burial`` BTC blocks at the 2:1 block intervals of ``_policy``, plus 6."""
+    needed = -(-(max(0, T_BTC_BLOCKS - funding_depth) + BURIAL) * 600 // 300) + 6
+    return T_RXD + 2 - needed
+
+
+@pytest.mark.parametrize("seen", [True, False], ids=["in-mempool", "seen-by-no-source"])
+async def test_a_fund_not_yet_engaged_that_could_no_longer_be_refunded_pages_critical(tmp_path, seen):
+    w = _quorum_tower(tmp_path, depth=0)
+    w.chain.funding_seen = seen
+    w.near_t_rxd()
+    w.rxd.vouched = w.rxd.cov_confs
+    w.presign()
+    (res,) = await w.reconciler(executor=w.executor()).tick()
+    d = res.decision
+    assert d.intent is Intent.PAGE_SQUEEZED, d.reason
+    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE
+    assert "double-spend its funding input" in d.recommended_action and "abandon_unfunded" in d.recommended_action
+    assert d.autonomous_btc_refund is False and d.autonomous_asset_claim is False and res.executed is None
+    assert d.deadline_rxd_height == ChainHeight(T_RXD_OPENS)
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
+    assert w.rxd.covenant_reads == 0, "the max-depth covenant read stays off before engagement (F3)"
+
+
+async def test_the_page_starts_at_the_depth_the_rule_names_and_not_before(tmp_path):
+    first = _first_paging_depth()
+    assert 1 < first < T_RXD, first
+    w = _quorum_tower(tmp_path, depth=0)
+    _age_to(w, first - 1)
+    assert (await w.decide()).intent is Intent.WATCH
+    _age_to(w, first)
+    assert (await w.decide()).situation == SITUATION_UNRECORDED_FUND_TOO_LATE
+
+
+async def test_HONEST_a_healthy_fund_a_runner_admitted_pages_nothing_while_it_confirms(tmp_path):
+    """A runner on ``MarginPolicy.estimated()`` admits a fund only while ``assert_timelock_margin`` passes
+    at the covenant's age. Funded at the last such age and still unconfirmed some blocks later, the fund
+    pages nothing when the tower runs the same policy: the rule has no margin, and this margin (36 BTC
+    blocks) exceeds the burial plus the safety window. A smaller margin, or a tower on other block
+    intervals, can page a fund it admitted (review of #1058, finding 2; said in the rule's docstring)."""
+    from pyrxd.gravity.swap_coordinator import MarginPolicy
+    from pyrxd.gravity.watch.unrecorded_fund import unrecorded_fund_too_late
+
+    runner = MarginPolicy.estimated()
+    for t_btc, t_rxd in ((10, 200), (144, 400), (6, 144), (72, 288)):
+        terms = dataclasses.replace(
+            _terms(), t_btc=t.Timelock(t_btc, t.TimeUnit.BLOCKS), t_rxd=t.Timelock(t_rxd, t.TimeUnit.BLOCKS)
+        )
+        admitted = []
+        for age in range(t_rxd):
+            try:
+                assert_timelock_margin(terms.t_btc, terms.t_rxd, runner, elapsed_blocks=age)
+            except ValidationError:
+                continue
+            admitted.append(age)
+        assert admitted, (t_btc, t_rxd)
+        last = max(admitted)
+        for later in range(last, last + 20):  # ~100 min of RXD blocks for the fund to confirm
+            assert (
+                unrecorded_fund_too_late(terms, covenant_confirmations=later + 1, policy=runner, safety_window_blocks=6)
+                is None
+            ), (t_btc, t_rxd, later)
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_one_btc_source_over_reporting_the_fund_cannot_take_the_too_late_page_away(tmp_path, liar):
+    """Engagement rests on the deepest BTC source. One that reports the unconfirmed fund G deep engages
+    the lock rules, which alone would page only the resume WARN; a quorum sees no confirmation, so the
+    too-late page stands (review of #1058, finding 1), at index 0 and at a later index."""
+    w = _quorum_tower(tmp_path, depth=0)
+    w.sources[liar].lie_funding_depth = G
+    w.near_t_rxd()
+    w.rxd.vouched = w.rxd.cov_confs
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert "double-spend its funding input" in d.recommended_action
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
+
+
+async def test_a_fund_a_quorum_sees_confirmed_is_judged_from_its_own_block(tmp_path):
+    """A fund 2 deep needs 2 BTC blocks less than one confirming now: it does not page at the depth an
+    unconfirmed fund would, does at its own, and is told to record the lock, not to double-spend
+    (review of #1058, finding 3)."""
+    w = _quorum_tower(tmp_path, depth=2)
+    first = _first_paging_depth(2)
+    assert first > _first_paging_depth(0)
+    _age_to(w, _first_paging_depth(0))
+    assert (await w.decide()).intent is Intent.WATCH
+    _age_to(w, first)
+    d = await w.decide()
+    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED, d.reason
+    assert d.recommended_action.startswith(f"the fund is confirmed: run {RESUME} to record the lock")
+    assert "double-spend" not in d.recommended_action
+
+
+async def test_past_t_rxd_the_page_says_how_long_ago_and_its_deadline_is_a_height(tmp_path):
+    w = _quorum_tower(tmp_path, depth=0)
+    _age_to(w, T_RXD + 30)
+    w.rxd.tip = 5  # a stale tip on the one source answering it
+    d = await w.decide()
+    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE
+    assert "t_rxd opened 29 RXD block(s) ago" in d.reason, d.reason
+    assert d.deadline_rxd_height is not None and d.deadline_rxd_height >= 0
+
+
+async def test_a_failed_quorum_read_pages_nothing(tmp_path):
+    """F3 (Mythos review of #891): an RXD source below quorum must not page a healthy fund every tick.
+    The quorum read failing is silent, as before #982."""
+    w = _quorum_tower(tmp_path, depth=0)
+    w.near_t_rxd()
+    w.rxd.vouched_fails = True
+    for _ in range(3):
+        (res,) = await w.reconciler().tick()
+        assert res.decision.intent is Intent.WATCH
+    assert w.channel.sent == [] and w.rxd.vouched_reads == 3
+
+
+async def test_a_young_covenant_pages_nothing(tmp_path):
+    w = _quorum_tower(tmp_path, depth=0)
+    for _ in range(3):
+        (res,) = await w.reconciler().tick()
+        assert res.decision.intent is Intent.WATCH, res.decision.reason
+    assert w.channel.sent == [] and w.rxd.vouched_reads == 3
+
+
+async def test_an_engaged_fund_nothing_spends_still_reads_the_quorum_depth(tmp_path):
+    """A fund a quorum sees engaged can still be too late (re-review of #1058, finding 3), so the quorum
+    read runs on every tick, a spend seen or not (test below)."""
+    w = _quorum_tower(tmp_path, depth=G)
+    obs = await w.observe()
+    assert obs.btc_unrecorded_fund_covenant_confs == COV_CONFS and w.rxd.vouched_reads == 1
+
+
+async def test_a_spend_seen_still_reads_the_quorum_depth(tmp_path):
+    """One source naming a spender must not stop the too-late rule (re-review 2 of #1058, R1)."""
+    w = _quorum_tower(tmp_path, depth=1)
+    w.chain.submit(w.chain.claim_tx())
+    obs = await w.observe()
+    assert obs.maker_has_claimed_btc is True
+    assert obs.btc_unrecorded_fund_covenant_confs == COV_CONFS and w.rxd.vouched_reads == 1
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+async def test_a_claim_the_lock_rules_only_watch_still_pages_critical_leading_with_the_spend(tmp_path, depth):
+    """The maker's claim is in a mempool and the lock rules only watch ("maker revealed p"). Too late to
+    refund, the tower pages CRITICAL, leading with the spend: unconfirmed, the advice checks the spend
+    before any double-spend; confirmed, it follows the recorded swap (re-review N1; re-review 2, R1;
+    re-review 3, S1)."""
+    w = _quorum_tower(tmp_path, depth=max(depth, 1))
+    w.chain.submit(w.chain.claim_tx())
+    if depth == 0:
+        w.chain.at_depth(0)
+    _age_to(w, _first_paging_depth(depth) + 2)
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    want = SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED_SPENT if depth else SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT
+    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == want, d.reason
+    assert "names a spender of its HTLC" in d.reason and "revealed p" in d.reason, d.reason
+    if depth:
+        assert d.recommended_action.startswith("a spender of the HTLC is named and the fund is confirmed: run")
+        assert "double-spend" not in d.recommended_action
+    else:
+        assert d.recommended_action.startswith("a spender of the HTLC is named: check it and the fund")
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
+
+
+async def test_one_source_naming_an_unrelated_spender_cannot_silence_the_page(tmp_path):
+    """One outspend source names a real but unrelated mempool transaction as the HTLC's spender. The lock
+    rules read a claim 0 deep and watch; the too-late page still fires (re-review 2, R1). Driven through
+    decide() with the observation such a source produces: a claim seen, 0 deep."""
+    w = _quorum_tower(tmp_path, depth=0)
+    _age_to(w, _first_paging_depth(0) + 2)  # too late, but before the claim race's own window
+    # A real mempool transaction: every source reads it 0 deep, so the lock rules watch for its burial. A
+    # spend seen engages the fund, so the observer reads the covenant's lock height too.
+    obs = dataclasses.replace(
+        await w.observe(),
+        maker_has_claimed_btc=True,
+        btc_claim_confirmations=Confirmations(0),
+        asset_locked_at_height=ChainHeight(LOCKED_AT),
+    )
+    inner = decide(record=unrecorded_lock_view(w.record()), observations=obs, policy=_policy(), safety_window_blocks=6)
+    assert inner.intent is Intent.WATCH, inner.reason  # the premise: the lock rules alone would only watch
+    d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
+    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_SPENT, d.reason
+    # One source's word must not drop the double-spend (re-review 3 of #1058, S1).
+    assert "one source's word" in d.reason and "mined or in a mempool" not in d.reason, d.reason
+    assert "If they show neither, double-spend its funding input" in d.recommended_action, d.recommended_action
+
+
+@pytest.mark.parametrize("quorum_depth", [None, 3], ids=["fund-unconfirmed", "fund-confirmed"])
+async def test_a_buried_spender_one_source_names_keeps_the_double_spend_branch(tmp_path, quorum_depth):
+    """One source names an unrelated transaction 100 deep as the HTLC's spender. The lock rules page it as
+    a claim; while no quorum sees the fund confirmed, that page keeps the check-then-double-spend step,
+    and with a quorum seeing the fund confirmed it does not (re-review 4 of #1058, S1)."""
+    w = _quorum_tower(tmp_path, depth=0)
+    _age_to(w, _first_paging_depth(0) + 2)
+    obs = dataclasses.replace(
+        await w.observe(),
+        maker_has_claimed_btc=True,
+        btc_claim_confirmations=Confirmations(100),
+        asset_locked_at_height=ChainHeight(LOCKED_AT),
+        btc_funding_confirmations=None if quorum_depth is None else Confirmations(quorum_depth),
+    )
+    d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
+    assert d.intent in (Intent.PAGE_CLAIM, Intent.PAGE_SQUEEZED), d.reason
+    assert d.situation.startswith(SITUATION_UNRECORDED_FUND_PREFIX), d.situation
+    branch = "the spender is one source's word: skip the steps below and double-spend its funding input"
+    assert (branch in (d.recommended_action or "")) is (quorum_depth is None), d.recommended_action
+    # The check leads the action, and the step has its own situation (re-review 5 of #1058, findings 1, 2).
+    late = quorum_depth is None
+    assert (d.recommended_action or "").startswith("First check the spender") is late, d.recommended_action
+    assert "neither the spender nor the fund confirmed" in (d.recommended_action or "") or not late
+    assert d.situation.endswith(SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX) is late, d.situation
+
+
+def _one_source_names(w: _Tower, other: str, confs: int, liar: int = 0):
+    """Outspend reads where source *liar* names *other* as the HTLC's spender, and every source reads it
+    *confs* deep (a real transaction, unrelated to the swap)."""
+    for s in w.sources:
+        real = s.confirmations
+
+        async def confirmations(txid, real=real):
+            return confs if txid == other else await real(txid)
+
+        s.confirmations = confirmations
+    fns = [_outspend(s) for s in w.sources]
+
+    async def names_it(_txid, _vout):
+        return True, other
+
+    fns[liar] = names_it
+    return fns
+
+
+async def test_an_ack_of_the_claim_page_does_not_silence_its_too_late_step(tmp_path):
+    """One source names a buried unrelated transaction while there is time left: the claim page goes out
+    without the double-spend step, and the operator ACKs it. Once a fund confirming could no longer be
+    refunded, the page gains the step under its own situation and goes out again (re-review 5 of #1058,
+    finding 1)."""
+    w = _quorum_tower(tmp_path, depth=0)
+    w.build_observer(_one_source_names(w, os.urandom(32).hex(), 100))
+    rec = w.reconciler()
+    _age_to(w, T_RXD + 1 - 60)
+    (res,) = await rec.tick()
+    early = res.decision
+    assert early.intent is Intent.PAGE_CLAIM and "double-spend" not in (early.recommended_action or ""), early.reason
+    assert w.alerter.ack(SWAP, f"{early.intent.value}:{early.situation}") is True
+    sent = len(w.channel.sent)
+    _age_to(w, _first_paging_depth(0) + 2)
+    (res,) = await rec.tick()
+    d = res.decision
+    assert d.situation == early.situation + SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX, d.situation
+    assert (d.recommended_action or "").startswith("First check the spender"), d.recommended_action
+    assert len(w.channel.sent) == sent + 1 and w.channel.sent[-1].severity is Severity.CRITICAL
+
+
+async def test_an_ack_of_the_confirmed_page_does_not_silence_the_page_for_a_claim(tmp_path):
+    """The confirmed page says refund later; a claim seen after it says claim with p. An ACK of the first
+    must not hold back the second (re-review 4 of #1058, finding 1)."""
+    w = _quorum_tower(tmp_path, depth=1)
+    _age_to(w, _first_paging_depth(1) + 2)
+    rec = w.reconciler()
+    (res,) = await rec.tick()
+    assert res.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED, res.decision.reason
+    assert w.alerter.ack(SWAP, f"{Intent.PAGE_SQUEEZED.value}:{res.decision.situation}") is True
+    w.chain.submit(w.chain.claim_tx())
+    (res,) = await rec.tick()
+    assert res.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED_SPENT, res.decision.reason
+    assert len(w.channel.sent) == 2 and w.channel.sent[-1].severity is Severity.CRITICAL
+
+
+@pytest.mark.parametrize("fund_depth", [1, 7])
+async def test_a_buried_claim_keeps_its_claim_page_even_when_too_late(tmp_path, fund_depth):
+    """A page of the lock rules other than WATCH or the resume WARN stands when a spend is seen: the
+    claim race is the page that matters (re-review of #1058, N1)."""
+    w = _quorum_tower(tmp_path, depth=1)
+    _mine_claim(w)
+    _age_to(w, _first_paging_depth(fund_depth) + 2)
+    obs = await w.observe()
+    assert obs.btc_unrecorded_fund_covenant_confs is not None
+    d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
+    assert d.intent is Intent.PAGE_CLAIM, d.reason
+    assert d.situation.startswith(SITUATION_UNRECORDED_FUND_PREFIX), d.situation
+
+
+async def test_an_ack_of_the_double_spend_page_does_not_silence_the_confirmed_page(tmp_path):
+    """The advice flips once a quorum sees the fund confirmed, so the situation does too: an ACK given to
+    "double-spend it" must not hold back "record the lock and refund" (re-review 2 of #1058, R2)."""
+    w = _quorum_tower(tmp_path, depth=0)
+    w.near_t_rxd()
+    w.rxd.vouched = w.rxd.cov_confs
+    rec = w.reconciler()
+    (res,) = await rec.tick()
+    assert res.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE
+    assert w.alerter.ack(SWAP, f"{Intent.PAGE_SQUEEZED.value}:{res.decision.situation}") is True
+    await rec.tick()
+    assert len(w.channel.sent) == 1, "the ACK held while the advice was the same"
+    w.chain.at_depth(1)
+    (res,) = await rec.tick()
+    assert res.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED, res.decision.reason
+    assert len(w.channel.sent) == 2 and w.channel.sent[-1].severity is Severity.CRITICAL
+
+
+@pytest.mark.parametrize(
+    "depth,left,urgent",
+    [(T_BTC_BLOCKS + 1, 10, True), (T_BTC_BLOCKS + 4, 13, True), (60, 17, True), (T_BTC_BLOCKS + 1, 30, False)],
+)
+async def test_a_refund_page_that_falls_due_too_late_is_urgent(tmp_path, depth, left, urgent):
+    """Past t_btc the lock rules page the refund at WARN. While the refund can no longer be buried before
+    t_rxd less the window it is urgent (CRITICAL), however deep the fund: no refund is on the record, so
+    the burial is still owed in full (re-review 2 of #1058, R3; re-review 3, R3). With time left it is not."""
+    assert -(-BURIAL * 600 // 300) + 6 > 17, "every urgent case is one the full burial cannot meet"
+    w = _quorum_tower(tmp_path, depth=depth)
+    _age_to(w, T_RXD - left + 1)
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert d.intent is Intent.PAGE_REFUND, d.reason
+    assert d.urgent is urgent, d.reason
+    assert ("Urgent: the refund can no longer be buried" in d.reason) is urgent
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL if urgent else Severity.WARN]
+
+
+async def test_a_fund_a_quorum_sees_engaged_still_pages_critical_once_too_late(tmp_path):
+    """At the grace depth a quorum sees the fund engaged, and the lock rules alone give the resume WARN.
+    Once its refund can no longer be buried before t_rxd less the window it pages CRITICAL, with the
+    confirmed fund's advice, and not a block earlier (re-review of #1058, finding 3)."""
+    w = _quorum_tower(tmp_path, depth=G)
+    first = _first_paging_depth(G)
+    _age_to(w, first - 1)
+    assert (await w.decide()).situation != SITUATION_UNRECORDED_FUND_TOO_LATE
+    _age_to(w, first)
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED, d.reason
+    assert d.recommended_action.startswith(f"the fund is confirmed: run {RESUME} to record the lock")
+    assert f"sees it {G} deep" in d.reason and "These bytes are confirmed" in d.reason, d.reason
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_one_btc_source_reporting_an_unseen_fund_deep_cannot_swap_the_page_for_a_refund_page(tmp_path, liar):
+    """No honest source sees the fund, so no quorum depth is read, and the lock rules alone page the
+    refund with a resume. The too-late page stands, saying the depth is unread and leading with a check
+    (re-review of #1058, N5 and N2), at index 0 and at a later index."""
+    w = _quorum_tower(tmp_path, depth=0)
+    w.chain.funding_seen = False
+    w.sources[liar].lie_funding_depth = G
+    w.near_t_rxd()
+    w.rxd.vouched = w.rxd.cov_confs
+    d = await w.decide()
+    assert d.intent is Intent.PAGE_SQUEEZED and d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert "no quorum depth was read" in d.reason, d.reason
+    assert d.recommended_action.startswith(f"a source reports the fund {G} deep but no quorum depth was read")
+    assert "None conf" not in d.reason
+
+
+class _RxdOne:
+    """One RXD source for the production quorum reader."""
+
+    def __init__(self, cov: int | None, *, tip: int = TIP) -> None:
+        from tests._source_hosts import distinct_host
+
+        self.source_key = distinct_host()
+        self.cov, self.tip = cov, tip
+
+    async def tip_height(self) -> ChainHeight:
+        return ChainHeight(self.tip)
+
+    async def covenant_confirmations(self, outpoint: str) -> Confirmations | None:
+        return None if self.cov is None else Confirmations(self.cov)
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_one_rxd_source_over_reporting_the_covenant_depth_cannot_raise_the_page(tmp_path, liar):
+    """The page reads the covenant's age from a quorum, not the deepest source: one source that reports
+    the covenant near t_rxd, at index 0 or 2, moves nothing while the others see it young."""
+    from pyrxd.gravity.watch.adapters import MultiSourceRxdChainSource
+
+    sources = [_RxdOne(COV_CONFS) for _ in range(3)]
+    sources[liar] = _RxdOne(T_RXD)
+    rxd = MultiSourceRxdChainSource(sources, quorum=2)
+    assert await rxd.covenant_confirmations(_COVENANT) == T_RXD  # the claim gate's MAX read is unchanged
+    assert await rxd.covenant_confirmations_by_quorum(_COVENANT) == COV_CONFS
+    w = _Tower(tmp_path, depth=0)
+    w.rxd = rxd
+    w.build_observer()
+    (res,) = await w.reconciler().tick()
+    assert res.decision.intent is Intent.WATCH and w.channel.sent == []
+
+
+async def test_HONEST_two_rxd_sources_that_agree_the_covenant_is_old_raise_the_page(tmp_path):
+    from pyrxd.gravity.watch.adapters import MultiSourceRxdChainSource
+
+    old = T_RXD - 2
+    rxd = MultiSourceRxdChainSource([_RxdOne(old), _RxdOne(old), _RxdOne(COV_CONFS)], quorum=2)
+    assert await rxd.covenant_confirmations_by_quorum(_COVENANT) == old
+    w = _Tower(tmp_path, depth=0)
+    w.rxd = rxd
+    w.build_observer()
+    (res,) = await w.reconciler().tick()
+    assert res.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, res.decision.reason
+
+
+async def test_the_quorum_read_needs_a_majority_of_sources_to_see_the_covenant():
+    from pyrxd.gravity.watch.adapters import MultiSourceRxdChainSource
+
+    rxd = MultiSourceRxdChainSource([_RxdOne(T_RXD), _RxdOne(None), _RxdOne(None)], quorum=2)
+    assert await rxd.covenant_confirmations_by_quorum(_COVENANT) is None
 
 
 async def test_the_deepest_source_survives_the_others_failing(tmp_path):
@@ -669,3 +1122,198 @@ def test_the_resume_gate_refuses_a_re_send_wherever_the_tower_says_t_rxd_is_near
         with pytest.raises(ValidationError):
             assert_timelock_margin(terms.t_btc, terms.t_rxd, policy, elapsed_blocks=age)
     assert window_open_ages, "the window never opened: the pin checked nothing"
+
+
+# --------------------------------------------------------------------------- guards a mutation review found unpinned
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_a_spender_no_source_knows_does_not_turn_the_too_late_page_into_an_error(tmp_path, liar):
+    """One outspend source, at index 0 or 2, names a txid no source knows, so its depth read raises
+    NetworkError. The fund is unconfirmed and too late: the tick still pages it, asking for a check of the
+    spender, and is not a reconcile error (Mythos review of #1058, F2). Honest twin for a spender every
+    source knows: ``test_a_buried_claim_keeps_its_claim_page_even_when_too_late``."""
+    w = _quorum_tower(tmp_path, depth=0)
+    fns = [_outspend(s) for s in w.sources]
+    unknown = os.urandom(32).hex()
+
+    async def names_it(_txid, _vout):
+        return True, unknown
+
+    fns[liar] = names_it
+    w.build_observer(fns)
+    _age_to(w, _first_paging_depth(0) + 2)
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert not d.situation.startswith("reconcile_error"), d.reason
+    assert d.situation.endswith(SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX), (d.situation, d.reason)
+    assert (d.recommended_action or "").startswith("First check the spender"), d.recommended_action
+
+
+def _names_an_unknown_spender(w: _Tower, liar: int) -> None:
+    """Outspend source *liar* names a txid no source knows; the others read the chain."""
+    fns = [_outspend(s) for s in w.sources]
+    unknown = os.urandom(32).hex()
+
+    async def names_it(_txid, _vout):
+        return True, unknown
+
+    fns[liar] = names_it
+    w.build_observer(fns)
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_an_ack_of_an_unassessable_claim_page_holds_for_one_repage_bound(tmp_path, liar):
+    """The fund is confirmed and one source names a spender no source knows. An ACK of the unassessable
+    claim page holds inside one repage bound; past it the page goes out again under a new situation
+    (final re-review of #1058, 1)."""
+    w = _quorum_tower(tmp_path, depth=1)
+    _names_an_unknown_spender(w, liar)
+    now = [1000.0]
+    rec = w.reconciler(clock=lambda: now[0])
+    bound = reconcile_error_repage_s(_policy(), 6)
+    (first,) = await rec.tick()
+    d = first.decision
+    unassessable = SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE_UNASSESSABLE
+    assert d.situation.startswith(unassessable), (d.situation, d.reason)
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
+    assert w.alerter.ack(SWAP, f"{d.intent.value}:{d.situation}") is True
+
+    now[0] += bound - 1.0  # inside the bound: the ACK holds
+    await rec.tick()
+    assert len(w.channel.sent) == 1 and w.alerter.unacked_critical_count() == 0
+
+    now[0] += 2.0  # past the bound: the same lie pages again
+    (later,) = await rec.tick()
+    assert later.decision.situation.startswith(unassessable), later.decision.situation
+    assert later.decision.situation != d.situation, later.decision.situation
+    assert len(w.channel.sent) == 2 and w.channel.sent[-1].severity is Severity.CRITICAL
+    assert w.alerter.unacked_critical_count() == 1
+
+
+async def _assert_an_ack_holds_for_one_repage_bound(w: _Tower) -> tuple[str, str]:
+    """Tick, ACK the CRITICAL it sends, tick just inside one repage bound (nothing new goes out) and just
+    past it (a new CRITICAL goes out under another situation). Returns both situations."""
+    now = [1000.0]
+    rec = w.reconciler(clock=lambda: now[0])
+    bound = reconcile_error_repage_s(_policy(), 6)
+    (first,) = await rec.tick()
+    d = first.decision
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL], (d.situation, d.reason)
+    assert w.alerter.ack(SWAP, f"{d.intent.value}:{d.situation}") is True
+
+    now[0] += bound - 1.0  # inside the bound: the ACK holds
+    await rec.tick()
+    assert len(w.channel.sent) == 1 and w.alerter.unacked_critical_count() == 0
+
+    now[0] += 2.0  # past the bound: the same lie pages again
+    (later,) = await rec.tick()
+    assert later.decision.intent is d.intent, later.decision.reason
+    assert later.decision.situation != d.situation, later.decision.situation
+    assert len(w.channel.sent) == 2 and w.channel.sent[-1].severity is Severity.CRITICAL
+    assert w.alerter.unacked_critical_count() == 1
+    return d.situation, later.decision.situation
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_an_ack_of_a_too_late_unassessable_claim_page_holds_for_one_repage_bound(tmp_path, liar):
+    """The fund is unconfirmed and too late to refund, and one source names a spender no source knows.
+    An ACK of that page holds inside one repage bound; past it the page goes out again under a new
+    situation (re-review of the final round of #1058, 1 and 3)."""
+    w = _quorum_tower(tmp_path, depth=0)
+    _names_an_unknown_spender(w, liar)
+    _age_to(w, _first_paging_depth(0) + 2)
+    first, later = await _assert_an_ack_holds_for_one_repage_bound(w)
+    unassessable = SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE_UNASSESSABLE
+    assert first == unassessable + SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX, first
+    assert later.startswith(first), later
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_an_ack_of_an_assessable_claim_page_holds_for_one_repage_bound(tmp_path, liar):
+    """The fund is confirmed, there is time left, and one source names a real unrelated transaction every
+    source reads buried. An ACK of the claim page holds inside one repage bound; past it the page goes
+    out again under a new situation (re-review of the final round of #1058, 1 and 3)."""
+    w = _quorum_tower(tmp_path, depth=1)
+    w.build_observer(_one_source_names(w, os.urandom(32).hex(), 100, liar))
+    _age_to(w, T_RXD + 1 - 60)
+    d = await w.decide()
+    assert d.intent is Intent.PAGE_CLAIM, d.reason
+    first, later = await _assert_an_ack_holds_for_one_repage_bound(w)
+    assert first == SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE, first
+    assert later.startswith(first), later
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_the_too_late_step_on_an_unassessable_claim_carries_the_too_late_deadline(tmp_path, liar):
+    """The unassessable claim page has no deadline of its own. With the too-late step it carries the one
+    the same tower's too-late page has with no liar (final re-review of #1058, 2)."""
+    w = _quorum_tower(tmp_path, depth=0)
+    _age_to(w, _first_paging_depth(0) + 2)
+    honest = await w.decide()
+    assert honest.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, honest.reason
+    assert honest.deadline_rxd_height is not None
+    _names_an_unknown_spender(w, liar)
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert d.situation.startswith(SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE_UNASSESSABLE), d.situation
+    assert d.situation.endswith(SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX), d.situation
+    assert d.deadline_rxd_height == honest.deadline_rxd_height, (d.deadline_rxd_height, d.reason)
+
+
+@pytest.mark.parametrize("liar", [0, 2])
+async def test_an_unknown_spender_of_a_recorded_lock_is_still_a_reconcile_error(tmp_path, liar):
+    """With the lock on the record (BTC_LOCKED), a claim depth no quorum can read still raises into the
+    reconcile error page: only an unrecorded fund tolerates it. Honest twin, the unrecorded fund:
+    ``test_a_spender_no_source_knows_does_not_turn_the_too_late_page_into_an_error``
+    (final re-review of #1058, 4)."""
+    w = _quorum_tower(tmp_path, depth=1)
+    w.record_the_lock()
+    assert w.record().state is SwapState.BTC_LOCKED and w.record().btc_locator is not None
+    _names_an_unknown_spender(w, liar)
+    (res,) = await w.reconciler().tick()
+    d = res.decision
+    assert d.situation.startswith(SITUATION_RECONCILE_ERROR), (d.situation, d.reason)
+    assert [p.severity for p in w.channel.sent] == [Severity.CRITICAL]
+
+
+@pytest.mark.parametrize("fund_depth", [1, 2, G, T_BTC_BLOCKS - 1])
+async def test_a_confirmed_fund_is_credited_exactly_its_depth(tmp_path, fund_depth):
+    """A fund a quorum sees d deep (0 < d < t_btc) is credited d blocks, no more and no fewer: it pages at
+    the depth the rule names for d and not one block before (Mythos review of #1058, U11)."""
+    assert 0 < fund_depth < T_BTC_BLOCKS
+    w = _quorum_tower(tmp_path, depth=fund_depth)
+    first = _first_paging_depth(fund_depth)
+    _age_to(w, first - 1)
+    assert (await w.decide()).situation != SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED
+    _age_to(w, first)
+    assert (await w.decide()).situation == SITUATION_UNRECORDED_FUND_TOO_LATE_CONFIRMED
+
+
+def _first_page_is_at(terms, policy, *, left: int, needed: int) -> None:
+    """The rule pages from the covenant depth that leaves *left* RXD blocks, and not one block before."""
+    from pyrxd.gravity.watch.unrecorded_fund import unrecorded_fund_too_late
+
+    confs = terms.t_rxd.value - left + 1
+    kw = {"policy": policy, "safety_window_blocks": 6}
+    assert unrecorded_fund_too_late(terms, covenant_confirmations=confs - 1, **kw) is None
+    assert unrecorded_fund_too_late(terms, covenant_confirmations=confs, **kw) == (left, needed)
+
+
+def test_a_t_btc_in_seconds_is_converted_to_blocks_rounding_up():
+    """6001 s is 11 BTC blocks at 600 s (up, not 10), so needed = (11 + 6) * 2 + 6 = 40 RXD blocks
+    (Mythos review of #1058, U07 and U08)."""
+    terms = dataclasses.replace(
+        _terms(), t_btc=t.Timelock(6001, t.TimeUnit.SECONDS), t_rxd=t.Timelock(200, t.TimeUnit.BLOCKS)
+    )
+    _first_page_is_at(terms, _policy(), left=39, needed=40)
+
+
+def test_a_reorg_depth_in_seconds_is_converted_to_blocks_rounding_up():
+    """3601 s is 7 BTC blocks at 600 s (up, not 6), so needed = (10 + 7) * 2 + 6 = 40 RXD blocks
+    (Mythos review of #1058, U09)."""
+    terms = dataclasses.replace(
+        _terms(), t_btc=t.Timelock(10, t.TimeUnit.BLOCKS), t_rxd=t.Timelock(200, t.TimeUnit.BLOCKS)
+    )
+    policy = dataclasses.replace(_policy(), btc_claim_reorg_depth=t.Timelock(3601, t.TimeUnit.SECONDS))
+    _first_page_is_at(terms, policy, left=39, needed=40)

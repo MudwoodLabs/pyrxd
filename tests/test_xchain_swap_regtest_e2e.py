@@ -46,6 +46,8 @@ Run it:  XCHAIN_REGTEST=1 pytest tests/test_xchain_swap_regtest_e2e.py -m integr
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import hashlib
 import json
 import math
@@ -69,15 +71,17 @@ if _HARNESS_SCRIPTS not in sys.path:
 from _dust_swap_shared import derive_counter_timelock, elapsed_reserve_blocks
 
 from pyrxd.btc_wallet import taproot as bt
-from pyrxd.btc_wallet.htlc_leg import BitcoinTaprootLeg
+from pyrxd.btc_wallet.disposition import read_btc_funding_conflict
+from pyrxd.btc_wallet.htlc_leg import BitcoinTaprootLeg, htlc_for_terms
 from pyrxd.btc_wallet.keys import generate_keypair
-from pyrxd.btc_wallet.payment import BtcUtxo
+from pyrxd.btc_wallet.payment import BtcUtxo, build_payment_tx
 from pyrxd.devnet import RegtestNode
 from pyrxd.gravity.finality import CounterClaimFinality
 from pyrxd.gravity.funding_spv import radiant_chain_for_leg
 from pyrxd.gravity.htlc_covenant import build_htlc_covenant_rxd
 from pyrxd.gravity.htlc_spend import FeeInput
 from pyrxd.gravity.radiant_leg import CovenantSpendKind, RadiantChainIO, RadiantCovenantLeg
+from pyrxd.gravity.record_sink import JsonFileRecordSink
 from pyrxd.gravity.swap_coordinator import (
     ClaimFinality,
     CoordinatorConfig,
@@ -87,15 +91,23 @@ from pyrxd.gravity.swap_coordinator import (
     assess_claim_finality,
 )
 from pyrxd.gravity.swap_state import AbortReason, NegotiatedTerms, SwapRecord, SwapRole, SwapState
+from pyrxd.gravity.watch.adapters import JsonDirRecordStore, MultiSourceRxdChainSource, OutspendBtcClaimSource
 from pyrxd.gravity.watch.alerts import DedupAlerter, Page, Severity
-from pyrxd.gravity.watch.decide import Intent
+from pyrxd.gravity.watch.decide import (
+    SITUATION_UNRECORDED_FUND_TOO_LATE,
+    SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX,
+    Intent,
+)
 from pyrxd.gravity.watch.quorum import BtcClaimStatus, ChainObserver
 from pyrxd.gravity.watch.reconciler import Reconciler
+from pyrxd.gravity.watch.unrecorded_fund import unrecorded_fund_too_late
 from pyrxd.keys import PrivateKey
+from pyrxd.network.bitcoin import BitcoinCoreFundingReader, BitcoinCoreRpcSource
 from pyrxd.network.electrumx import UtxoRecord
+from pyrxd.network.source_identity import source_key
 from pyrxd.script.script import Script
 from pyrxd.script.type import encode_pushdata, to_unlock_script_template
-from pyrxd.security.errors import NetworkError
+from pyrxd.security.errors import NetworkError, ValidationError
 from pyrxd.security.secrets import SecretBytes
 from pyrxd.security.types import Hex20
 from pyrxd.transaction.transaction import Transaction
@@ -1827,3 +1839,379 @@ class TestWatchtowerDustHarnessRegtest:
         decoded = nodes.btc("getrawtransaction", sidecar.txid, "true")
         assert bytes.fromhex(decoded["vout"][0]["scriptPubKey"]["hex"]) == dest
         assert round(decoded["vout"][0]["value"] * 1e8) == btc_sats - fee
+
+
+# ---------------------------------------------------------------------------------------------------
+# An interrupted BTC fund (#982/#983, PR 1058), on both nodes. The taker's fund writes the signed
+# funding bytes to the record and is then interrupted, so they are never broadcast. The tower side is
+# the production `JsonDirRecordStore`, `ChainObserver` (its unrecorded-fund path), `OutspendBtcClaimSource`
+# over the production `BitcoinCoreFundingReader`, and `MultiSourceRxdChainSource`. What is regtest-only:
+# the three RXD sources are three wrappers over the ONE radiantd, each given its own source key, and the
+# outspend read is this module's (bitcoind has no Esplora `/outspend`).
+# ---------------------------------------------------------------------------------------------------
+
+_UNRECORDED_SWAP = "wt-unrecorded"
+_BTC_RPC_PORT = 19443 if _BTC_FAMILY == "ltc" else 18443
+
+
+class _KeyedRxdSource(_RegtestRxdChainSource):
+    """One of three regtest RXD "sources": the same radiantd, under its own declared source key."""
+
+    def __init__(self, nodes: _Nodes, name: str) -> None:
+        super().__init__(nodes)
+        self.source_key = source_key(f"https://{name}.example")
+
+
+class _InterruptibleBroadcaster:
+    """Raises before sending while ``interrupt`` is set: the fund runner that died between the record
+    write and the broadcast. ``sent`` lists what was handed to the node."""
+
+    def __init__(self, inner: _BtcBroadcaster) -> None:
+        self._inner = inner
+        self.interrupt = True
+        self.sent: list[bytes] = []
+
+    async def broadcast(self, raw_tx: bytes) -> str:
+        if self.interrupt:
+            raise NetworkError("fund runner interrupted before the broadcast")
+        self.sent.append(bytes(raw_tx))
+        return await self._inner.broadcast(raw_tx)
+
+
+def _regtest_outspend(nodes: _Nodes):
+    """``(spent, spender txid)`` from bitcoind, answering as Esplora's ``/outspend`` is read to: an
+    outpoint of a transaction the node does not know is not spent."""
+
+    async def outspend(txid: str, vout: int):
+        if isinstance(nodes.btc("gettxout", txid, str(vout), "true"), dict):
+            return (False, None)
+        try:
+            nodes.btc("getrawtransaction", txid, "true")
+        except RuntimeError:
+            return (False, None)
+        for entry in nodes.btc("gettxspendingprevout", json.dumps([{"txid": txid, "vout": vout}])):
+            if entry.get("spendingtxid"):
+                return (True, str(entry["spendingtxid"]))
+        spender = _find_btc_spender(nodes, txid, vout)
+        return (spender is not None, spender)
+
+    return outspend
+
+
+class _InterruptedFund:
+    """A taker's BTC fund left NEGOTIATED with its bytes on the record and nothing broadcast."""
+
+    def __init__(self, nodes, swap, coord, sink, records, broadcaster, reader) -> None:
+        self.nodes, self.swap, self.coord, self.sink, self.records = nodes, swap, coord, sink, records
+        self.broadcaster, self.reader = broadcaster, reader
+        self.funding_raw = bytes.fromhex(coord.record.pending_btc_funding_tx)
+        self.funding_txid = str(coord.record.pending_btc_funding_txid)
+        self.channel = _RecordingChannel()
+
+    def tower(self, outspend_fns=None) -> Reconciler:
+        """The production tower over this record; each call shares the one page channel."""
+        policy = self.coord.config.margin_policy
+        observer = ChainObserver(
+            btc=OutspendBtcClaimSource(
+                outspend_fns=outspend_fns or [_regtest_outspend(self.nodes)], funding_reader=self.reader
+            ),
+            rxd=MultiSourceRxdChainSource(
+                [_KeyedRxdSource(self.nodes, f"rxd-{n}") for n in ("one", "two", "three")], quorum=2
+            ),
+            rxd_corroborated=True,
+            btc_burial_blocks=policy.btc_claim_reorg_depth.value,
+            btc_network=_BTC_HRP,
+        )
+        return Reconciler(
+            store=JsonDirRecordStore(self.records),
+            observer=observer,
+            alerter=DedupAlerter(channel=self.channel),
+            policy=policy,
+            safety_window_blocks=self.coord.config.maker_stall_safety_window_blocks,
+        )
+
+    def first_paging_depth(self) -> int:
+        """The shallowest covenant depth at which the tower's own rule calls an unconfirmed fund too late."""
+        for depth in range(1, 10_000):
+            if (
+                unrecorded_fund_too_late(
+                    self.coord.record.terms,
+                    covenant_confirmations=depth,
+                    policy=self.coord.config.margin_policy,
+                    safety_window_blocks=self.coord.config.maker_stall_safety_window_blocks,
+                )
+                is not None
+            ):
+                return depth
+        raise AssertionError("unrecorded_fund_too_late never fires below 10000 confirmations")
+
+    def covenant_confs(self) -> int:
+        return _rxd_confs(self.nodes, self.swap.cov_outpoint.split(":")[0])
+
+    def mine_covenant_to(self, depth: int) -> None:
+        self.nodes.rxd_mine(depth - self.covenant_confs())
+        assert self.covenant_confs() == depth
+
+    def node_knows_funding(self) -> bool:
+        try:
+            self.nodes.btc("getrawtransaction", self.funding_txid, "true")
+        except RuntimeError:
+            return False
+        return True
+
+    def double_spend_the_funding_input(self) -> str:
+        """Spend the fund's one input back to the bitcoind wallet (the #983 exit), unmined."""
+        leg = self.coord.counter_leg
+        address = self.nodes.btc("getnewaddress", "", "bech32", wallet="btcw")
+        spk = self.nodes.btc("getaddressinfo", address, wallet="btcw")["scriptPubKey"]
+        assert spk.startswith("0014")
+        payment = build_payment_tx(
+            leg.taker_keypair,
+            leg.funding_utxo,
+            to_hash=bytes.fromhex(spk[4:]),
+            to_type="p2wpkh",
+            amount_sats=leg.funding_utxo.value - 2_000,
+            fee_sats=2_000,
+            input_type="p2wpkh",
+        )
+        return str(self.nodes.btc("sendrawtransaction", payment.tx_hex))
+
+
+@contextlib.asynccontextmanager
+async def _interrupted_fund(nodes: _Nodes, tmp_path: Path):
+    """Negotiate, fund the covenant (mined), then run the production ``taker_funds_btc`` with a
+    broadcaster that dies before sending. The BTC reads are ``BitcoinCoreFundingReader`` over JSON-RPC
+    to the regtest bitcoind (at its container address)."""
+    swap = await _setup_funded_covenant(nodes, role=SwapRole.TAKER)
+    ip = subprocess.run(
+        ["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", _BTC_CT],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert ip, "bitcoind container has no address"
+    rpc = BitcoinCoreRpcSource(f"http://{ip}:{_BTC_RPC_PORT}/", "btc_user", nodes.bpass)
+    try:
+        reader = BitcoinCoreFundingReader(rpc._rpc)
+        records = tmp_path / "records"
+        records.mkdir()
+        sink = JsonFileRecordSink(records / f"{_UNRECORDED_SWAP}.json")
+        leg = swap.coord.counter_leg
+        broadcaster = _InterruptibleBroadcaster(swap.broadcaster)
+        leg.broadcaster, leg.funding_reader = broadcaster, reader
+        coord = SwapCoordinator(
+            record=swap.coord.record,
+            btc_leg=leg,
+            radiant_leg=swap.coord.radiant_leg,
+            indexer=None,
+            seen_store=_Seen(),
+            config=swap.coord.config,
+            persist=sink,
+        )
+        with pytest.raises(NetworkError, match="interrupted before the broadcast"):
+            await coord.taker_funds_btc(coord.record.terms)
+        on_disk = sink.load_record()
+        assert on_disk.state is SwapState.NEGOTIATED and on_disk.counterchain_locator is None
+        assert on_disk.pending_btc_funding_tx is not None
+        assert on_disk.radiant_covenant_outpoint == swap.cov_outpoint
+        fund = _InterruptedFund(nodes, swap, coord, sink, records, broadcaster, reader)
+        assert broadcaster.sent == [] and not fund.node_knows_funding(), "the funding was never broadcast"
+        yield fund
+    finally:
+        await rpc.close()
+
+
+async def _page_too_late(fund: _InterruptedFund) -> None:
+    """Mine to the first paging depth and assert the tower's #982 page goes out."""
+    fund.mine_covenant_to(fund.first_paging_depth())
+    (r,) = await fund.tower().tick()
+    assert r.error is None, r.error
+    assert r.decision.intent is Intent.PAGE_SQUEEZED, r.decision.reason
+    assert r.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE
+    assert len(fund.channel.pages) == 1
+
+
+class TestUnrecordedBtcFundRegtest:
+    """A taker's BTC fund written to the record and never broadcast, on real consensus (#982/#983,
+    PR 1058): the tower's too-late page, and the double-spend exit ``abandon_unfunded`` accepts."""
+
+    async def test_w1_the_tower_pages_an_unbroadcast_fund_only_once_it_is_too_late(self, nodes, tmp_path):
+        """W1: nothing for #982 one covenant block before the first paging depth; at that depth,
+        PAGE_SQUEEZED ``unrecorded_fund_too_late`` with the double-spend advice (#982/#983, PR 1058)."""
+        async with _interrupted_fund(nodes, tmp_path) as fund:
+            first = fund.first_paging_depth()
+            print(
+                f"\nW1: first paging depth {first} confs, t_rxd {fund.swap.t_rxd.value}, t_btc {fund.swap.t_btc.value}"
+            )
+            assert first - 1 > fund.covenant_confs(), "fixture: there must be blocks to mine before the page"
+            fund.mine_covenant_to(first - 1)
+            (r,) = await fund.tower().tick()
+            assert r.error is None, r.error
+            assert r.decision.intent is Intent.WATCH, r.decision.reason
+            assert fund.channel.pages == []
+            print(f"W1: at {first - 1} confs: {r.decision.intent.name} -- {r.decision.reason}")
+
+            fund.mine_covenant_to(first)
+            (r,) = await fund.tower().tick()
+            assert r.error is None, r.error
+            assert r.decision.intent is Intent.PAGE_SQUEEZED, r.decision.reason
+            assert r.decision.situation == SITUATION_UNRECORDED_FUND_TOO_LATE
+            assert "double-spend its funding input to your own wallet" in r.decision.recommended_action
+            assert "abandon_unfunded" in r.decision.recommended_action
+            (page,) = fund.channel.pages
+            assert page.intent is Intent.PAGE_SQUEEZED and page.severity is Severity.CRITICAL
+            assert page.low_corroboration is True  # one bitcoind: the BTC side is single-source
+            print(f"W1: at {first} confs: {page.severity.name} {r.decision.situation}\n    {page.message}")
+            assert not fund.node_knows_funding()
+
+    async def test_w2_a_double_spend_buried_six_deep_ends_the_record_and_the_page(self, nodes, tmp_path):
+        """W2: the funding input double-spent on bitcoind; ``abandon_unfunded`` refuses at 5 deep,
+        returns ABORTED at 6, and the tower then sends no #982 page (#982/#983, PR 1058).
+
+        Run under a policy whose BTC reorg depth is 2, so the refusal at 5 deep is the exit's own floor
+        of 6: under this suite's default depth (itself 6) a lowered floor would not show."""
+        async with _interrupted_fund(nodes, tmp_path) as fund:
+            policy = dataclasses.replace(
+                fund.coord.config.margin_policy, btc_claim_reorg_depth=bt.Timelock(2, bt.TimeUnit.BLOCKS)
+            )
+            fund.coord.config = dataclasses.replace(fund.coord.config, margin_policy=policy)
+            await _page_too_late(fund)
+            spend = fund.double_spend_the_funding_input()
+            nodes.btc_mine(5)
+            assert _btc_confs(nodes, spend) == 5
+            with pytest.raises((ValidationError, NetworkError)) as refused:
+                await fund.coord.abandon_unfunded()
+            print(f"\nW2: at 5 deep, refused: {type(refused.value).__name__}: {refused.value}")
+            assert fund.sink.load_record().state is SwapState.NEGOTIATED
+
+            nodes.btc_mine(1)
+            assert _btc_confs(nodes, spend) == 6
+            rec = await fund.coord.abandon_unfunded()
+            assert rec.state is SwapState.ABORTED and rec.abort_reason is AbortReason.TAKER_NEVER_FUNDS
+            assert fund.sink.load_record().state is SwapState.ABORTED
+
+            results = await fund.tower().tick()
+            print(
+                f"W2: at 6 deep: {rec.state.value}; next tick: {len(results)} swap(s), pages {len(fund.channel.pages)}"
+            )
+            assert results == []
+            assert len(fund.channel.pages) == 1, "only the page sent before the abort"
+
+    async def test_w3_observation_a_reorg_that_undoes_the_burial_leaves_the_record_aborted(self, nodes, tmp_path):
+        """W3 (reviewer check H2, an observation): after the abort, the double-spend's block is
+        invalidated and the ORIGINAL funding is mined. The record stays ABORTED; what the tower says is
+        printed, not judged. A recorded residual (#982/#983, PR 1058)."""
+        async with _interrupted_fund(nodes, tmp_path) as fund:
+            await _page_too_late(fund)
+            spend = fund.double_spend_the_funding_input()
+            nodes.btc_mine(6)
+            assert (await fund.coord.abandon_unfunded()).state is SwapState.ABORTED
+
+            block = nodes.btc("getrawtransaction", spend, "true")["blockhash"]
+            nodes.btc("invalidateblock", block)
+            assert _btc_confs(nodes, spend) == 0
+            try:
+                nodes.btc("sendrawtransaction", fund.funding_raw.hex())
+                sent = "accepted into the mempool"
+            except RuntimeError as exc:
+                sent = f"refused by the mempool ({' '.join(str(exc).split())})"
+            # generateblock mines exactly these bytes against the chain, whatever the mempool holds.
+            nodes.btc("generateblock", nodes.baddr, json.dumps([fund.funding_raw.hex()]))
+            nodes.btc_mine(6)
+            assert _btc_confs(nodes, fund.funding_txid) == 7
+            htlc_output = nodes.btc("gettxout", fund.funding_txid, "0")
+            assert isinstance(htlc_output, dict), "the HTLC is funded and unspent"
+
+            results = await fund.tower().tick()
+            rec = fund.sink.load_record()
+            print(f"\nW3: sendrawtransaction of the original funding: {sent}")
+            print(f"W3: original funding now {_btc_confs(nodes, fund.funding_txid)} deep, HTLC output unspent")
+            print(f"W3: record state {rec.state.value}, abort_reason {rec.abort_reason.value}")
+            print(
+                f"W3: tower tick: {len(results)} swap(s) "
+                f"{[(r.decision.intent.name, r.decision.reason) for r in results]}; "
+                f"pages in total {len(fund.channel.pages)} (1 was sent before the abort)"
+            )
+            assert rec.state is SwapState.ABORTED
+
+    async def test_w4_the_conflict_read_stops_at_2016_blocks_and_says_it_can_retry(self, nodes, tmp_path):
+        """W4 (reviewer check H1): the funding input's block to the tip is 2,016 blocks: the production
+        ``BitcoinCoreFundingReader`` proves the conflict. One block more: it refuses with "more than this
+        search reads", ``retryable`` (#982/#983, PR 1058)."""
+        async with _interrupted_fund(nodes, tmp_path) as fund:
+            leg = fund.coord.counter_leg
+            created = nodes.btc("getrawtransaction", leg.funding_utxo.txid, "true")["blockhash"]
+            input_height = int(nodes.btc("getblockheader", created)["height"])
+
+            def span() -> int:
+                return int(nodes.btc("getblockcount")) - input_height + 1
+
+            started = time.monotonic()
+            while span() < 2010:
+                nodes.btc_mine(min(500, 2010 - span()))
+            print(f"\nW4: mined up to a {span()}-block span in {time.monotonic() - started:.1f}s")
+            # The double spend goes in LAST, 6 deep at the far end of the window, so the spender search
+            # has to walk the whole span rather than stop at its first blocks.
+            spend = fund.double_spend_the_funding_input()
+            nodes.btc_mine(6)
+            htlc = htlc_for_terms(fund.coord.record.terms, network=_BTC_HRP)
+
+            async def read():
+                began = time.monotonic()
+                got = await read_btc_funding_conflict(
+                    [fund.reader], fund.funding_raw, htlc_scriptpubkey=htlc.scriptpubkey, burial_blocks=6, quorum=1
+                )
+                print(
+                    f"W4: span {span()}: read took {time.monotonic() - began:.2f}s, proven={got.proven}, "
+                    f"retryable={got.retryable}, reason={got.reason!r}, failed={got.failed}"
+                )
+                return got
+
+            assert span() == 2016
+            conflict = await read()
+            assert conflict.proven and conflict.conflicting_txid == spend
+            assert conflict.confirmations == 6
+
+            nodes.btc_mine(1)
+            assert span() == 2017
+            conflict = await read()
+            assert not conflict.proven and conflict.retryable
+            assert any("more than this search reads" in why for _key, why in conflict.failed), conflict.failed
+
+            began = time.monotonic()
+            with pytest.raises(NetworkError, match="more than this search reads") as refused:
+                await fund.coord.abandon_unfunded()
+            print(f"W4: abandon_unfunded refused after {time.monotonic() - began:.2f}s: {refused.value}")
+            assert fund.sink.load_record().state is SwapState.NEGOTIATED
+
+    async def test_w5_one_source_naming_a_decoy_spender_keeps_the_too_late_advice(self, nodes, tmp_path):
+        """W5 (reviewer check H3): outspend source 0 of three names a real, unrelated, buried
+        transaction as the HTLC's spender. The page is the ``.too_late`` one and leads with "First check
+        the spender"; ``resume_interrupted_fund`` at that covenant age does not broadcast (#982/#983,
+        PR 1058)."""
+        async with _interrupted_fund(nodes, tmp_path) as fund:
+            decoy = str(nodes.btc("sendtoaddress", nodes.baddr, "0.001", wallet="btcw"))
+            nodes.btc_mine(6)
+            assert _btc_confs(nodes, decoy) == 6
+            honest = _regtest_outspend(nodes)
+
+            async def lying(txid: str, vout: int):
+                return (True, decoy)
+
+            fund.mine_covenant_to(fund.first_paging_depth())
+            (r,) = await fund.tower([lying, honest, honest]).tick()
+            assert r.error is None, r.error
+            (page,) = fund.channel.pages
+            print(f"\nW5: {r.decision.intent.name} {r.decision.situation}\n    {page.message}")
+            print(f"    action: {r.decision.recommended_action}")
+            assert r.decision.situation.endswith(SITUATION_UNRECORDED_FUND_TOO_LATE_SUFFIX), r.decision.situation
+            assert r.decision.recommended_action.startswith("First check the spender")
+            assert page.severity is Severity.CRITICAL
+
+            fund.broadcaster.interrupt = False  # a working runner: a send would now reach the node
+            with pytest.raises(ValidationError) as refused:
+                await fund.coord.resume_interrupted_fund(fund.coord.record.terms, sink=fund.sink, now_unix_s=None)
+            print(f"W5: resume raised {type(refused.value).__name__}: {refused.value}")
+            assert fund.broadcaster.sent == [], "resume must not send the funding bytes"
+            assert not fund.node_knows_funding()
+            assert fund.sink.load_record().state is SwapState.NEGOTIATED
