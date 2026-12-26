@@ -5,6 +5,7 @@ The clients are fakes serving real serialized transactions. Every key is generat
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -12,10 +13,16 @@ from typing import Any
 
 import pytest
 
+import pyrxd.gravity.watch.claim_fee_pool as module
 from pyrxd.constants import Network
 from pyrxd.gravity.htlc_covenant import build_htlc_covenant_rxd
 from pyrxd.gravity.htlc_spend import FeeInput, build_htlc_claim_tx
-from pyrxd.gravity.watch.claim_fee_pool import RXD_CLAIM_TX_BYTES, default_min_input_photons, load_claim_fee_pool
+from pyrxd.gravity.watch.claim_fee_pool import (
+    MAX_FEE_TX_BYTES,
+    RXD_CLAIM_TX_BYTES,
+    default_min_input_photons,
+    load_claim_fee_pool,
+)
 from pyrxd.hash import hash256
 from pyrxd.keys import PrivateKey
 from pyrxd.network.electrumx import UtxoRecord
@@ -62,6 +69,7 @@ class _Op:
         self.listing: list[UtxoRecord] = []
         self.txs: dict[str, bytes] = {}
         self.asked: list[bytes] = []
+        self.fetched: list[str] = []
         self.fail: Exception | None = None
 
     def list(self, txid: str, value: int, *, height: int = 5, vout: int = 0) -> None:
@@ -74,6 +82,7 @@ class _Op:
         return list(self.listing)
 
     async def get_transaction(self, txid: str) -> bytes:
+        self.fetched.append(str(txid))
         if str(txid) not in self.txs:
             raise NetworkError("unknown transaction")
         return self.txs[str(txid)]
@@ -416,8 +425,6 @@ async def test_a_balance_within_the_cap_is_not_warned_about(caplog: pytest.LogCa
 
 
 async def test_the_per_input_ceiling_reaches_the_source(monkeypatch: pytest.MonkeyPatch) -> None:
-    import pyrxd.gravity.watch.claim_fee_pool as module
-
     seen: dict[str, Any] = {}
     real = module.CappedFeeWalletSource
 
@@ -515,3 +522,199 @@ async def test_an_uncompressed_fee_key_has_a_larger_default_minimum() -> None:
     _fund(ops, key, _FLOOR)
     with pytest.raises(ValidationError, match=f"below min_input_photons={default_min_input_photons(65)}"):
         await _load(ops, key)
+
+
+# --------------------------------------------------------------------------- the size limit
+
+
+def _tx(outputs: list[tuple[bytes, int]], *, coinbase: bool = False) -> tuple[str, bytes]:
+    """A transaction with these ``(script, value)`` outputs, as ``(txid, raw)``."""
+    spent = ("00" * 32, 0xFFFFFFFF) if coinbase else (os.urandom(32).hex(), 0)
+    tx = Transaction(
+        tx_inputs=[TransactionInput(source_txid=spent[0], source_output_index=spent[1], unlocking_script=Script(b""))],
+        tx_outputs=[TransactionOutput(Script(script), value) for script, value in outputs],
+    )
+    raw = tx.serialize()
+    return hash256(raw)[::-1].hex(), raw
+
+
+def _sized(spk: bytes, value: int, size: int) -> tuple[str, bytes]:
+    """A transaction of exactly ``size`` bytes paying ``value`` to ``spk`` at output 0."""
+    pad = 70_000
+    pad += size - len(_tx([(spk, value), (bytes(pad), 0)])[1])
+    txid, raw = _tx([(spk, value), (bytes(pad), 0)])
+    assert len(raw) == size
+    return txid, raw
+
+
+@pytest.fixture
+def parsed(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The size of every transaction the pool parses."""
+    sizes: list[int] = []
+
+    class Spy:
+        @staticmethod
+        def from_hex(raw: bytes) -> Transaction | None:
+            sizes.append(len(raw))
+            return Transaction.from_hex(raw)
+
+    monkeypatch.setattr(module, "Transaction", Spy)
+    return sizes
+
+
+@_LIAR_AT
+async def test_oversized_transactions_from_one_operator_are_not_parsed(
+    at: int, parsed: list[int], caplog: pytest.LogCaptureFixture
+) -> None:
+    ops, key = _ops(), _key()
+    real = _fund(ops, key, _FLOOR)
+    decoys = set()
+    for _ in range(4):
+        txid, raw = _sized(_spk(key), _FLOOR, MAX_FEE_TX_BYTES + 1)
+        ops[at].list(txid, _FLOOR)
+        ops[at].txs[txid] = raw
+        decoys.add(txid)
+    assert [i.txid for i in _drain(await _load(ops, key))] == [real]
+    assert decoys <= set(ops[at].fetched)
+    assert parsed and max(parsed) <= MAX_FEE_TX_BYTES
+    assert f"larger than {MAX_FEE_TX_BYTES} bytes; send the output again in a smaller transaction" in caplog.text
+
+
+class _SlowOp(_Op):
+    """Answers a fetch only after other ready answers have been read."""
+
+    async def get_transaction(self, txid: str) -> bytes:
+        for _ in range(20):
+            await asyncio.sleep(0)
+        return await super().get_transaction(txid)
+
+
+@_LIAR_AT
+async def test_an_oversized_answer_does_not_stop_a_good_one_for_the_same_txid(at: int, parsed: list[int]) -> None:
+    ops, key = [_SlowOp("alpha"), _SlowOp("beta"), _SlowOp("gamma")], _key()
+    ops[at] = _Op(("alpha", "beta", "gamma")[at])  # the liar answers first
+    txid = _fund(ops, key, _FLOOR)
+    ops[at].txs[txid] = bytes(MAX_FEE_TX_BYTES + 1)
+    assert [i.txid for i in _drain(await _load(ops, key))] == [txid]
+    assert ops[at].fetched == [txid]
+    assert parsed and max(parsed) <= MAX_FEE_TX_BYTES
+
+
+@pytest.mark.parametrize(("over", "used"), [(0, True), (1, False)], ids=["at-the-limit", "one-byte-over"])
+async def test_the_size_limit_is_inclusive(over: int, used: bool, parsed: list[int]) -> None:
+    ops, key = _ops(), _key()
+    txid, raw = _sized(_spk(key), _FLOOR, MAX_FEE_TX_BYTES + over)
+    for op in ops:
+        op.list(txid, _FLOOR)
+        op.txs[txid] = raw
+    if used:
+        assert [i.txid for i in _drain(await _load(ops, key))] == [txid]
+        assert set(parsed) == {MAX_FEE_TX_BYTES}
+    else:
+        with pytest.raises(ValidationError, match=f"larger than {MAX_FEE_TX_BYTES} bytes"):
+            await _load(ops, key)
+        assert parsed == []
+
+
+def test_the_size_limit_is_100_kb() -> None:
+    assert MAX_FEE_TX_BYTES == 100_000
+
+
+# --------------------------------------------------------------------------- one read for each txid
+
+
+async def test_the_outputs_of_one_transaction_are_read_once(parsed: list[int]) -> None:
+    ops, key = _ops(), _key()
+    txid, raw = _tx([(_spk(key), _FLOOR)] * 20)
+    for op in ops:
+        op.txs[txid] = raw
+        for vout in range(20):
+            op.list(txid, _FLOOR, vout=vout)
+    assert sorted((i.txid, i.vout) for i in _drain(await _load(ops, key))) == [(txid, v) for v in range(20)]
+    assert [op.fetched for op in ops] == [[txid]] * 3
+    assert len(parsed) == 1
+
+
+async def test_a_coinbase_with_many_outputs_is_read_once(parsed: list[int]) -> None:
+    ops, key = _ops(), _key()
+    real = _fund(ops, key, _FLOOR * 2)
+    txid, raw = _tx([(_spk(key), _FLOOR)] * 800, coinbase=True)
+    for op in ops:
+        op.txs[txid] = raw
+        for vout in range(800):
+            op.list(txid, _FLOOR, vout=vout)
+    assert [i.txid for i in _drain(await _load(ops, key))] == [real]
+    assert all(op.fetched.count(txid) == 1 for op in ops)
+    assert len(parsed) == 2
+
+
+@_LIAR_AT
+async def test_each_queue_reads_for_itself(at: int) -> None:
+    """One output of the transaction is vouched for and another is one operator's claim."""
+    ops, key = _ops(), _key()
+    txid, raw = _tx([(_spk(key), _FLOOR)] * 2)
+    for op in ops:
+        op.txs[txid] = raw
+        op.list(txid, _FLOOR, vout=0)
+    ops[at].list(txid, _FLOOR, vout=1)
+    assert [i.vout for i in _drain(await _load(ops, key))] == [0, 1]
+    assert [len(op.fetched) for op in ops] == [2 if op is ops[at] else 1 for op in ops]
+
+
+@pytest.mark.parametrize("first", ["unserved", "wrong-bytes", "oversized"])
+async def test_a_read_without_matching_bytes_is_not_remembered(first: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(module, "_FETCH_CONCURRENCY", 1)  # the second output is asked after the first failed
+    ops, key = _ops(1), _key()
+    txid, raw = _tx([(_spk(key), _FLOOR)] * 2)
+    ops[0].txs[txid] = raw
+    for vout in range(2):
+        ops[0].list(txid, _FLOOR, vout=vout)
+    serve = ops[0].get_transaction
+
+    async def fail_once(asked: str) -> bytes:
+        good = await serve(asked)
+        if len(ops[0].fetched) > 1:
+            return good
+        if first == "unserved":
+            raise NetworkError("timed out")
+        return bytes(100 if first == "wrong-bytes" else MAX_FEE_TX_BYTES + 1)
+
+    ops[0].get_transaction = fail_once  # type: ignore[method-assign]
+    assert [i.vout for i in _drain(await _load(ops, key))] == [1]
+    assert ops[0].fetched == [txid, txid]
+
+
+async def test_cancelling_one_worker_leaves_the_shared_read_to_the_others() -> None:
+    ops, key = _ops(1), _key()
+    txid = _fund(ops, key, _FLOOR)
+    release = asyncio.Event()
+    serve = ops[0].get_transaction
+
+    async def held(asked: str) -> bytes:
+        await release.wait()
+        return await serve(asked)
+
+    ops[0].get_transaction = held  # type: ignore[method-assign]
+    queue = module._Queue(tuple(ops))
+    first, second = (asyncio.ensure_future(module._proven_output(queue, txid, 0, _spk(key))) for _ in range(2))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    first.cancel()
+    release.set()
+    assert await second == (_FLOOR, "")
+    assert first.cancelled() and ops[0].fetched == [txid]
+
+
+async def test_answers_already_read_let_other_tasks_run() -> None:
+    ops, key = _ops(1), _key()
+    txid, raw = _tx([(_spk(key), _FLOOR)], coinbase=True)
+    ops[0].txs[txid] = raw
+    queue = module._Queue(tuple(ops))
+    queue.waiting.extend((_FLOOR, txid, vout) for vout in range(500))
+    work = asyncio.ensure_future(module._work(queue, _spk(key), _FLOOR, _MAX))
+    turns = 0
+    while not work.done():
+        await asyncio.sleep(0)
+        turns += 1
+    await work
+    assert len(queue.failed) == 500 and turns >= 500, turns

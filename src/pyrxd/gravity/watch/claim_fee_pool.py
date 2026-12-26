@@ -30,7 +30,7 @@ from pyrxd.security.errors import NetworkError, ValidationError
 from pyrxd.security.types import Txid
 from pyrxd.transaction.transaction import Transaction
 
-__all__ = ["RXD_CLAIM_TX_BYTES", "default_min_input_photons", "load_claim_fee_pool"]
+__all__ = ["MAX_FEE_TX_BYTES", "RXD_CLAIM_TX_BYTES", "default_min_input_photons", "load_claim_fee_pool"]
 
 logger = logging.getLogger(__name__)
 
@@ -38,10 +38,14 @@ logger = logging.getLogger(__name__)
 #: signature varies by a few bytes; tests/test_claim_fee_pool.py builds claims and compares.
 RXD_CLAIM_TX_BYTES = 267
 
+#: A raw transaction larger than this is neither hashed nor parsed.
+MAX_FEE_TX_BYTES = 100_000
+
 #: Each queue stops once this many of its outputs are proven. An output that fails does not count.
 MAX_FETCHED_CANDIDATES = 64
 _FETCH_CONCURRENCY = 8
 #: How long the queues have to be proven, all at once. What is proven by then is kept.
+#: A parse under way when the time ends is finished first.
 _PROVE_TIMEOUT_S = 10.0
 #: At most this many skipped outputs are named in one message.
 _NAMED_SKIPS = 5
@@ -84,11 +88,15 @@ def _is_coinbase(tx: Transaction) -> bool:
     return spent == [("00" * 32, 0xFFFFFFFF)]
 
 
-async def _proven_output(clients: Sequence[Any], txid: str, vout: int, spk: bytes) -> tuple[int | None, str]:
-    """``(value, "")`` read from the bytes of ``txid``, or ``(None, why not)``.
+#: One entry for each output of a transaction: its value if its script is the fee wallet's, else None.
+_Outputs = tuple[int | None, ...]
 
-    Every client is asked at once and the first bytes that hash to ``txid`` are used, so one client
-    that hangs delays nothing another can serve.
+
+async def _from_served(clients: Sequence[Any], txid: str, spk: bytes) -> tuple[_Outputs | str, bool]:
+    """``(outputs or why not, whether that was read from bytes that hash to txid)``.
+
+    Every client is asked at once and the first bytes that are within :data:`MAX_FEE_TX_BYTES` and
+    hash to ``txid`` are used, so one client that hangs delays nothing another can serve.
     """
     reason = "no operator served the raw transaction"
     asked = [asyncio.ensure_future(_served(client, txid)) for client in clients]
@@ -97,23 +105,26 @@ async def _proven_output(clients: Sequence[Any], txid: str, vout: int, spk: byte
             raw = await next_answer
             if raw is None:
                 continue
+            if len(raw) > MAX_FEE_TX_BYTES:
+                reason = (
+                    f"the raw transaction served is larger than {MAX_FEE_TX_BYTES} bytes; "
+                    "send the output again in a smaller transaction"
+                )
+                continue
             if hash256(raw)[::-1].hex() != txid:
                 reason = "the raw transaction served does not hash to the txid"
                 continue
             tx = Transaction.from_hex(raw)
             if tx is None:
-                return None, "the raw transaction does not parse"
+                return "the raw transaction does not parse", True
             if _is_coinbase(tx):
-                return None, _COINBASE
-            if vout >= len(tx.outputs):
-                return None, "the transaction has no such output"
-            if tx.outputs[vout].locking_script.serialize() != spk:
-                return None, "the output's script is not the fee wallet's P2PKH"
-            return int(tx.outputs[vout].satoshis), ""
-        return None, reason
+                return _COINBASE, True
+            return tuple(int(o.satoshis) if o.locking_script.serialize() == spk else None for o in tx.outputs), True
+        return reason, False
     finally:
         for task in asked:
             task.cancel()
+        await asyncio.wait(asked)
 
 
 _Outpoint = tuple[str, int]
@@ -162,6 +173,8 @@ class _Queue:
     #: ``(value in the bytes, value listed, outpoint)``
     proven: list[tuple[int, int, _Outpoint]] = field(default_factory=list)
     failed: list[tuple[_Outpoint, str]] = field(default_factory=list)
+    #: One read for each txid, in flight or done. A read that got no matching bytes removes itself.
+    reads: dict[str, asyncio.Task[_Outputs | str]] = field(default_factory=dict)
 
 
 def _queues(listed: _Listed, clients: tuple[Any, ...]) -> tuple[_Queue, list[_Queue]]:
@@ -181,12 +194,39 @@ def _queues(listed: _Listed, clients: tuple[Any, ...]) -> tuple[_Queue, list[_Qu
     return vouched, claims
 
 
+async def _read(queue: _Queue, txid: str, spk: bytes) -> _Outputs | str:
+    outputs, from_the_txid = await _from_served(queue.clients, txid, spk)
+    if not from_the_txid:
+        del queue.reads[txid]  # not remembered: a later output of this txid asks again
+    return outputs
+
+
+async def _proven_output(queue: _Queue, txid: str, vout: int, spk: bytes) -> tuple[int | None, str]:
+    """``(value, "")`` read from the bytes of ``txid``, or ``(None, why not)``.
+
+    The outputs of one txid in a queue share one read.
+    """
+    read = queue.reads.get(txid)
+    if read is None:
+        read = queue.reads[txid] = asyncio.ensure_future(_read(queue, txid, spk))
+    # Shielded: cancelling one worker must not cancel the read the others wait for.
+    outputs = await asyncio.shield(read)
+    if isinstance(outputs, str):
+        return None, outputs
+    if vout >= len(outputs):
+        return None, "the transaction has no such output"
+    value = outputs[vout]
+    if value is None:
+        return None, "the output's script is not the fee wallet's P2PKH"
+    return value, ""
+
+
 async def _work(queue: _Queue, spk: bytes, low: int, high: int) -> None:
     while queue.waiting and len(queue.proven) < MAX_FETCHED_CANDIDATES:
         item = queue.waiting.popleft()
         said, txid, vout = item
         queue.asking.add(item)
-        value, why = await _proven_output(queue.clients, txid, vout, spk)
+        value, why = await _proven_output(queue, txid, vout, spk)
         queue.asking.discard(item)
         if value is None:
             queue.failed.append(((txid, vout), why))
@@ -197,10 +237,15 @@ async def _work(queue: _Queue, spk: bytes, low: int, high: int) -> None:
             queue.failed.append(((txid, vout), f"{value} photons is below min_input_photons={low}"))
         else:
             queue.proven.append((value, said, (txid, vout)))
+        # An answer already read returns without yielding. Yield, so the deadline and other queues run.
+        await asyncio.sleep(0)
 
 
 async def _prove(queues: Sequence[_Queue], spk: bytes, low: int, high: int) -> None:
-    """Prove every queue at once, for at most :data:`_PROVE_TIMEOUT_S`."""
+    """Prove every queue at once, stopping after :data:`_PROVE_TIMEOUT_S`.
+
+    The time is checked between steps of the event loop, so parsing already under way can overrun it.
+    """
     busy = [queue for queue in queues if queue.waiting]
     if not busy:
         return
@@ -210,8 +255,10 @@ async def _prove(queues: Sequence[_Queue], spk: bytes, low: int, high: int) -> N
     try:
         done, _ = await asyncio.wait(tasks, timeout=_PROVE_TIMEOUT_S)
     finally:
-        for task in tasks:
+        running = [*tasks, *(read for queue in busy for read in queue.reads.values())]
+        for task in running:
             task.cancel()
+        await asyncio.wait(running)
     for task in done:
         task.result()
     for queue in busy:
@@ -351,16 +398,17 @@ async def load_claim_fee_pool(
     """A :class:`~pyrxd.gravity.capped_fee_source.CappedFeeWalletSource` over the fee wallet of ``wif``.
 
     ``clients`` are ElectrumX-like clients of distinct operators. An output is used only if a
-    confirmed, in-band listing names it and its raw transaction shows that it pays the wallet's P2PKH
-    script and is not a coinbase; its value comes from those bytes. With ONE client nothing
-    corroborates that it is unspent. The default minimum is the relay floor of a native RXD claim; an
-    FT or NFT claim is larger.
+    confirmed, in-band listing names it and its raw transaction, of at most :data:`MAX_FEE_TX_BYTES`
+    bytes, shows that it pays the wallet's P2PKH script and is not a coinbase; its value comes from
+    those bytes. With ONE client nothing corroborates that it is unspent. The default minimum is the
+    relay floor of a native RXD claim; an FT or NFT claim is larger.
 
     An output is vouched for when two operators (the only one, with one client) list it confirmed with
     the same in-band value. Any other confirmed, in-band listing is that operator's claim, proven with
     that operator's bytes alone. The vouched outputs and each operator's claims are proven at once,
-    smallest first, for at most :data:`_PROVE_TIMEOUT_S`; each of those queues stops at
-    :data:`MAX_FETCHED_CANDIDATES` proven outputs.
+    smallest first, until :data:`_PROVE_TIMEOUT_S` has passed (a parse under way is finished first);
+    each of those queues stops at :data:`MAX_FETCHED_CANDIDATES` proven outputs. A queue reads each
+    transaction once, however many of its outputs are listed.
 
     Vouched outputs are dispensed first, smallest first. Claims follow as a fallback, and one WARNING
     says how many there are. The cap the vouched inputs leave is split equally between the operators
@@ -379,7 +427,8 @@ async def load_claim_fee_pool(
       ones sort first: :data:`MAX_FETCHED_CANDIDATES` of them leave larger outputs out of the pool.
       Where a claim needs more than such an input holds, the claim refuses one input per attempt.
     * Outputs that fail their proof are passed over only as far as the time limit reaches. A wallet
-      sent more coinbase outputs than can be fetched in that time can leave the pool without a good one.
+      sent outputs of more coinbase or unprovable transactions than can be read in that time can leave
+      the pool without a good one.
     * The length of a listing is not limited here.
 
     Raises:

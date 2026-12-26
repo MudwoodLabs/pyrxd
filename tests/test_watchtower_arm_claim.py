@@ -9,6 +9,7 @@ leg builds.
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import json
 import logging
@@ -1578,6 +1579,31 @@ def test_one_server_cannot_get_an_output_vouched_for(at) -> None:
     assert pool.next_fee_input().txid == txid
     assert pool.remaining_inputs == 0
     assert all(set(op.fetched) == {txid} for op in ops if op is not liar)
+
+
+@_AT
+def test_the_deadline_ends_a_shared_read_in_flight_without_leftovers(caplog, at) -> None:
+    wif, _spk, ops, real = _fee_wallet()
+    liar = ops[at]
+    stuck = os.urandom(32).hex()
+    liar.listing += [UtxoRecord(tx_hash=stuck, tx_pos=v, value=_FEE_INPUT, height=5) for v in range(12)]
+    liar.hangs_on = {stuck}
+
+    async def load() -> tuple[Any, float, int]:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        pool = await _load_pool(wif, ops)
+        return pool, loop.time() - start, len(asyncio.all_tasks()) - 1
+
+    with caplog.at_level(logging.DEBUG):
+        pool, seconds, left = _warp(load())
+        gc.collect()
+    assert pool.next_fee_input().txid == real and pool.remaining_inputs == 0
+    assert 10 <= seconds < 11, seconds
+    assert left == 0 and liar.busy == 0
+    assert liar.fetched.count(stuck) == 1
+    assert sum("not proven within 10 s" in r.getMessage() for r in caplog.records) > 0
+    assert [r.getMessage() for r in caplog.records if r.name == "asyncio" and r.levelno >= logging.WARNING] == []
 
 
 def test_two_operators_giving_different_values_do_not_vouch(caplog) -> None:

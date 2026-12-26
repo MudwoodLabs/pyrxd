@@ -249,8 +249,11 @@ a claim is due; the claim page carries the reason. Once armed it stays armed for
 process: the fee pool is read once, so **refilling the wallet needs a restart**, and so does raising
 the cap. An exhausted pool's page says so.
 Outputs that confirm after arming are ignored until then, so fund the wallet in **one transaction**
-with several outputs. Outputs of a coinbase transaction are skipped with a warning: they cannot be
+with several outputs, and keep that transaction at or below 100,000 bytes: the outputs of a larger one
+are skipped. Outputs of a coinbase transaction are skipped with a warning: they cannot be
 spent until mature, and the tower does not track that, so do not mine straight to the fee wallet.
+Very many coinbase or unprovable outputs, from many transactions, can use up the time the tower has to
+prove the fee wallet's outputs and leave the claim unarmed.
 After a claim is mined the record still reads as open, so the tower keeps paging that the covenant is
 spent. An ACK holds that page for at most the safety window (`--safety-window-blocks` times
 `--rxd-block-interval-fast-s`; 216 s for 6 blocks of 36 s), then it pages again, until you update the
@@ -276,6 +279,9 @@ arms if a share is too small.
   instead of claiming.
 - One that lists spent or invented fee outputs can use up fee inputs and part of the cap: up to its
   share first, and more only after the other operators' shares have had their turn.
+- One that names an invented fee input and then hangs on the broadcast can delay the claim while those
+  bytes are held and re-sent (ten ticks by default), not stop it. This needs the tick budget given
+  below: a budget that runs out during every send does stop the claim.
 - Anyone can send the fee wallet real outputs. Small ones are used first, and 64 of them leave larger
   outputs out of the pool; if a claim then needs a larger fee, it refuses one input per attempt.
 - One lying Esplora of three neither causes nor stops a claim.

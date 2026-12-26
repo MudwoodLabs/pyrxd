@@ -292,9 +292,9 @@ class RadiantEchoMismatch(BroadcastEchoMismatch):
 
 
 class _Uncorroborated(Exception):
-    """The ``__cause__`` of a cancellation that arrived while a second operator was asked about a
-    transaction the broadcast client took, already had, or (``corroborate_acceptance``) gave no
-    usable reply about. The bytes may have gone out, and :attr:`raw` is those bytes."""
+    """The ``__cause__`` of a cancellation that arrived during the first send
+    (``corroborate_acceptance``) or while a second operator was asked about a transaction the client
+    took, already had or gave no usable reply about. It may have gone out; :attr:`raw` is its bytes."""
 
     def __init__(self, raw: bytes) -> None:
         super().__init__("no second operator has taken the transaction yet")
