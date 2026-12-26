@@ -527,22 +527,94 @@ key to rebuild it, so the executor declines a blob whose fee is not viable. Re-r
   CRITICAL refund page saying the refund's maturity could not be read; check the fund's depth on
   sources you trust before acting.
 
-  **Known gap: a fund that has not engaged is never paged, even past t_rxd.** That covers a fund still
-  unconfirmed, one no source has seen, and one confirmed but not yet `min(G, t_btc)` deep on any
-  source. "No source has seen it" does not mean no BTC moved: the
-  signed bytes may sit in a mempool no source reads, or be re-sent by anyone who saw them, and bytes
-  that confirm near or after t_rxd let the maker refund the covenant and still claim the BTC. Until
-  the tower pages this, check by hand any `negotiated` record that holds funding bytes and whose
-  covenant is ageing: if the fund is unconfirmed or was never sent and a fund confirming now could no
-  longer be refunded before t_rxd, double-spend its funding input to your own wallet and do not run
-  `resume_interrupted_fund`, which re-sends the bytes whenever its margin gate passes (here it should
-  refuse; do not rely on that). After the double-spend the record cannot leave `negotiated`: there
-  is no exit for it yet. Before engagement the outspend sources are
+  **An unrecorded fund pages when it would be too late to refund (#982).** That covers a fund still
+  unconfirmed, one no source has seen, and one confirmed at any depth. "No source has seen it" does
+  not mean no BTC moved: the signed bytes may sit in a mempool no source reads, or be re-sent by anyone who saw them, and bytes that confirm near or after
+  t_rxd let the maker refund the covenant and still claim the BTC. The tower pages `PAGE_SQUEEZED`
+  (CRITICAL) once a fund confirming now could no longer have its
+  refund mature and buried before t_rxd, less the safety window: `t_btc` less the fund's depth where a
+  quorum of BTC sources sees it confirmed (never below zero), plus the BTC reorg depth, converted to
+  RXD blocks at the tower's block intervals. The rule has no margin, so a fund a runner admitted can still page: the
+  longer it stays unconfirmed, the closer t_rxd comes, and how long that takes depends on the runner's
+  margin and on whether the tower runs the runner's block intervals and reorg depth. The page replaces
+  the WATCH or resume WARN of the recorded-lock rules, and, while nothing spends the HTLC and no
+  quorum of BTC sources sees the fund engaged, any of their pages. Any other page of theirs stands (a
+  claim race, a refund), and a refund page that falls due while it is too late is marked urgent, so it
+  pages CRITICAL. The covenant's age comes from a quorum and a majority of the RXD sources, so one
+  source over-reporting its depth cannot raise the page, one BTC source over-reporting the fund's
+  depth cannot take it away, and one source naming a spender cannot take away the double-spend
+  advice: where the recorded-lock rules page that spend (as a claim, say), and no quorum sees the fund
+  confirmed, their page leads with a check-then-double-spend step (if trusted sources show neither the
+  spender nor the fund confirmed, double-spend as below) and takes the situation of their page plus
+  `.too_late`, so an ACK given while there was time left does not hold it back. The page has four
+  situations, one per advice, so an ACK of one does not hold back another (except as noted below). One limit: an ACKed
+  `..._spent`, `..._confirmed_spent` or claim page stays silent when a different spender (the maker's
+  real claim, after a false one or after our own refund) takes the first one's place, because the
+  situation is the same. The next page may be the `PAGE_SQUEEZED` claim race only a few blocks before
+  `t_rxd`, so do not ACK a page whose spender you could not confirm; check the HTLC's outspend on
+  sources you trust instead. When it pages:
+  - `unrecorded_fund_too_late`: if the fund is unconfirmed or was never sent, double-spend its funding input to your own wallet
+    and do not run `resume_interrupted_fund`, which re-sends the bytes whenever its margin gate
+    passes. Once that double-spend is buried, end the record with `abandon_unfunded` (#983): it
+    accepts a record holding the funding bytes when a quorum of the BTC leg's sources shows one
+    funding input spent, at least 6 and at least `btc_claim_reorg_depth` deep, by a transaction that
+    does not pay the HTLC, and no source reports the funding mined, names it as a spender, or holds
+    that input unspent. Until then it refuses (a `NetworkError` when the reads that failed might still
+    complete the proof: retry; it can also say so when they could not), and the page repeats. A
+    Bitcoin Core reader searches at most 2,016 blocks for a mined spender, from the block that created
+    the input to its tip, so on a funding input created longer ago than that it fails, and where its
+    answer is needed for the quorum the retry never clears: prove the conflict on Esplora sources
+    instead. Ending the record is final: a reorg deeper than the burial that undoes the double-spend
+    lets the funding confirm after all, and then BTC sits in the HTLC under an `aborted` record that
+    the tower no longer watches (seen on regtest, `TestUnrecordedBtcFundRegtest`). The burial depth is
+    the only guard, so raise `btc_claim_reorg_depth` for the value at risk;
+  - if a source reports the fund mined but no quorum depth was read, the page says so: check its
+    depth on sources you trust before choosing between the two steps here. This variant shares the
+    `unrecorded_fund_too_late` situation, so an ACK of either covers the other;
+  - `unrecorded_fund_too_late_confirmed`: a quorum sees the fund confirmed. Run `resume_interrupted_fund` to record the
+    lock (a confirmed fund is recorded, not re-sent), then `taker_refund_btc` once `t_btc` has passed.
+    The maker can claim first;
+  - `unrecorded_fund_too_late_spent`: a source names a spender of the HTLC and no quorum sees the fund
+    confirmed. That is one source's word: check the spender and the fund on sources you trust. If they
+    show the spender, or the fund confirmed, do not double-spend: run `resume_interrupted_fund` to record the lock and follow the
+    recorded swap's pages (claim the asset with `p` if the maker revealed it, or refund once `t_btc`
+    has passed). If they show neither, double-spend as for `unrecorded_fund_too_late`;
+  - `unrecorded_fund_too_late_confirmed_spent`: a quorum sees the fund confirmed and a source names a
+    spender. Run `resume_interrupted_fund` and follow the recorded swap's pages, as above.
+
+  A tick whose BTC depth reads fail for a confirmed fund pages under `unrecorded_fund_too_late` (or
+  `unrecorded_fund_too_late_spent` with a spender named), so an ACK of the confirmed page does not
+  cover it. Its text says no quorum depth was read when some source reports the fund mined. When every
+  depth read failed it reads like the unconfirmed page ("no source reports it", "no quorum of BTC
+  sources sees it confirmed"), with nothing saying the reads failed: if you know the fund confirmed,
+  check it before double-spending (a double-spend of a confirmed fund's input cannot confirm, so it
+  only costs time). In the same way, a claim page with the `.too_late`
+  step and the plain claim page alternate when the RXD covenant-depth read or the BTC depth read fails
+  on some ticks: each change of situation pages again, and a tick whose covenant-depth read failed
+  pages without the check-then-double-spend step (follow the last page that carried it). A claim page
+  also switches to its unassessable form, and back, on ticks where the claim's depth read fails. This
+  is accepted noise: the alternative is a failed read that silences the page.
+
+  A spender that one source serves and no quorum of sources knows (its depth cannot be read) pages
+  as an unassessable claim race, not as a reconcile error. Once it is too late and no quorum sees the
+  fund confirmed, the page carries the check-then-double-spend step and the too-late deadline; before
+  that it does not. An ACK of an unrecorded fund's claim page, assessable or not, holds for at most
+  one safety window (counted from when the page first appeared), then it pages again, so a source
+  that keeps naming a spender keeps the swap paging CRITICAL; those pages carry the claim advice, not
+  the refund advice they displace.
+
+  Limits: the page needs the default multi-source RXD reader (`MultiSourceRxdChainSource`). A
+  tower started with one RXD URL (the CLI then uses that source alone), and a tick whose quorum depth
+  read fails, page nothing here; a `MultiSourceRxdChainSource` built over one source with quorum 1
+  lets that one source decide the page (a failure must not
+  page a healthy fund every tick). With two RXD sources, one that lags or does not see the covenant
+  holds the page off too; three distinct operators tolerate one. On those, check by hand any `negotiated` record that holds
+  funding bytes and whose covenant is ageing. Before engagement the outspend sources are
   still read every tick, and when every one of them fails the tick is a reconcile error, which pages
   CRITICAL as it does for a recorded lock (public Esplora servers answer an unknown txid's outspend
   with `{"spent":false}`, not an error, so this needs the sources themselves to fail).
-  `abandon_unfunded` refuses a record that holds the funding bytes, so such a record is left at
-  `negotiated` until a resume re-sends them.
+  `abandon_unfunded` cannot see BTC sent to the HTLC by a transaction with other inputs: check the
+  HTLC address before running it if anything else may have funded it.
 - The heartbeat JSON carries `schema_version` (currently `1`). The escalation monitor refuses a version
   it does not know, so **upgrade the tower before the monitor**, not the other way round.
 - **What the escalation channel sends, and what each one means:**
