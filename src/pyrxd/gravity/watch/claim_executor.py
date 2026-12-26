@@ -516,7 +516,7 @@ class ClaimExecutor:
 
         required_depth = _reserve_to_blocks(self._policy.btc_claim_reorg_depth, self._policy.block_interval_s)
 
-        # 5-6. FRESH BTC claim candidates. Each one passes _checked_secret on its own, and one that
+        # 5-6. FRESH BTC claim candidates. Each one passes _claim_tx_refusal on its own, and one that
         # fails is skipped: no single server's answer names the claim. Every candidate that passes
         # carries the same p (it hashes to H); they differ only in depth, read at step 7.
         p: bytes | None = None
@@ -524,13 +524,13 @@ class ClaimExecutor:
         for candidate in await self._disposition_claims(record, locator, required_depth):
             if candidate.txid in claim_txids:
                 continue
-            checked = self._checked_secret(candidate.txid, candidate.raw, locator, record.terms.hashlock)
-            if isinstance(checked, bytes):
-                p = checked
+            refused = self._claim_tx_refusal(candidate.txid, candidate.raw, locator, record.terms.hashlock)
+            if refused is None:
+                p = scrape_secret(candidate.raw, record.terms.hashlock)
                 claim_txids.append(candidate.txid)
             else:
                 logger.warning(
-                    "autonomous claim swap %s: claim candidate %s skipped: %s", swap_id, candidate.txid, checked[1]
+                    "autonomous claim swap %s: claim candidate %s skipped: %s", swap_id, candidate.txid, refused[1]
                 )
         # The claim_status nominee, with bytes from the claim-bytes source. Its refusal is the answer
         # only when no candidate above passed.
@@ -548,12 +548,12 @@ class ClaimExecutor:
                 except Exception as exc:
                     refusal = ExecOutcome.FAILED, f"claim_tx_bytes fetch failed: {type(exc).__name__}: {exc}"
                 else:
-                    checked = self._checked_secret(status.claim_txid, raw, locator, record.terms.hashlock)
-                    if isinstance(checked, bytes):
-                        p = checked
+                    refused = self._claim_tx_refusal(status.claim_txid, raw, locator, record.terms.hashlock)
+                    if refused is None:
+                        p = scrape_secret(raw, record.terms.hashlock)
                         claim_txids.append(status.claim_txid)
                     else:
-                        refusal = checked
+                        refusal = refused
         if p is None:
             return refusal
 
@@ -841,8 +841,10 @@ class ClaimExecutor:
             return ()
 
     @staticmethod
-    def _checked_secret(claim_txid: str, raw: Any, locator: Any, hashlock: bytes) -> bytes | tuple[ExecOutcome, str]:
-        """``p`` from *raw*, or why *raw* is not accepted as this swap's claim *claim_txid*."""
+    def _claim_tx_refusal(claim_txid: str, raw: Any, locator: Any, hashlock: bytes) -> tuple[ExecOutcome, str] | None:
+        """Why *raw* is not accepted as this swap's claim *claim_txid*, or None when it is.
+
+        The text is logged and paged, so ``p`` is never returned from here: the caller scrapes it."""
         if not raw:
             return ExecOutcome.FAILED, f"claim tx bytes for {claim_txid} not retrievable"
         try:
@@ -861,7 +863,7 @@ class ClaimExecutor:
             return ExecOutcome.DECLINED, f"could not scrape p from the claim tx: {exc}"
         if hashlib.sha256(bytes(p)).digest() != hashlock:
             return ExecOutcome.DECLINED, "scraped preimage does not hash to H; refusing to claim"
-        return bytes(p)
+        return None
 
     async def _deepest_claim_depth(self, claim_txids: list[str]) -> int:
         """The greatest depth among *claim_txids*, so a shallow candidate does not hold back a buried
