@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from pyrxd.constants import genesis_hash_for
+from pyrxd.constants import GENESIS_BLOCK_HASHES, genesis_hash_for
 from pyrxd.gravity.swap_coordinator import _UNVERIFIABLE_COVENANT_PIN, MarginPolicy
 from pyrxd.gravity.swap_state import RecordRole, SwapRecord, is_terminal
 from pyrxd.gravity.watch.adapters import LEGACY_MARKER_SUFFIX
@@ -79,8 +79,7 @@ class ChainProvenClient:
         if self._proven:
             return
         expected = genesis_hash_for(self._network)
-        mainnet = genesis_hash_for("mainnet")
-        assert mainnet is not None  # noqa: S101 - a shipped constant
+        mainnet = GENESIS_BLOCK_HASHES["mainnet"]
         try:
             await asyncio.wait_for(self._client.assert_chain(expected or mainnet), _PROOF_TIMEOUT_S)
         except TimeoutError:
@@ -229,19 +228,18 @@ class ArmedClaimExecutor:
         if not decision.autonomous_asset_claim:
             return None
         refused = self._refusal(record)
-        if refused is None and self._inner is None:
-            if not self._tried:
-                self._tried = True
-                await self.try_arm()
-            if self._inner is None:
+        if refused is None and self._inner is None and not self._tried:
+            self._tried = True
+            await self.try_arm()
+        inner = self._inner
+        if refused is not None or inner is None:
+            if refused is None:
                 refused = ExecReason(kind="not_armed", text=f"the autonomous claim is not armed: {self._why}")
-        if refused is not None:
             self._reasons[swap_id] = refused
             logger.info("autonomous claim DECLINED for %s: %s", swap_id, refused.text)
             return ExecOutcome.DECLINED
-        assert self._inner is not None  # noqa: S101 - every unarmed path set `refused`
-        outcome = await self._inner.execute(swap_id, record, decision)
-        reason = take_exec_reason(self._inner, swap_id)
+        outcome = await inner.execute(swap_id, record, decision)
+        reason = take_exec_reason(inner, swap_id)
         if reason is not None:
             self._reasons[swap_id] = reason
         return outcome

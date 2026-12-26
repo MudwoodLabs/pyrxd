@@ -534,7 +534,7 @@ class ClaimExecutor:
                 )
         # The claim_status nominee, with bytes from the claim-bytes source. Its refusal is the answer
         # only when no candidate above passed.
-        refusal: tuple[ExecOutcome, str] | None = None
+        refusal: tuple[ExecOutcome, str] = ExecOutcome.FAILED, "no claim candidate passed"
         try:
             status = await self._status.claim_status(locator.funding_outpoint.txid, locator.funding_outpoint.vout)
         except Exception as exc:
@@ -555,7 +555,6 @@ class ClaimExecutor:
                     else:
                         refusal = checked
         if p is None:
-            assert refusal is not None  # noqa: S101 - no passing candidate means the nominee was refused
             return refusal
 
         # 7. FRESH covenant read (idempotency + asset-lock height) and FRESH finality re-assess.
