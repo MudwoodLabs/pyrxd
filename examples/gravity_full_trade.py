@@ -89,7 +89,7 @@ from pyrxd.hash import hash160
 GRAVITY_MODE: str = os.environ.get("GRAVITY_MODE", "offer")
 GRAVITY_STATE_FILE: str = os.environ.get("GRAVITY_STATE_FILE", "gravity_trade_state.json")
 
-RXD_ELECTRUMX_URL: str = os.environ.get("RXD_ELECTRUMX_URL", "wss://electrumx.radiant4people.com:50022/")
+RXD_ELECTRUMX_URL: str = os.environ.get("RXD_ELECTRUMX_URL", "wss://electrumx2.radiant4people.com:50022/")
 BTC_API_URL: str = os.environ.get("BTC_API_URL", "https://blockstream.info/api")
 BTC_NETWORK: str = os.environ.get("BTC_NETWORK", "bc")  # "bc" = mainnet, "tb" = testnet
 

@@ -57,10 +57,9 @@ pyrxd, version X.Y.Z
 
 You also need:
 
-- A reachable ElectrumX server. The built-in default
-  (`wss://electrumx.radiant4people.com:50022/`) works for mainnet
-  out of the box. If you want to override it, set
-  `PYRXD_ELECTRUMX` or pass `--electrumx URL` on every command.
+- A reachable ElectrumX server.
+  `wss://electrumx2.radiant4people.com:50022/` works for mainnet. Set
+  `PYRXD_ELECTRUMX` to it, or pass `--electrumx URL` on every command.
 - A Radiant address to send to. If you don't have one yet,
   create a second wallet at a different path
   (`--wallet ~/.pyrxd/wallet2.dat`) and use its address as the
@@ -78,7 +77,7 @@ You should see something like:
 pyrxd setup status:
   config:    /home/<user>/.pyrxd/config.toml (written with defaults)
   node:      127.0.0.1:7332 NOT reachable
-  electrumx: wss://electrumx.radiant4people.com:50022/ reachable
+  electrumx: wss://electrumx2.radiant4people.com:50022 reachable
   wallet:    /home/<user>/.pyrxd/wallet.dat (missing)
   coin type: 512  (new wallets derive at m/44'/512'/0')
 
@@ -246,7 +245,7 @@ MNEMONIC = os.environ["MNEMONIC"]
 RECIPIENT = os.environ["RECIPIENT"]
 PHOTONS = int(os.environ.get("PHOTONS", "100000"))
 ELECTRUMX_URL = os.environ.get(
-    "ELECTRUMX_URL", "wss://electrumx.radiant4people.com:50022/"
+    "ELECTRUMX_URL", "wss://electrumx2.radiant4people.com:50022/"
 )
 
 
