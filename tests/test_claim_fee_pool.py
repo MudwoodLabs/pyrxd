@@ -142,15 +142,88 @@ async def test_one_info_line_and_the_wif_is_never_logged(caplog: pytest.LogCaptu
 # --------------------------------------------------------------------------- lying operators
 
 
+def _invent(op: _Op, key: PrivateKey, value: int) -> str:
+    """One operator lists an output that only it knows, with a raw transaction that proves it."""
+    return _fund([op], key, value)
+
+
 @_LIAR_AT
-async def test_an_output_only_one_operator_lists_is_not_used(at: int, caplog: pytest.LogCaptureFixture) -> None:
+async def test_an_output_only_one_operator_lists_comes_last(at: int, caplog: pytest.LogCaptureFixture) -> None:
     ops, key = _ops(), _key()
+    real = _fund(ops, key, _FLOOR * 2)
+    false = _invent(ops[at], key, _FLOOR)
+    assert [i.txid for i in _drain(await _load(ops, key))] == [real, false]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == [
+        "claim fee pool: 1 input(s) are listed confirmed by only one operator; they are dispensed as a fallback"
+    ]
+
+
+async def test_no_fallback_warning_when_every_output_is_corroborated(caplog: pytest.LogCaptureFixture) -> None:
+    ops, key = _ops(2), _key()
+    _fund(ops, key, _FLOOR)
+    await _load(ops, key)
+    assert "only one operator" not in caplog.text
+
+
+async def test_one_client_has_no_fallback(caplog: pytest.LogCaptureFixture) -> None:
+    ops, key = _ops(1), _key()
+    big = _fund(ops, key, _FLOOR * 2)
+    small = _fund(ops, key, _FLOOR)
+    assert [i.txid for i in _drain(await _load(ops, key))] == [small, big]
+    assert "only one operator" not in caplog.text
+
+
+@_LIAR_AT
+async def test_one_of_two_operators_hiding_everything_does_not_empty_the_pool(at: int) -> None:
+    ops, key = _ops(2), _key()
+    big = _fund(ops, key, _FLOOR * 2)
+    small = _fund(ops, key, _FLOOR)
+    ops[at].listing.clear()
+    assert [i.txid for i in _drain(await _load(ops, key))] == [small, big]
+
+
+@_LIAR_AT
+async def test_one_of_two_operators_being_down_does_not_empty_the_pool(at: int) -> None:
+    ops, key = _ops(2), _key()
+    big = _fund(ops, key, _FLOOR * 2)
+    small = _fund(ops, key, _FLOOR)
+    ops[at].fail = NetworkError("down")
+    assert [i.txid for i in _drain(await _load(ops, key))] == [small, big]
+
+
+@_LIAR_AT
+async def test_invented_outputs_do_not_push_the_real_ones_back(at: int) -> None:
+    """The liar hides the real outputs too, so those are fallback inputs, listed by one operator."""
+    ops, key = _ops(2), _key()
+    real = [_fund(ops, key, _FLOOR * 3) for _ in range(2)]
+    ops[at].listing.clear()
+    invented = {_invent(ops[at], key, _FLOOR) for _ in range(8)}
+    order = [i.txid for i in _drain(await _load(ops, key))]
+    assert len(order) == 10
+    honest = 1 - ops.index(ops[at])
+    assert order[honest:4:2] == sorted(real)
+    assert {order[1 - honest], order[3 - honest]} <= invented
+
+
+@_LIAR_AT
+async def test_outputs_two_operators_list_come_before_any_fallback(at: int) -> None:
+    ops, key = _ops(), _key()
+    shared = _fund(ops, key, _FLOOR * 3)
+    invented = {_invent(ops[at], key, _FLOOR) for _ in range(3)}
+    hidden_by_two = _invent(ops[1], key, _FLOOR * 2)
+    order = [i.txid for i in _drain(await _load(ops, key))]
+    assert order[0] == shared and set(order[1:]) == invented | {hidden_by_two}
+
+
+@_LIAR_AT
+async def test_an_invented_output_still_has_to_pass_the_proof_and_the_band(at: int) -> None:
+    ops, key = _ops(2), _key()
     real = _fund(ops, key, _FLOOR)
-    false, raw = _funding(_spk(key), _FLOOR)
-    ops[at].list(false, _FLOOR)
-    ops[at].txs[false] = raw
+    _invent(ops[at], key, _MAX + 1)
+    _invent(ops[at], key, _FLOOR - 1)
+    ops[at].list(os.urandom(32).hex(), _FLOOR)  # no raw transaction anywhere
     assert [i.txid for i in _drain(await _load(ops, key))] == [real]
-    assert f"{false}:0" in caplog.text and "1 operator(s)" in caplog.text
 
 
 @_LIAR_AT
@@ -170,14 +243,12 @@ async def test_one_of_three_operators_hiding_an_output_does_not_drop_it(at: int)
 
 
 @_LIAR_AT
-async def test_with_two_operators_a_hidden_output_is_dropped_by_name(at: int, caplog: pytest.LogCaptureFixture) -> None:
-    """Both must list it, so one hiding it costs that input, and says so."""
+async def test_with_two_operators_a_hidden_output_becomes_a_fallback(at: int) -> None:
     ops, key = _ops(2), _key()
     hidden = _fund(ops, key, _FLOOR)
     other = _fund(ops, key, _FLOOR * 2)
     ops[at].listing = [r for r in ops[at].listing if r.tx_hash != hidden]
-    assert [i.txid for i in _drain(await _load(ops, key))] == [other]
-    assert f"not using {hidden}:0" in caplog.text
+    assert [i.txid for i in _drain(await _load(ops, key))] == [other, hidden]
 
 
 @_LIAR_AT
@@ -291,6 +362,41 @@ async def test_a_smallest_input_equal_to_the_cap_is_dispensed() -> None:
     _fund(ops, key, _FLOOR * 2)
     source = await _load(ops, key, total_cap_photons=_FLOOR * 2)
     assert [i.value for i in _drain(source)] == [_FLOOR * 2]
+
+
+async def test_a_fallback_above_the_cap_does_not_block_one_that_fits() -> None:
+    ops, key = _ops(2), _key()
+    _invent(ops[0], key, _FLOOR * 3)
+    fits = _invent(ops[1], key, _FLOOR)
+    source = await _load(ops, key, total_cap_photons=_FLOOR * 2)
+    assert source.remaining_photons == _FLOOR
+    assert [i.txid for i in _drain(source)] == [fits]
+
+
+async def test_an_input_that_no_longer_fits_the_cap_does_not_block_a_later_one() -> None:
+    """The head fits the cap, but not what is left of it after the input before."""
+    ops, key = _ops(2), _key()
+    first = _fund(ops, key, _FLOOR)
+    _invent(ops[0], key, _FLOOR * 2)
+    later = _invent(ops[1], key, _FLOOR)
+    source = await _load(ops, key, total_cap_photons=_FLOOR * 2)
+    assert [i.txid for i in _drain(source)] == [first, later]
+
+
+async def test_no_operator_answering_is_a_network_error() -> None:
+    ops, key = _ops(2), _key()
+    _fund(ops, key, _FLOOR)
+    for op in ops:
+        op.fail = NetworkError("down")
+    with pytest.raises(NetworkError, match="none of 2 operators answered"):
+        await _load(ops, key)
+
+
+async def test_one_operator_answering_with_nothing_is_not_a_network_error() -> None:
+    ops, key = _ops(2), _key()
+    ops[0].fail = NetworkError("down")
+    with pytest.raises(ValidationError, match=r"1 of 2 operators answered, 0 output\(s\) listed"):
+        await _load(ops, key)
 
 
 async def test_a_balance_above_the_cap_is_warned_about(caplog: pytest.LogCaptureFixture) -> None:

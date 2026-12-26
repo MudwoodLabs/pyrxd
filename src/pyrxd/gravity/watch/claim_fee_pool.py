@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Sequence
+from itertools import zip_longest
 from typing import Any
 
 from pyrxd.gravity.capped_fee_source import CappedFeeWalletSource
@@ -18,7 +19,7 @@ from pyrxd.gravity.htlc_spend import FeeInput
 from pyrxd.hash import hash256
 from pyrxd.keys import PrivateKey
 from pyrxd.network.source_identity import require_distinct_sources
-from pyrxd.security.errors import ValidationError
+from pyrxd.security.errors import NetworkError, ValidationError
 from pyrxd.security.types import Txid
 from pyrxd.transaction.transaction import Transaction
 
@@ -77,6 +78,24 @@ async def _proven_output(clients: Sequence[Any], txid: str, vout: int, spk: byte
     return None, reason
 
 
+def _dispense_order(ranked: list[tuple[int, str, int]], cap: int) -> list[tuple[int, str, int]]:
+    """*ranked* with every input that would not fit under *cap* at its turn moved to the end, smallest first.
+
+    The source dispenses in order and stops at the first input that does not fit, so without this a
+    large input could block a smaller one behind it.
+    """
+    fits: list[tuple[int, str, int]] = []
+    rest: list[tuple[int, str, int]] = []
+    charged = 0
+    for item in ranked:
+        if charged + item[0] <= cap:
+            fits.append(item)
+            charged += item[0]
+        else:
+            rest.append(item)
+    return fits + sorted(rest)
+
+
 async def load_claim_fee_pool(
     *,
     wif: str,
@@ -88,15 +107,25 @@ async def load_claim_fee_pool(
     """A :class:`~pyrxd.gravity.capped_fee_source.CappedFeeWalletSource` over the fee wallet of ``wif``.
 
     ``clients`` are ElectrumX-like clients of distinct operators. An output is used only if at least
-    ``min(2, len(clients))`` of them list it confirmed, and its raw transaction shows it pays the
-    wallet's P2PKH script; its value comes from those bytes. With ONE client nothing corroborates
-    that it is unspent.
+    one of them lists it confirmed and its raw transaction shows it pays the wallet's P2PKH script;
+    its value comes from those bytes. With ONE client nothing corroborates that it is unspent.
 
     Inputs above ``max_input_photons`` or below ``min_input_photons`` are skipped with a warning. The
     default minimum is the relay floor of a native RXD claim; an FT or NFT claim is larger.
-    Inputs are dispensed smallest first.
+
+    Outputs that two or more operators list confirmed are dispensed first, smallest first. With two
+    or more clients, outputs that only ONE lists confirmed follow as a fallback, one from each
+    operator in turn (client order, smallest first within an operator), and one WARNING says how
+    many there are. An input that would not fit under the cap at its turn is moved to the end.
+
+    One operator can still list outputs that do not exist or are already spent: the raw transaction
+    does not show that an output was mined or is unspent. Each one dispensed costs a refused claim
+    and its value against the cap. While another operator still has fallback outputs to give, at
+    most every other fallback input comes from the one operator; after that, all of them can. Since
+    it chooses the values, up to ``max_input_photons`` each, it can use more than half of the cap.
 
     Raises:
+        NetworkError: when no operator answered the listing.
         ValidationError: for a bad argument, a bad WIF, or when nothing usable fits under the cap.
     """
     clients = tuple(clients)
@@ -120,9 +149,12 @@ async def load_claim_fee_pool(
     script_hash = hashlib.sha256(spk).digest()[::-1]
 
     listings = await asyncio.gather(*(_list(c, script_hash) for c in clients))
-    confirmed_by: dict[tuple[str, int], int] = {}
+    answered = sum(records is not None for records in listings)
+    if not answered:
+        raise NetworkError(f"claim fee pool: none of {len(clients)} operators answered the UTXO listing")
+    confirmed_by: dict[tuple[str, int], list[int]] = {}
     listed_value: dict[tuple[str, int], int] = {}
-    for records in listings:
+    for operator, records in enumerate(listings):
         confirmed: set[tuple[str, int]] = set()
         for record in records or ():
             outpoint = (str(record.tx_hash).lower(), int(record.tx_pos))
@@ -130,10 +162,11 @@ async def load_claim_fee_pool(
             if int(record.height) > 0:
                 confirmed.add(outpoint)
         for outpoint in confirmed:
-            confirmed_by[outpoint] = confirmed_by.get(outpoint, 0) + 1
+            confirmed_by.setdefault(outpoint, []).append(operator)
 
     quorum = min(2, len(clients))
-    usable: list[tuple[int, str, int]] = []
+    corroborated: list[tuple[int, str, int]] = []
+    single: list[list[tuple[int, str, int]]] = [[] for _ in clients]  # by the one operator listing it
     skipped: list[str] = []
     balance_of = dict(listed_value)
 
@@ -142,9 +175,9 @@ async def load_claim_fee_pool(
         skipped.append(f"{txid}:{vout} ({reason})")
 
     for txid, vout in sorted(listed_value):
-        seen = confirmed_by.get((txid, vout), 0)
-        if seen < quorum:
-            skip(txid, vout, f"listed confirmed by {seen} operator(s), {quorum} required")
+        listers = confirmed_by.get((txid, vout), [])
+        if not listers:
+            skip(txid, vout, "no operator lists it confirmed")
             continue
         value, why = await _proven_output(clients, txid, vout, spk)
         if value is None:
@@ -160,8 +193,10 @@ async def load_claim_fee_pool(
             )
         elif value < min_input_photons:
             skip(txid, vout, f"{value} photons is below min_input_photons={min_input_photons}")
+        elif len(listers) >= quorum:
+            corroborated.append((value, txid, vout))
         else:
-            usable.append((value, txid, vout))
+            single[listers[0]].append((value, txid, vout))
 
     balance = sum(balance_of.values())
     if balance > total_cap_photons:
@@ -171,8 +206,14 @@ async def load_claim_fee_pool(
             balance,
             total_cap_photons,
         )
-    usable.sort()
-    answered = sum(records is not None for records in listings)
+    turns = zip_longest(*(sorted(own) for own in single))
+    fallback = [item for turn in turns for item in turn if item is not None]
+    usable = sorted(corroborated) + fallback
+    if fallback:
+        logger.warning(
+            "claim fee pool: %d input(s) are listed confirmed by only one operator; they are dispensed as a fallback",
+            len(fallback),
+        )
     if not usable:
         raise ValidationError(
             f"no usable claim fee input: {answered} of {len(clients)} operators answered, "
@@ -180,12 +221,16 @@ async def load_claim_fee_pool(
             + (f": {'; '.join(skipped)}" if skipped else "")
             + f". Send confirmed outputs of {min_input_photons} to {max_input_photons} photons to the fee wallet."
         )
-    if usable[0][0] > total_cap_photons:
+    smallest = min(value for value, _, _ in usable)
+    if smallest > total_cap_photons:
         raise ValidationError(
-            f"the smallest usable claim fee input is {usable[0][0]} photons, above "
+            f"the smallest usable claim fee input is {smallest} photons, above "
             f"total_cap_photons={total_cap_photons}; raise the cap or send a smaller output to the fee wallet"
         )
-    pool = [FeeInput(txid=txid, vout=vout, value=value, scriptpubkey=spk, wif=wif) for value, txid, vout in usable]
+    pool = [
+        FeeInput(txid=txid, vout=vout, value=value, scriptpubkey=spk, wif=wif)
+        for value, txid, vout in _dispense_order(usable, total_cap_photons)
+    ]
     source = CappedFeeWalletSource(pool, total_cap_photons=total_cap_photons, max_per_input_photons=max_input_photons)
     logger.info(
         "claim fee pool: %d input(s), %d photons, cap %d photons",
