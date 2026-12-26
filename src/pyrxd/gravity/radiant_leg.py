@@ -339,6 +339,11 @@ def _checked_second_opinion(client: Any, second_opinion: tuple[Any, ...]) -> tup
     return second_opinion
 
 
+class UnlistedOutpoint(str):
+    """A covenant outpoint read from its transaction because the script's listing failed
+    (:meth:`RadiantChainIO.find_covenant_utxo`): it was not shown to be unspent."""
+
+
 class RadiantChainIO:
     """Thin chain helper over an ``ElectrumXClient``-like object.
 
@@ -685,7 +690,8 @@ class RadiantChainIO:
         ``tip - confirmations + 1`` (0 when unconfirmed), with the tip read first, so a block mined
         between the two reads makes it lower, never higher. A client without ``get_transaction``
         and ``get_tip_height``, or a read that fails, raises the listing's error. A listing that
-        ANSWERS without the pin is refused.
+        ANSWERS without the pin is refused. The outpoint returned from that read is an
+        :class:`UnlistedOutpoint`.
         """
         import hashlib
 
@@ -781,7 +787,7 @@ class RadiantChainIO:
             listing_error,
             pin_outpoint,
         )
-        return pin_outpoint, PhotonValue(value), ChainHeight(height)
+        return UnlistedOutpoint(pin_outpoint), PhotonValue(value), ChainHeight(height)
 
     async def funding_evidence(
         self, outpoint: str, height: int, *, header_ranges: tuple[tuple[int, int], ...]
@@ -1834,6 +1840,9 @@ class RadiantCovenantLeg:
         number of Radiant blocks in which this claim must be *mined*, not merely
         broadcast. The pre-broadcast gate refuses (and pages) if the dispensed fee input
         cannot meet that requirement — there is no post-broadcast remedy on Radiant.
+
+        A :class:`~pyrxd.security.errors.PolicyRejection` of a claim built while the covenant's
+        listing failed carries the refused bytes as ``unlisted_claim``.
         """
         if not isinstance(record, SwapRecord):
             raise ValidationError("record must be a SwapRecord")
@@ -1853,7 +1862,12 @@ class RadiantCovenantLeg:
                 fee_policy=self.fee_policy,
             )
             self._assert_affordable(tx, fee, blocks_to_deadline=blocks_to_deadline, kind="claim")
-        return await self._broadcast(tx)
+        try:
+            return await self._broadcast(tx)
+        except PolicyRejection as exc:
+            if isinstance(outpoint, UnlistedOutpoint):
+                exc.unlisted_claim = tx.serialize()  # type: ignore[attr-defined]
+            raise
 
     async def rebroadcast_claim_if_evicted(self, record: SwapRecord, preimage: bytes) -> str | None:
         """Re-broadcast the taker's claim if it has fallen out of the mempool. Returns the new txid,

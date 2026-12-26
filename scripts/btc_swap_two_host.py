@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import hashlib
 import json
 import os
@@ -694,6 +695,13 @@ async def taker_phase_fund(args) -> None:
         await source.close()
 
 
+def _with_covenant_outpoint(args, record: SwapRecord) -> SwapRecord:
+    """*record* with ``--covenant-outpoint``, when given. The merge with this host's persisted record
+    refuses one that disagrees with the outpoint recorded there."""
+    given = getattr(args, "covenant_outpoint", "")
+    return dataclasses.replace(record, radiant_covenant_outpoint=given) if given else record
+
+
 async def taker_phase_claim(args) -> None:
     """TAKER step 3: the maker claimed BTC on-chain, revealing p in the witness. Scrape p FROM THE
     CHAIN (from the maker's raw claim tx, verified vs H) and claim the RXD covenant before its refund
@@ -738,6 +746,7 @@ async def taker_phase_claim(args) -> None:
     # SECRET_REVEALED after verifying the maker's on-chain reveal (never fabricating that state).
     record = SwapRecord(state=SwapState.NEGOTIATED, terms=terms).with_counter_lock(loc).with_state(SwapState.BTC_LOCKED)
     record = record.with_state(SwapState.BOTH_LOCKED)
+    record = _with_covenant_outpoint(args, record)
     coord = _coordinator(
         args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="claim"
     )
@@ -760,6 +769,7 @@ async def taker_phase_claim(args) -> None:
             expected_photons=terms.radiant_amount,
             explicit=args.asset_locked_at_height,
             now_rxd_height=await _rxd_height(args),
+            pin_outpoint=coord.record.radiant_covenant_outpoint,
         )
         deadline = time.monotonic() + args.resume_deadline_s
         while True:
@@ -1380,18 +1390,20 @@ async def maker_phase_refund(args) -> None:
 
     try:
         now_rxd = await _rxd_height(args)
+        record = (
+            SwapRecord(state=SwapState.NEGOTIATED, terms=terms).with_counter_lock(loc).with_state(SwapState.BOTH_LOCKED)
+        )
+        record = _with_covenant_outpoint(args, record)
+        coord = _coordinator(
+            args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="refund"
+        )
         asset_locked_at = await resolve_asset_locked_at_height(
             rxd_leg,
             covenant_spk=cov.funded_spk,
             expected_photons=terms.radiant_amount,
             explicit=args.asset_locked_at_height,
             now_rxd_height=now_rxd,
-        )
-        record = (
-            SwapRecord(state=SwapState.NEGOTIATED, terms=terms).with_counter_lock(loc).with_state(SwapState.BOTH_LOCKED)
-        )
-        coord = _coordinator(
-            args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="refund"
+            pin_outpoint=coord.record.radiant_covenant_outpoint,
         )
         if maker_has_claimed:
             print(
@@ -1719,6 +1731,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--btc-taker-payout-spk-hex", default="", help="(taker) where the taker's refunded BTC goes")
     p.add_argument("--btc-maker-payout-spk-hex", default="", help="(maker) where the maker's claimed BTC goes")
 
+    p.add_argument(
+        "--covenant-outpoint",
+        default="",
+        help="(claim, refund) the covenant's funding outpoint TXID:VOUT, if this host's record lacks it",
+    )
     # RXD fee UTXO (party-local; never serialised)
     p.add_argument("--fee-txid", default="")
     p.add_argument("--fee-vout", type=int, default=0)

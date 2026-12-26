@@ -106,6 +106,16 @@ MAINNET_DUST_CEILING_PHOTONS = 10_000
 #: claim is also rebuilt once per new block (``ClaimExecutor._near_deadline``).
 SECOND_OPINION_RESEND_TICKS = 10
 
+#: Refusals in a row of claims built while the covenant's listing failed, after which no further fee
+#: input is taken for that outpoint: the last refused bytes are re-sent until a listing answers. Two,
+#: because the first refusal may have been caused by the fee input itself.
+UNLISTED_REFUSAL_LIMIT = 2
+
+#: Added to a refusal's outcome and page text when the covenant's listing failed.
+_NOT_SHOWN_UNSPENT = (
+    "; the covenant was not shown unspent (its listing failed) and may already be spent: check it on chain"
+)
+
 # Test/regtest networks (no real value) == the audit-cleared set. Aliased so the executor's value-bearing
 # seam is named for its own intent, not the (now-advisory) audit gate (security panel #244): editing the
 # audit set must be a conscious change to executor arming, not an incidental one.
@@ -408,6 +418,9 @@ class ClaimExecutor:
         # one small entry per covenant this process has claimed, and a tower restart clears them.
         self._built_at: dict[str, tuple[int, int]] = {}
         self._near_logged: set[str] = set()
+        # By covenant outpoint, while its listing fails: how many claims in a row the node refused,
+        # and the last refused bytes (UNLISTED_REFUSAL_LIMIT). In memory only, like the holds.
+        self._unlisted_refused: dict[str, tuple[int, bytes]] = {}
         # Why this tick's execute() ended as it did, by swap id, for the claim page (#935). Set by
         # execute(), taken (and so cleared) by the reconciler right after; see take_reason.
         self._reasons: dict[str, ExecReason] = {}
@@ -549,6 +562,12 @@ class ClaimExecutor:
             return ExecOutcome.FAILED, f"covenant read failed (transient): {exc}"
         except ValidationError as exc:
             return ExecOutcome.DECLINED, f"covenant could not be built/located: {exc}"
+        from pyrxd.gravity.radiant_leg import UnlistedOutpoint
+
+        unlisted = isinstance(outpoint, UnlistedOutpoint)
+        unchecked = _NOT_SHOWN_UNSPENT if unlisted else ""
+        if not unlisted:
+            self._unlisted_refused.pop(outpoint, None)
         # MEMPOOL-AWARE idempotency (review HIGH, the stronger guard alongside the SeenStore below):
         # find_covenant_utxo's scan is mempool-BLIND (scantxoutset), so a covenant we — or anyone — already
         # broadcast a claim for still reads "unspent" until that claim confirms. A mempool-aware re-check
@@ -645,6 +664,9 @@ class ClaimExecutor:
         # A hold whose re-sends ran out (0 left) keeps its bytes but is due a rebuild.
         if held is not None and held[1] > 0 and (not near or not new_block):
             return await self._resend_held(swap_id, outpoint, held, leg)
+        refused = self._unlisted_refused.get(outpoint)
+        if refused is not None and refused[0] >= UNLISTED_REFUSAL_LIMIT:
+            return await self._resend_refused(swap_id, outpoint, refused[1], leg)
         from pyrxd.gravity.radiant_leg import RadiantEchoMismatch
 
         # Kept until a rebuild is sent: when the pool cannot fund one, these bytes are re-sent instead.
@@ -690,7 +712,8 @@ class ClaimExecutor:
             return ExecOutcome.DECLINED, _why(
                 "fee_below_floor",
                 f"fee input below the deadline-aware relay requirement: {exc}"
-                + await self._resend_prior(swap_id, outpoint, prior, leg),
+                + await self._resend_prior(swap_id, outpoint, prior, leg)
+                + unchecked,
             )
         except FeePoolExhaustedError as exc:
             # The capped, dispense-once pool has nothing left under its cap (#936): every earlier
@@ -710,7 +733,8 @@ class ClaimExecutor:
             return ExecOutcome.FAILED, _why(
                 "fee_pool_exhausted",
                 f"fee pool exhausted or at its cap, nothing broadcast ({pool}): {exc}"
-                + await self._resend_prior(swap_id, outpoint, prior, leg),
+                + await self._resend_prior(swap_id, outpoint, prior, leg)
+                + unchecked,
             )
         except PolicyRejection as exc:
             # PolicyRejection subclasses NetworkError, so this clause must precede the NetworkError
@@ -720,10 +744,19 @@ class ClaimExecutor:
             # or from this tick's fee input (an immature coinbase, an operator-typed value the
             # signature commits to), and nothing clears a seen mark (Mythos pass on #934 and its
             # re-review). The next tick rebuilds with a new fee input, bounded by the capped,
-            # dispense-once pool, the same trade the InsufficientFundsError arm makes.
+            # dispense-once pool, the same trade the InsufficientFundsError arm makes. A claim built
+            # while the covenant's listing failed is bounded further: see UNLISTED_REFUSAL_LIMIT.
+            raw_refused = getattr(exc, "unlisted_claim", None)
+            if raw_refused is None:
+                # The listing answered for the build.
+                self._unlisted_refused.pop(outpoint, None)
+            else:
+                count = self._unlisted_refused.get(outpoint, (0, b""))[0]
+                self._unlisted_refused[outpoint] = (count + 1, raw_refused)
+                unchecked = _NOT_SHOWN_UNSPENT
             if not _is_consensus_rejection(exc):
                 # A conflict, a missing input, a fee, policy or unrecognised answer: a plain retry.
-                return ExecOutcome.FAILED, _why("broadcast_refused", f"claim broadcast failed: {exc}")
+                return ExecOutcome.FAILED, _why("broadcast_refused", f"claim broadcast failed: {exc}{unchecked}")
             # A consensus verdict: still retried. DECLINED and an ERROR log with the node's reason, every
             # tick, so the operator can see the claim itself may be unusable before the deadline. The
             # claim page (PAGE_CLAIM) fires either way and carries this outcome and reason (#935).
@@ -734,7 +767,7 @@ class ClaimExecutor:
                 exc,
             )
             return ExecOutcome.DECLINED, _why(
-                "consensus_rejection", f"node rejected the claim on a consensus rule (retrying): {exc}"
+                "consensus_rejection", f"node rejected the claim on a consensus rule (retrying): {exc}{unchecked}"
             )
         except BroadcastEchoMismatch as exc:
             if not isinstance(exc, RadiantEchoMismatch):
@@ -764,11 +797,11 @@ class ClaimExecutor:
                 if near
                 else "re-sending the same bytes next tick"
             )
-            return ExecOutcome.FAILED, _why("echo_mismatch", f"claim broadcast echo mismatch; {then}: {exc}")
+            return ExecOutcome.FAILED, _why("echo_mismatch", f"claim broadcast echo mismatch; {then}: {exc}{unchecked}")
         except NetworkError as exc:
             if _is_missing_utxo(exc):  # raced to spent between the check and the build → benign
                 return ExecOutcome.DECLINED, _why("covenant_spent", "covenant spent during claim (raced?) — no-op")
-            return ExecOutcome.FAILED, _why("broadcast_failed", f"claim broadcast failed: {exc}")
+            return ExecOutcome.FAILED, _why("broadcast_failed", f"claim broadcast failed: {exc}{unchecked}")
         # Mark the covenant outpoint seen ONLY AFTER a successful broadcast (fire-once; see step 7) — so a
         # transient failure above still retries, and a crash here costs at most ONE re-carve, not per-tick.
         # Not when only a second-opinion client took it (#937): the broadcast client refused it, and the
@@ -788,6 +821,7 @@ class ClaimExecutor:
         else:
             # The broadcast client took this claim: a claim held from an earlier build is done with.
             self._held.pop(outpoint, None)
+            self._unlisted_refused.pop(outpoint, None)
             if self._seen is not None:
                 await _maybe_await(self._seen.mark_seen, f"claim:{outpoint}".encode())
         logger.warning(
@@ -877,6 +911,32 @@ class ClaimExecutor:
         return ExecOutcome.DECLINED, _why(
             "held_claim", "held claim now taken by the broadcast client — awaiting confirmation"
         )
+
+    async def _resend_refused(
+        self, swap_id: str, outpoint: str, raw: bytes, leg: Any
+    ) -> tuple[ExecOutcome | None, str | None]:
+        """Re-send the last refused claim of a covenant whose listing fails, taking no fee input."""
+        from pyrxd.gravity.radiant_leg import SecondOpinionTxid, _AlreadyKnown
+
+        try:
+            txid = await leg.chain_io.broadcast(raw)
+        except _AlreadyKnown:
+            txid = None
+        except (NetworkError, BroadcastEchoMismatch) as exc:
+            return ExecOutcome.FAILED, _why(
+                "unlisted_claim_refused",
+                f"the last refused claim was re-sent with no new fee input and not accepted: {exc}"
+                + _NOT_SHOWN_UNSPENT,
+            )
+        self._unlisted_refused.pop(outpoint, None)
+        if isinstance(txid, SecondOpinionTxid):
+            self._held[outpoint] = (txid.raw, self._resend_ticks)
+        elif self._seen is not None:
+            await _maybe_await(self._seen.mark_seen, f"claim:{outpoint}".encode())
+        logger.warning(
+            "autonomous claim swap %s: the re-sent claim was accepted (%s)", swap_id, txid or "already known"
+        )
+        return ExecOutcome.BROADCAST, _why("broadcast", f"covenant claim re-sent and accepted, txid {txid}")
 
     async def _resend_prior(self, swap_id: str, outpoint: str, prior: tuple[bytes, int] | None, leg: Any) -> str:
         """Re-send the held claim *prior* when the pool could not fund its rebuild, and say so for the
@@ -1129,5 +1189,5 @@ def _is_missing_utxo(exc: Exception) -> bool:
     """True ONLY if a NetworkError signals an ABSENT covenant UTXO (the SPK has no live UTXO = spent/
     settled or not-yet-funded), vs a transient read fault OR a fail-closed anomaly (a value mismatch, which
     must NOT read as benign settlement; several matches are selected, never raised). Matches the exact 'no
-    UTXO found' message radiant_leg raises at find_covenant_utxo (radiant_leg.py:710), not the mismatch."""
+    UTXO found' message radiant_leg raises at find_covenant_utxo (radiant_leg.py:716), not the mismatch."""
     return "no utxo found" in str(exc).lower()

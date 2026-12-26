@@ -4,10 +4,11 @@ A covenant scriptPubKey is a pure function of a swap's PUBLIC terms, so anyone c
 scan of that script can return several outputs. Both readers order candidates by
 :func:`earliest_confirmed_key`:
 
-* the automated leg (:meth:`pyrxd.gravity.radiant_leg.RadiantChainIO.find_covenant_utxo`) sees only
-  LIVE outputs of the agreed value (and selects the pinned outpoint once the record has one). Any
-  live output it can select is spendable under the same covenant terms, so selecting it never
-  moves value the terms do not describe;
+* the automated leg (:meth:`pyrxd.gravity.radiant_leg.RadiantChainIO.find_covenant_utxo`) selects
+  among listed (live) outputs of the agreed value (and selects the pinned outpoint once the record
+  has one; when the listing fails it reads that outpoint, which may be spent). Any live output it
+  can select is spendable under the same covenant terms, so selecting it never moves value the
+  terms do not describe;
 * the read-only CLI (``pyrxd swap status`` / ``build-claim`` / ``build-refund``, through
   :func:`pyrxd.cli.swap_recovery.locate_covenant_funding`) also sees SPENT outputs, because it
   states whether the swap's covenant is live. Where the earliest candidate is spent and a later one
@@ -87,6 +88,9 @@ async def read_output_from_transaction(
 
     A client without the reads, or a read that fails, raises ``listing_error``. A TLS pin mismatch
     is raised as it is. ``what`` names the output in a refusal.
+
+    ``depth`` as :func:`confirmation_depth` reads the verbose transaction reply, which carries the
+    whole transaction: a reply over the client's size limit fails this read too.
     """
     read_raw = getattr(client, "get_transaction", None)
     read_tip = getattr(client, "get_tip_height", None)

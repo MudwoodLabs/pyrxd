@@ -126,12 +126,6 @@ _OVERSIZED_RESPONSE: str = "ElectrumX response exceeds maximum allowed size"
 _CLOSE_MESSAGE_TOO_BIG: int = 1009
 
 
-def _websocket_max_size() -> int:
-    """The message limit given to the websocket library. It is above :data:`_MAX_RESPONSE_BYTES`
-    so that the reader's own check is what refuses a reply just over that limit."""
-    return 2 * _MAX_RESPONSE_BYTES
-
-
 def _refused_as_too_big(exc: ConnectionClosed) -> bool:
     """Whether this side closed the connection because a message was over the library's limit."""
     sent = exc.sent
@@ -542,8 +536,6 @@ class ElectrumXClient:
         # rather than the one matching A's request id.
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._reader_task: asyncio.Task[None] | None = None
-        # Closes of dropped sockets still running; held so the tasks are not garbage-collected.
-        self._closing: set[asyncio.Task[None]] = set()
 
         # Validate all URLs at construction time (fast-fail).
         for url in self._urls:
@@ -1067,7 +1059,7 @@ class ElectrumXClient:
 
         async def _try(url: str) -> Any:
             try:
-                ws = await websockets.connect(url, max_size=_websocket_max_size())
+                ws = await websockets.connect(url, max_size=_MAX_RESPONSE_BYTES)
             except Exception as exc:
                 # A library error can quote the WHOLE URL, credential and all (websockets' InvalidURI
                 # does, for a key-as-username URL), and a chained cause is printed in full by
@@ -1147,20 +1139,6 @@ class ElectrumXClient:
             raise pin_exc
         raise TransportError("Failed to connect to any ElectrumX server") from last_exc
 
-    def _close_in_background(self, ws: Any) -> None:
-        """Close a socket the reader is giving up, without holding the reader task open: the next
-        call starts a new reader only once this one is done."""
-
-        async def _close() -> None:
-            try:
-                await ws.close()
-            except (WebSocketException, OSError):
-                logger.debug("Error closing ElectrumX WebSocket (ignored)")
-
-        task = asyncio.create_task(_close())
-        self._closing.add(task)
-        task.add_done_callback(self._closing.discard)
-
     def _fail_all_pending(self, exc: Exception) -> None:
         """Resolve every in-flight future with *exc*; clear the pending map."""
         for fut in list(self._pending.values()):
@@ -1186,17 +1164,15 @@ class ElectrumXClient:
                 if self._ws is None:
                     return
                 raw = await self._ws.recv()
-                # Validate response size, in bytes, before parsing.
+                # The websocket library refuses a reply over ``max_size`` before it gets here (see
+                # the ``ConnectionClosed`` handling below). This check, in bytes, covers a socket
+                # that does not enforce that limit.
                 if isinstance(raw, (bytes, bytearray)):
                     size = len(raw)
                 else:
                     size = len(raw.encode("utf-8", errors="surrogatepass"))
                 if size > _MAX_RESPONSE_BYTES:
-                    # Oversized message — the server is misbehaving;
-                    # disconnect and fail all pending so callers retry
-                    # against a fresh connection (or another server).
                     self._fail_all_pending(NetworkError(_OVERSIZED_RESPONSE))
-                    self._close_in_background(self._ws)
                     return
                 raw_str = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
 

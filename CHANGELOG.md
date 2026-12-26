@@ -33,7 +33,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bytes, and refuses a larger reply with "exceeds maximum allowed size". When the listing for a
   covenant cannot be read and its outpoint is already recorded, `find_covenant_utxo` reads the
   recorded transaction instead and checks its hash, script and value. That read does not show the
-  output is unspent; a node refuses a second spend.
+  output is unspent; a node refuses a second spend. It reads the verbose transaction reply for the
+  confirmation count, so a transaction whose reply is over the limit still cannot be read this way.
+- **A covenant whose listing fails cannot use up the claim executor's fee pool.** After two claims in
+  a row refused by the node for such a covenant, the watchtower re-sends the last refused bytes
+  instead of taking another fee input, until a listing answers. The page says the covenant was not
+  shown unspent and may already be spent. The count is in memory, so a restart allows two more.
+- **A covenant claim sent but not confirmed can be re-sent when the covenant cannot be read**, with
+  the same bytes, while the process holds them. An unread covenant is no longer reported as "no
+  longer reads unspent"; for a recorded refund the error names `swap build-refund
+  --covenant-outpoint`.
+- **The two-host swap scripts read the covenant by its recorded outpoint** in the claim and refund
+  phases, and accept `--covenant-outpoint` where their record lacks it.
 - **`swap build-claim` and `build-refund` work from named outputs when a listing cannot be read.**
   If the covenant's listing fails and its outpoint is named (`--covenant-outpoint`) or recorded, or
   the fee address's listing fails and `--fee-utxo` is given, that output is read from its

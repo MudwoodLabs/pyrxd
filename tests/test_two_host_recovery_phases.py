@@ -510,7 +510,7 @@ def _wire_rxd_height(mod, monkeypatch, *, tip: int, locked_at: int):
     async def _height(args):
         return tip
 
-    async def _anchor(rxd_leg, *, covenant_spk, expected_photons, explicit, now_rxd_height):
+    async def _anchor(rxd_leg, *, covenant_spk, expected_photons, explicit, now_rxd_height, pin_outpoint=None):
         return locked_at
 
     monkeypatch.setattr(mod, "_rxd_height", _height)

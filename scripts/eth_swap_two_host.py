@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import hashlib
 import json
 import os
@@ -669,6 +670,13 @@ async def taker_phase_fund(args: argparse.Namespace) -> None:
         await rpc.close()
 
 
+def _with_covenant_outpoint(args, record: SwapRecord) -> SwapRecord:
+    """*record* with ``--covenant-outpoint``, when given. The merge with this host's persisted record
+    refuses one that disagrees with the outpoint recorded there."""
+    given = getattr(args, "covenant_outpoint", "")
+    return dataclasses.replace(record, radiant_covenant_outpoint=given) if given else record
+
+
 async def taker_phase_claim(args: argparse.Namespace) -> None:
     """TAKER step 3: the maker has claimed ETH on-chain (revealing p). Scrape p FROM THE CHAIN (via
     the maker's claim tx hash, exchanged in maker_claim.json — the hash is public; p is read off the
@@ -707,6 +715,7 @@ async def taker_phase_claim(args: argparse.Namespace) -> None:
     # first-class taker_observed_reveal, which VERIFIES the maker's on-chain reveal before advancing.
     loc = EthHtlcLocator.from_dict(_read_public(io_dir, "taker_funding.json")["eth_locator"])
     record = SwapRecord(state=SwapState.BOTH_LOCKED, terms=terms).with_counter_lock(loc)
+    record = _with_covenant_outpoint(args, record)
     coord = _coordinator(
         args, terms=terms, eth_leg=eth_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="claim"
     )
@@ -746,6 +755,7 @@ async def taker_phase_claim(args: argparse.Namespace) -> None:
             expected_photons=terms.radiant_amount,
             explicit=args.asset_locked_at_height,
             now_rxd_height=await _rxd_height(args),
+            pin_outpoint=coord.record.radiant_covenant_outpoint,
         )
         deadline = time.monotonic() + args.resume_deadline_s
         print(
@@ -1568,18 +1578,20 @@ async def maker_phase_refund(args: argparse.Namespace) -> None:
 
     try:
         now_rxd = await _rxd_height(args)
+        record = (
+            SwapRecord(state=SwapState.NEGOTIATED, terms=terms).with_counter_lock(loc).with_state(SwapState.BOTH_LOCKED)
+        )
+        record = _with_covenant_outpoint(args, record)
+        coord = _coordinator(
+            args, terms=terms, eth_leg=eth_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="refund"
+        )
         asset_locked_at = await resolve_asset_locked_at_height(
             rxd_leg,
             covenant_spk=cov.funded_spk,
             expected_photons=terms.radiant_amount,
             explicit=args.asset_locked_at_height,
             now_rxd_height=now_rxd,
-        )
-        record = (
-            SwapRecord(state=SwapState.NEGOTIATED, terms=terms).with_counter_lock(loc).with_state(SwapState.BOTH_LOCKED)
-        )
-        coord = _coordinator(
-            args, terms=terms, eth_leg=eth_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="refund"
+            pin_outpoint=coord.record.radiant_covenant_outpoint,
         )
         if maker_has_claimed:
             print(
@@ -1754,8 +1766,6 @@ def _maker_view(loc: EthHtlcLocator) -> EthHtlcLocator:
     claim from the scan. The maker's own verification cannot know the deploy either
     (``EthLeg.expected_locator``), so the maker's record carries ``UNKNOWN_DEPLOY_TX_HASH``, which a
     log scan refuses (the transaction does not exist) rather than trusts."""
-    import dataclasses
-
     return dataclasses.replace(loc, deploy_tx_hash=UNKNOWN_DEPLOY_TX_HASH)
 
 
@@ -1992,6 +2002,11 @@ def _args() -> argparse.Namespace:
         type=int,
         default=0,
         help="RXD height the covenant was funded at (the reorg gate's anchor). OMIT IT (0) and it is read off the chain from the covenant's own funding output — that is the honest value and the intended default. A pinned value is a rehearsal override; 0 no longer means 'height zero', which made the gate read SQUEEZED at any realistic tip.",
+    )
+    ap.add_argument(
+        "--covenant-outpoint",
+        default="",
+        help="(claim, refund) the covenant's funding outpoint TXID:VOUT, if this host's record lacks it",
     )
     # the operator's OWN regtest fee UTXO (party-local; WIF never serialised into an exchange file)
     ap.add_argument("--fee-txid", default="")
