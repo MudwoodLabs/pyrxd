@@ -1139,8 +1139,7 @@ def verify_with_fetched(
 #: Said beside every CONTRADICTED outcome, on every surface: an honest mark served by a confused or
 #: lying server gets one too.
 NOTHING_AGAINST_THE_MARK = (
-    "this says nothing against the mark itself, only that the server's own proof does not support "
-    "the height it reported"
+    "this says nothing against the mark itself, only that the proof served does not support the height reported"
 )
 
 

@@ -61,6 +61,7 @@ __all__ = [
     "ServerInconsistencyError",
     "SpvVerificationError",
     "TlsPinMismatchError",
+    "TransportError",
     "UnrecognizedDaaBytecodeError",
     "UnsupportedScriptError",
     "ValidationError",
@@ -579,6 +580,28 @@ class PreRevealExpired(PreRevealAbort):
 
 class NetworkError(RxdSdkError):
     """Raised for transport / RPC / network failures."""
+
+
+class TransportError(NetworkError):
+    """No usable reply to this request was received: the connection could not be made, or was lost,
+    or the wait for the reply timed out.
+
+    That is not proof the server sent nothing. A timeout or a lost connection may follow a reply or
+    a refusal pyrxd could not use (not JSON, no matching integer id, a frame or a handshake status
+    the websocket layer rejects). An error reply matched to the request is raised as something
+    else. A caller pinned to one URL may ask another URL of the same source on this error. A
+    subclass of :class:`NetworkError`, so every existing ``except NetworkError`` handler still
+    catches it.
+    """
+
+
+def is_transport_failure(exc: BaseException) -> bool:
+    """Is *exc* a :class:`TransportError`, or a plain :class:`NetworkError` raised from one?
+
+    The second shape is how a failover client pinned to one URL reports its one member's error
+    ("failed on all 1 endpoint(s)"). Any other subclass of :class:`NetworkError` is False.
+    """
+    return isinstance(exc, TransportError) or (type(exc) is NetworkError and isinstance(exc.__cause__, TransportError))
 
 
 class BroadcastEchoMismatch(RxdSdkError):
