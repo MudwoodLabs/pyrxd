@@ -64,7 +64,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   record of a different swap is parsed for its hashlock and otherwise left alone: never written or
   moved. The first write moves this swap's record in four steps, after each of which it reads back as
   the same record: the old bytes are copied to the new name (created exclusively, so two first writers
-  cannot put old bytes over a newer record), its abandon note is copied beside it, the old bytes are
+  cannot put old bytes over a newer record), its abandon note is copied beside it (where the
+  filesystem has hard links), the old bytes are
   kept as `<--keys-out>.swaprec.json.migrated-<H>` (`-2`, `-3` and so on if that name is taken), and
   the old file is replaced by a marker, a JSON list naming the new file. A record written to the old
   file before that replacement re-reads it refuses the move; one written in the moment between the
@@ -79,7 +80,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   marker says it is), every phase that reads the record refuses and sends nothing, as 0.30 did. A
   maker's swap counts as not finished even once it has claimed, or refunded through `--phase refund`
   (its record ends at `secret_revealed` or `asset_refunded_taker_acts`), so give each two-host swap its
-  own `--local-out`; the maker's `--phase envelope` makes the same check before it publishes.
+  own `--local-out`; the maker's `--phase envelope` makes the same check before it publishes. A swap's
+  first record write at `negotiated` repeats the check and writes as one step, under a lock on the
+  records' directory (`.pyrxd-swap-records.lock`, never deleted), so two funds started together cannot
+  both pass. It waits up to 10 s for the lock, then refuses with nothing sent; a filesystem without
+  file locks is refused too.
+
+  **One hashlock is not funded from two names in one directory.** `--phase fund`, and the first record
+  write of any role but the maker's, refuse when the directory holds a record of the same `H` under
+  another `--local-out` name, in any state (a maker's record passes: a one-host dry run keeps both
+  roles' files together). So after copying `--local-out` to a new name in the same directory for a
+  second swap, that swap cannot be funded again from the old name while the new name's record is
+  there. A copy in another directory or on another host is not seen.
 
   **pyrxd 0.30 and earlier read only the old path.** Where the old path holds the marker, the record
   sinks of pyrxd 0.24 to 0.30 refuse to load it or write over it ("is a list, not an object") rather
@@ -95,7 +107,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   this version recorded. If the old path holds another swap's record, a swap from that `--keys-out`
   cannot be taken back to 0.30 by copying files; finish it on this version. An abandon note written
   after such a rollback is carried back by the next write only if no note already exists beside the
-  `<H>` record.
+  `<H>` record and the filesystem has hard links.
 
   An old-path file that cannot be read, or whose hashlock is not 32 bytes of hex, refuses every read
   and write of every swap run from that `--keys-out` until it is inspected, because whose record it is
@@ -103,8 +115,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `O_EXCL`: a write that fails before its whole payload is in removes its file, but a crash mid-copy
   can leave it torn, and a reader during the write finds it empty or partial and refuses it (a second
   read then succeeds). A torn record copy or marker is refused by every read until it is inspected (a
-  torn marker blocks every swap from that `--keys-out`); a torn abandon note or kept copy is not
-  detected. A watchtower whose `--records-dir` is the runner's own directory keys a swap by its file
+  torn marker blocks every swap from that `--keys-out`); a torn kept copy is not detected. The abandon
+  note is not copied there at all: it stays beside the old path, with a warning that names it.
+  A watchtower whose `--records-dir` is the runner's own directory keys a swap by its file
   name, so it sees a moved swap under a new id (and no longer finds that swap's `.refund.json` and
   `.claim.json` sidecars under the old id), and it pages for the marker as an unreadable record; the
   documented layout (a separate records directory) is not affected. The fund lock (`FileFundLock`) is
