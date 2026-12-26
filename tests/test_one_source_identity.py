@@ -1046,32 +1046,47 @@ async def _plant_walker(a: str, b: str, _mp, operators=None) -> int:
 async def _plant_fee_pool_vouching(a: str, b: str, mp) -> int:
     """Two servers list one fee output: how many operators the REAL pool loader counts behind it."""
     from pyrxd.gravity.watch import claim_fee_pool
+    from pyrxd.hash import hash256
     from pyrxd.keys import PrivateKey
     from pyrxd.network.electrumx import UtxoRecord
+    from pyrxd.script.script import Script
+    from pyrxd.transaction.transaction import Transaction
+    from pyrxd.transaction.transaction_input import TransactionInput
+    from pyrxd.transaction.transaction_output import TransactionOutput
+
+    key = PrivateKey(os.urandom(32))
+    spk = b"\x76\xa9\x14" + key.public_key().hash160() + b"\x88\xac"
+    raw = Transaction(
+        tx_inputs=[
+            TransactionInput(source_txid=os.urandom(32).hex(), source_output_index=0, unlocking_script=Script(b""))
+        ],
+        tx_outputs=[TransactionOutput(Script(spk), 5_000_000)],
+    ).serialize()
+    txid = hash256(raw)[::-1].hex()
 
     class _Lister:
         def __init__(self, url: str) -> None:
             self.source_key = source_key(url)
 
         async def get_utxos(self, _script_hash):
-            return [UtxoRecord(tx_hash="ab" * 32, tx_pos=0, value=5_000_000, height=1)]
+            return [UtxoRecord(tx_hash=txid, tx_pos=0, value=5_000_000, height=1)]
 
         async def get_transaction(self, _txid):
-            raise NetworkError("not served")
+            return raw
 
     counted: list[int] = []
     real = claim_fee_pool._confirmed_by_quorum
 
     def spy(listings, quorum):
-        counted.append(sum(("ab" * 32, 0) in (listed or ()) for listed in listings))
+        counted.append(sum((txid, 0) in (listed or ()) for listed in listings))
         return real(listings, quorum)
 
     mp.setattr(claim_fee_pool, "_confirmed_by_quorum", spy)
     try:
         await claim_fee_pool.load_claim_fee_pool(
-            wif=PrivateKey(os.urandom(32)).wif(),
+            wif=key.wif(),
             clients=[_Lister(a), _Lister(b)],
-            outpoints=["ab" * 32 + ":0"],
+            outpoints=[f"{txid}:0"],
             total_cap_photons=10_000_000,
             max_input_photons=10_000_000,
         )
@@ -1079,9 +1094,6 @@ async def _plant_fee_pool_vouching(a: str, b: str, mp) -> int:
         if "same source" in str(exc):
             return 1
         raise
-    except NetworkError as exc:
-        if "no named output could be read" not in str(exc):
-            raise
     (count,) = counted
     return count
 

@@ -788,3 +788,18 @@ async def test_a_long_listing_does_not_disturb_the_transaction_reads(operators: 
                 await client.close()
     assert [i.txid for i in _drain(source)] == list(named)
     assert listed == operators
+
+
+@pytest.mark.parametrize("served", [False, True], ids=["nothing-served", "nothing-usable"])
+async def test_no_listing_is_asked_for_without_a_usable_output(served: bool) -> None:
+    ops, key = _ops(), _key()
+    txid, raw = _funding(_spk(key), 1)
+    for op in ops:
+        if served:
+            op.txs[txid] = raw
+    with pytest.raises(ValidationError if served else NetworkError):
+        await load_claim_fee_pool(
+            wif=_wif(key), clients=ops, outpoints=[f"{txid}:0"], total_cap_photons=_CAP, max_input_photons=_MAX
+        )
+    assert [op.fetched for op in ops] == [[txid]] * 3
+    assert [op.asked for op in ops] == [[], [], []]

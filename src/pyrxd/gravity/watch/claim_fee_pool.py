@@ -6,7 +6,7 @@ it, within a size band.
 
 The fee wallet's UTXO listing only orders the pool: an output that two operators list confirmed (with
 one client, its own listing) is dispensed before the others. It neither adds nor removes an input, and
-it is asked for only once the transactions are read.
+it is asked for only once the transactions are read and one of the named outputs is usable.
 """
 
 from __future__ import annotations
@@ -248,13 +248,6 @@ async def load_claim_fee_pool(
     txids = dict.fromkeys(txid for txid, _ in named)  # each transaction is read once
     reads = {txid: asyncio.ensure_future(_from_served(clients, txid, spk)) for txid in txids}
     await _finish(list(reads.values()))
-    # Only now: a client's requests share one connection, and a listing too large for it closes it.
-    listings = [asyncio.ensure_future(_listed_confirmed(c, script_hash, frozenset(named))) for c in clients]
-    await _finish(listings)
-    for client, task in zip(clients, listings):
-        if task.cancelled():
-            logger.warning("claim fee pool: operator %s did not list UTXOs in time", client.source_key)
-    first = _confirmed_by_quorum([None if t.cancelled() else t.result() for t in listings], min(2, len(clients)))
 
     late = (f"no operator served the raw transaction within {_LOAD_TIMEOUT_S:g} s", False)
     answers = {txid: late if task.cancelled() else task.result() for txid, task in reads.items()}
@@ -305,6 +298,14 @@ async def load_claim_fee_pool(
             f"the smallest usable claim fee input is {smallest} photons, above "
             f"total_cap_photons={total_cap_photons}; raise the cap or name a smaller output"
         )
+    # Only now, with something to order: a client's requests share one connection, and a listing too
+    # large for it closes it, also when that listing arrives after this load gave up on it.
+    listings = [asyncio.ensure_future(_listed_confirmed(c, script_hash, frozenset(named))) for c in clients]
+    await _finish(listings)
+    for client, task in zip(clients, listings):
+        if task.cancelled():
+            logger.warning("claim fee pool: operator %s did not list UTXOs in time", client.source_key)
+    first = _confirmed_by_quorum([None if t.cancelled() else t.result() for t in listings], min(2, len(clients)))
     ranked = sorted(usable, key=lambda item: ((item[1], item[2]) not in first, item))
     unlisted = sum((txid, vout) not in first for _, txid, vout in usable)
     if unlisted:

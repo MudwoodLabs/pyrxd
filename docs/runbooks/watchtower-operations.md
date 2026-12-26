@@ -268,9 +268,10 @@ The wallet's UTXO listing only orders the named outputs: those that two operator
 are used first, the others after them with a warning that they may be spent or unconfirmed, smallest
 first in each group. The check of the creating transaction does not show that an output is still
 unspent. **At the next restart, remove outputs the tower has spent from the command line.** A spent
-one that gets used costs one refused claim attempt and its value against the cap in that run. With two
-operators, one that is down or hides an output while the tower arms can put spent outputs first, so
-**let the cap cover every named output that may already be spent, plus one good one.**
+one that gets used costs one refused claim attempt and its value against the cap in that run. When
+fewer than two operators list the good outputs while the tower arms (one is down or hides them, or the
+wallet's listing is too long to read), spent outputs can come first, so **let the cap cover every named
+output that may already be spent, plus one good one.**
 
 After a claim is mined the record still reads as open, so the tower keeps paging that the covenant is
 spent. An ACK holds that page for at most the safety window (`--safety-window-blocks` times
