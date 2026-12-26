@@ -34,6 +34,8 @@ RXD_CLAIM_TX_BYTES = 267
 #: At most this many outputs have their transaction fetched for one pool.
 MAX_FETCHED_CANDIDATES = 64
 _FETCH_CONCURRENCY = 8
+#: How long the outputs only one operator lists have to be proven. What is proven by then is kept.
+_FALLBACK_TIMEOUT_S = 10.0
 #: At most this many skipped outputs are named in one message.
 _NAMED_SKIPS = 5
 
@@ -117,6 +119,43 @@ def _dispense_order(ranked: list[tuple[int, str, int]], cap: int) -> list[tuple[
     return fits + sorted(rest)
 
 
+def _fallback_order(
+    agreed: list[tuple[int, str, int]], single: list[list[tuple[int, str, int]]], cap: int
+) -> list[tuple[int, str, int]]:
+    """The inputs in the order to hand to :func:`_dispense_order`.
+
+    *agreed* (listed by two or more operators) first, smallest first. The cap they leave is split equally between the operators
+    that have inputs in *single*; the inputs within an operator's share follow, one from each operator
+    in turn, and the inputs beyond a share come last, smallest first.
+    """
+    charged = 0
+    for value, _, _ in sorted(agreed):
+        if charged + value <= cap:
+            charged += value
+    owners = [sorted(own) for own in single if own]
+    share = (cap - charged) // len(owners) if owners else 0
+    within: list[list[tuple[int, str, int]]] = []
+    beyond: list[tuple[int, str, int]] = []
+    for own in owners:
+        used = count = 0
+        while count < len(own) and used + own[count][0] <= share:
+            used += own[count][0]
+            count += 1
+        within.append(own[:count])
+        beyond += own[count:]
+    blocked = [own[0][0] for own in owners if own[0][0] > share]
+    if blocked:
+        logger.warning(
+            "claim fee pool: an operator's share of the cap is %d photons, below its smallest fallback input "
+            "(%d photons), so none of its inputs gets a turn before the others. Raise the cap so that it "
+            "holds at least one input per operator.",
+            share,
+            max(blocked),
+        )
+    turns = zip_longest(*within)
+    return sorted(agreed) + [item for turn in turns for item in turn if item is not None] + sorted(beyond)
+
+
 async def load_claim_fee_pool(
     *,
     wif: str,
@@ -134,18 +173,24 @@ async def load_claim_fee_pool(
     Outputs that no listing puts between ``min_input_photons`` and ``max_input_photons``, or that
     none lists confirmed, are left out before anything is fetched, with one warning for all of them.
     At most :data:`MAX_FETCHED_CANDIDATES` outputs are fetched: those two or more operators list
-    confirmed first, then one from each operator in turn. The default minimum is the relay floor of a native RXD claim; an FT or NFT claim is larger.
+    confirmed first, then one from each operator in turn. The default minimum is the relay floor of a
+    native RXD claim; an FT or NFT claim is larger.
+
+    The outputs two or more operators list are proven first. The others are then proven for at most
+    :data:`_FALLBACK_TIMEOUT_S`, each operator's apart from the rest, and those proven by then are used.
 
     Outputs that two or more operators list confirmed are dispensed first, smallest first. With two
-    or more clients, outputs that only ONE lists confirmed follow as a fallback, one from each
-    operator in turn (client order, smallest first within an operator), and one WARNING says how
-    many there are. An input that would not fit under the cap at its turn is moved to the end.
+    or more clients, outputs that only ONE lists confirmed follow as a fallback, and one WARNING says
+    how many there are. The cap the corroborated inputs leave is split equally between the operators
+    that have a fallback input (an operator that is down has none). Within its share, each operator
+    gives one input in turn (client order, smallest first). Inputs beyond a share come after all of
+    those, smallest first. An input that would not fit under the cap at its turn is moved to the end.
 
     One operator can still list outputs that do not exist or are already spent: the raw transaction
     does not show that an output was mined or is unspent. Each one dispensed costs a refused claim
-    and its value against the cap. While another operator still has fallback outputs to give, at
-    most every other fallback input comes from the one operator; after that, all of them can. Since
-    it chooses the values, up to ``max_input_photons`` each, it can use more than half of the cap.
+    and its value against the cap. An operator whose share is smaller than one of its inputs gets no
+    turn for it before the others, so another operator's inputs can use up the cap first: let the cap
+    hold at least one input per operator. A WARNING says when a share is too small.
 
     Raises:
         NetworkError: when no operator answered the listing.
@@ -251,13 +296,30 @@ async def load_claim_fee_pool(
             MAX_FETCHED_CANDIDATES,
         )
 
-    gate = asyncio.Semaphore(_FETCH_CONCURRENCY)
-
-    async def prove(txid: str, vout: int) -> tuple[int | None, str]:
+    async def prove(gate: asyncio.Semaphore, txid: str, vout: int) -> tuple[int | None, str]:
         async with gate:
             return await _proven_output(clients, txid, vout, spk)
 
-    proofs = await asyncio.gather(*(prove(txid, vout) for _, txid, vout in candidates))
+    first = [c for c in candidates if len(confirmed_by[c[1:]]) >= quorum]
+    later = [c for c in candidates if len(confirmed_by[c[1:]]) < quorum]
+    gate = asyncio.Semaphore(_FETCH_CONCURRENCY)
+    proofs = await asyncio.gather(*(prove(gate, txid, vout) for _, txid, vout in first))
+    if later:
+        # A gate for each operator, so one that never serves its outputs holds up no other's.
+        listed_by = {confirmed_by[c[1:]][0] for c in later}
+        width = max(1, _FETCH_CONCURRENCY // len(listed_by))
+        gates = {operator: asyncio.Semaphore(width) for operator in listed_by}
+        tasks = [
+            asyncio.ensure_future(prove(gates[confirmed_by[(txid, vout)][0]], txid, vout)) for _, txid, vout in later
+        ]
+        try:
+            done, _ = await asyncio.wait(tasks, timeout=_FALLBACK_TIMEOUT_S)
+        finally:
+            for task in tasks:
+                task.cancel()
+        unproven = (None, f"not proven within {_FALLBACK_TIMEOUT_S:g} s")
+        proofs += [task.result() if task in done else unproven for task in tasks]
+    candidates = first + later
     for (_, txid, vout), (value, why) in zip(candidates, proofs, strict=True):
         listers = confirmed_by[(txid, vout)]
         if value is None:
@@ -286,13 +348,12 @@ async def load_claim_fee_pool(
             balance,
             total_cap_photons,
         )
-    turns = zip_longest(*(sorted(own) for own in single))
-    fallback = [item for turn in turns for item in turn if item is not None]
-    usable = sorted(corroborated) + fallback
+    fallback = sum(len(own) for own in single)
+    usable = _fallback_order(corroborated, single, total_cap_photons)
     if fallback:
         logger.warning(
             "claim fee pool: %d input(s) are listed confirmed by only one operator; they are dispensed as a fallback",
-            len(fallback),
+            fallback,
         )
     if not usable:
         raise ValidationError(

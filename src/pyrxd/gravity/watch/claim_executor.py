@@ -722,14 +722,16 @@ class ClaimExecutor:
         except FeePoolExhaustedError as exc:
             # The capped, dispense-once pool has nothing left under its cap (#936): every earlier
             # refusal spent an input, by design. Nothing was built or broadcast. Not marked seen, like
-            # every other refusal, so a funded pool claims on the next tick. FAILED, as it was when this
+            # every other refusal, so a fee source that can fund an input again is used on the next tick
+            # (a CappedFeeWalletSource never can: it takes a new source). FAILED, as it was when this
             # escaped to the reconciler, so the heartbeat goes to ERROR, and its own kind, so an ACK of
             # an earlier consensus refusal does not hide it (Mythos combo 2.1). The page names the
             # pool's state so the operator knows the fix is to fund it before the maker's refund opens.
             pool = _fee_pool_state(getattr(leg, "fee_source", None))
             logger.error(
                 "autonomous claim swap %s: the fee pool is EXHAUSTED (%s; %s) — nothing broadcast; operator "
-                "must fund the fee pool, or claim by hand, before the maker's CSV refund opens",
+                "must give the tower a funded fee source (pyrxd-watchtower: refill the fee wallet or raise "
+                "the cap, then restart), or claim by hand, before the maker's CSV refund opens",
                 swap_id,
                 exc,
                 pool,

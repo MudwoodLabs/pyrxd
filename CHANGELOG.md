@@ -12,7 +12,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hot fee key.** Plain RXD only; FT, NFT and ETH swaps still page. It needs
   `--acknowledge-unaudited-swap-stack`, a dedicated fee wallet (`--claim-fee-wif-file`) and a cap
   (`--claim-fee-cap-photons`), and on mainnet and testnet `--claim-max-photons`, `--measured` with a
-  reorg cost and two ElectrumX operators. `pyrxd-claim-context` writes the per-swap context it reads.
+  reorg cost, ElectrumX and Esplora servers of two operators each, and no `ws://` ElectrumX URL
+  except one on the same machine. `pyrxd-claim-context` writes the per-swap context it reads.
   The swap stack has had no external audit, and this path has not been shown to work on mainnet. See
   `docs/runbooks/watchtower-operations.md`, "Arming the autonomous claim".
 - `RadiantChainIO.with_second_opinion`, `make_radiant_claim_leg` and `sidecar_leg_resolver` take

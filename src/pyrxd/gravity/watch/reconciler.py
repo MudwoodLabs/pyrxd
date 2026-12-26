@@ -209,7 +209,7 @@ def _page_text(reason: str) -> str:
     return out
 
 
-def _claim_outcome_note(outcome: ExecOutcome | None, reason: str | None) -> str:
+def _claim_outcome_note(outcome: ExecOutcome | None, reason: str | None, kind: str | None = None) -> str:
     """What this tick's executor did with an armed claim page, and why, appended to the page (#935).
     ``None`` means no executor acted (the alert-only default).
 
@@ -219,6 +219,13 @@ def _claim_outcome_note(outcome: ExecOutcome | None, reason: str | None) -> str:
     detail = f" (tower's report, may quote a server: {_page_text(reason)})" if reason else ""
     if outcome is ExecOutcome.BROADCAST:
         return f" This tick the tower broadcast the covenant claim{detail}; check that it confirms before the deadline."
+    if outcome is ExecOutcome.FAILED and kind == "fee_pool_exhausted":
+        return (
+            f" This tick the tower's covenant claim FAILED{detail}. No new claim can be built until the fee source "
+            "can fund an input. pyrxd-watchtower reads its fee wallet once: refill it or raise "
+            "--claim-fee-cap-photons, then restart the tower (a fee source you wired yourself: whatever funds "
+            "it). Claim the asset yourself if it has not landed well before the deadline."
+        )
     if outcome is ExecOutcome.FAILED:
         return (
             f" This tick the tower's covenant claim FAILED{detail}; it tries again next tick. Claim the asset "
@@ -512,7 +519,11 @@ class Reconciler:
                     decision = dataclasses.replace(
                         decision,
                         reason=decision.reason
-                        + _claim_outcome_note(executed, exec_reason.text if exec_reason else None),
+                        + _claim_outcome_note(
+                            executed,
+                            exec_reason.text if exec_reason else None,
+                            exec_reason.kind if exec_reason else None,
+                        ),
                         # The kind is the executor's own word for the reason, never a server's, so an ACK
                         # of one kind of outcome does not hide another (Mythos combo 2.1, 4.3).
                         situation=self._claim_situation(

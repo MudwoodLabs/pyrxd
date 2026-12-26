@@ -93,8 +93,8 @@ from pyrxd.gravity.watch.adapters import MempoolClaimBytesSource
 from pyrxd.gravity.watch.claim_arming import (
     ARM_TIMEOUT_S,
     CLAIM_CLIENT_TIMEOUT_S,
-    CLAIM_TICK_WORST_CASE_S,
     ArmedClaimExecutor,
+    TickBudgetWarning,
     build_claim_executor,
     warn_missing_contexts,
 )
@@ -108,7 +108,7 @@ from pyrxd.keys import PrivateKey
 from pyrxd.network.bitcoin import MempoolSpaceBroadcaster, MultiSourceBtcFundingReader
 from pyrxd.network.electrumx import ElectrumXClient
 from pyrxd.network.redaction import redacted_url
-from pyrxd.network.registry import default_endpoints
+from pyrxd.network.registry import _is_loopback_url, default_endpoints
 from pyrxd.network.source_identity import describe_source, group_by_source
 from pyrxd.security.errors import RxdSdkError, ValidationError
 
@@ -601,6 +601,16 @@ _CLAIM_FLAGS: tuple[str, ...] = (
 _SUPPLIED_CLAIM_ATTR = "_supplied_claim_flags"
 
 
+def _esplora_urls(args: argparse.Namespace) -> list[str]:
+    """The Esplora URLs a run uses, exact repeats dropped and order kept."""
+    esploras = [args.mempool_base_url, *(args.esplora_url or [])]
+    # blockstream.info is a MAINNET endpoint — only auto-add it on mainnet (a signet/testnet run must
+    # point --mempool-base-url at that network's Esplora, e.g. https://mempool.space/signet).
+    if args.network == "bc" and len(esploras) == 1 and "blockstream.info" not in args.mempool_base_url:
+        esploras.append("https://blockstream.info")
+    return list(dict.fromkeys(esploras))
+
+
 def _check_claim_args(args: argparse.Namespace, policy: MarginPolicy) -> str | None:
     """Refuse a bad autonomous-claim configuration before any network I/O; return the fee wallet WIF
     (``None`` when the claim is not armed).
@@ -656,6 +666,13 @@ def _check_claim_args(args: argparse.Namespace, policy: MarginPolicy) -> str | N
                 f"{on} needs ElectrumX servers of two operators: add an --rxd-electrumx-url of another one "
                 "(the node over ssh cannot broadcast, so it does not count)"
             )
+        # With one source the BTC funding quorum is clamped to 1 (see _build_funding_reader).
+        if len(group_by_source(u.strip() for u in _esplora_urls(args))) < 2:
+            raise ValidationError(f"{on} needs Esplora servers of two operators: add an --esplora-url of another one")
+        # --allow-insecure does not lift this: whoever sits on the path of a plaintext connection can
+        # answer as that operator.
+        if any(u.strip().startswith("ws://") and not _is_loopback_url(u.strip()) for u in urls):
+            raise ValidationError(f"{on} refuses a ws:// server that is not on this machine: use wss://")
     wif = read_secret_file(args.claim_fee_wif_file, label="--claim-fee-wif-file").strip()
     try:
         PrivateKey(wif)
@@ -1310,18 +1327,7 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
     # free second source so corroboration is ON out of the box (red-team MEDIUM). Detection is
     # any-of, so a repeated host costs nothing there; the funding QUORUM built from this list counts
     # by source (`MultiSourceBtcFundingReader.from_endpoints` -> `source_key`), not by this dedupe.
-    esploras = [args.mempool_base_url, *(args.esplora_url or [])]
-    # blockstream.info is a MAINNET endpoint — only auto-add it on mainnet (a signet/testnet run must
-    # point --mempool-base-url at that network's Esplora, e.g. https://mempool.space/signet).
-    if args.network == "bc" and len(esploras) == 1 and "blockstream.info" not in args.mempool_base_url:
-        esploras.append("https://blockstream.info")
-    _seen: set[str] = set()
-    _deduped: list[str] = []
-    for url in esploras:
-        if url not in _seen:
-            _seen.add(url)
-            _deduped.append(url)
-    esploras = _deduped
+    esploras = _esplora_urls(args)
 
     # Anti-silent-failure defaults (red-team MEDIUM): without a webhook AND a heartbeat file, paging
     # is log-only and the cross-process dead-man's-switch is DISABLED. Warn loudly at startup.
@@ -1360,6 +1366,7 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
         eth_source = await _build_eth_source(args, stack)
         refunder = _build_executor(args, stack)  # None unless --refund-spk
         claimer: ArmedClaimExecutor | None = None
+        budget_warning: TickBudgetWarning | None = None
         tick_budget = effective_tick_timeout
         if claim_wif is not None:
             arm = functools.partial(
@@ -1378,13 +1385,8 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
                 rxd_depth_corroborator=rxd_source if isinstance(rxd_source, MultiSourceRxdChainSource) else None,
             )
             claimer = ArmedClaimExecutor(arm, arm_timeout_s=min(ARM_TIMEOUT_S, 0.75 * tick_budget))
-            if tick_budget < CLAIM_TICK_WORST_CASE_S:
-                logger.warning(
-                    "tick budget %.0f s is below the %.0f s an armed claim can take with one server hanging; "
-                    "raise --tick-timeout-s",
-                    tick_budget,
-                    CLAIM_TICK_WORST_CASE_S,
-                )
+            budget_warning = TickBudgetWarning(args.records_dir, tick_budget)
+            budget_warning.check()
             await claimer.try_arm(startup=True)
         executor: Executor | None = refunder
         if claimer is not None:
@@ -1442,6 +1444,8 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
 
             def _claim_tick() -> None:
                 claimer.new_tick()
+                if budget_warning is not None:
+                    budget_warning.check()
                 warn_missing_contexts(args.records_dir, args.claim_context_dir or args.records_dir, warned)
 
             tick_hooks.append(_claim_tick)

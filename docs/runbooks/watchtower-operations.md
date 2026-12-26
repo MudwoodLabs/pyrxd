@@ -232,36 +232,61 @@ included. A token swap's `<swap_id>.claim.json` can be written, and
 | `--rxd-difficulty` / `--rxd-reorg-cost-per-block` | A swap is declined when its amount exceeds what the claim burial protects at this reorg cost (safety factor 2). |
 | `--claim-fee-cap-photons` | The fee inputs one run of the process hands out, in total. A restart starts the count again, and it does not limit what a stolen key can spend. |
 | `--claim-fee-max-input-photons` | The largest single output used as a fee input. |
-| `--rxd-network` | The Radiant chain the claim is made on. `--network` is Bitcoin's and does not decide this. Each server must report this chain's genesis block or it is not used. |
+| `--rxd-network` | The Radiant chain the claim is made on. `--network` is Bitcoin's and does not decide this. A server that does not report this chain's genesis block is not used for the claim; the tower's own depth reads still ask it, so remove it. |
 
 On mainnet the tower also requires `--network bc`, `--measured` with a reorg cost, `--quorum` and
-`--rxd-quorum` of 2 or more, and ElectrumX servers of two operators (the node reached over ssh
-cannot broadcast and does not count). Testnet has the same rules except `--network bc`.
+`--rxd-quorum` of 2 or more, ElectrumX servers of two operators (the node reached over ssh
+cannot broadcast and does not count), Esplora servers of two operators, and no `ws://` ElectrumX URL
+except one on this machine (`localhost`, `127.0.0.0/8` or `::1`), even with `--allow-insecure`.
+Testnet has the same rules except `--network bc`.
 `--accept-single-source` and `--auto-refund-on-single-source` relax none of them.
 
 **Startup and failure.** A bad configuration refuses to start, including servers that all report
 another chain. Servers that do not answer, or a fee wallet with nothing usable, do **not** stop the
 tower: it logs `autonomous claim NOT ARMED: <reason>`, keeps paging, and tries again in a tick where
 a claim is due; the claim page carries the reason. Once armed it stays armed for the life of the
-process: the fee pool is read once, so **refilling the wallet needs a restart**.
+process: the fee pool is read once, so **refilling the wallet needs a restart**, and so does raising
+the cap. An exhausted pool's page says so.
+Outputs that confirm after arming are ignored until then, so fund the wallet in **one transaction**
+with several outputs. After a claim is mined the record still reads as open, so the tower keeps paging
+that the covenant is spent until you ACK the page or update the record.
+
+**Fee inputs only one server lists.** Outputs two or more operators list are used first. The cap they
+leave is split equally between the operators that list an output no other does (an operator that is
+down lists none). What is beyond an operator's share is used after everyone's share. An operator's
+share smaller than one real output can still block: the others' outputs can use up the cap first. So
+**let the cap hold at least one input per operator** (two operators and 5,000,000-photon outputs: a
+cap of at least 10,000,000, more when corroborated outputs take part of it). The tower warns when it
+arms if a share is too small.
 
 **What one server can and cannot do.**
 
 - It cannot redirect the asset, and it cannot make the tower claim when no BTC claim of the HTLC
   carries the preimage.
 - With three or more Radiant operators, one that hides, invents, under-reports, refuses, drops or
-  hangs does not stop the claim. **With exactly two (the shipped default), one that gives no answer
+  hangs does not stop the claim (with the fee cap sized as above). **With exactly two (the shipped default), one that gives no answer
   stops it**, because the tower's RXD quorum is two: the swap pages a reconcile error. Add a third
   operator, or your own node with `--rxd-include-node`, to have one to spare.
 - One that over-reports the covenant's depth makes the window read as closing, so the tower pages
   instead of claiming.
-- One that lists spent or invented fee outputs can use up fee inputs and part of the cap.
+- One that lists spent or invented fee outputs can use up fee inputs and part of the cap: up to its
+  share first, and more only after the other operators' shares have had their turn.
 - One lying Esplora of three neither causes nor stops a claim.
 
-**Tick budget.** An armed tower gives each ElectrumX and Esplora request 10 s. The longest claim tick
-measured with fakes and one server hanging on every call was 100 s (a hanging Esplora; a hanging
-ElectrumX server took 80 s), under the default budget of 4 x `--poll-interval-s` = 120 s. Keep the
-budget above 100 s (the tower warns below it). Two servers hanging at once can exceed it.
+**Tick budget.** An armed tower gives each ElectrumX and Esplora request 10 s. Swaps are read one
+after another, and a tick over the budget is cancelled: no heartbeat, and swaps not yet reached get
+no claim and no page. Measured with fakes, one server hanging on every call:
+
+| Active swaps | All due | Only the last due |
+|---|---|---|
+| 1 | 100 s | 100 s |
+| 2 | 200 s | 120 s |
+| 3 | 300 s | 140 s |
+
+The figures are for the first Esplora hanging, the slowest case measured. **Set `--tick-timeout-s` above 100 s for each
+active swap**; the default, 4 x `--poll-interval-s` = 120 s, covers one. The tower counts the record
+files whose swap is not finished, at start and at each tick, and warns when the budget is below that
+figure. Two servers hanging at once, or arming inside a tick, can exceed it.
 
 **With `--refund-spk` as well.** The two act on different swaps and different decisions: the refund
 sends your pre-signed BTC refund, the claim sends the Radiant covenant claim. Each keeps its own

@@ -12,6 +12,7 @@ outpoint. Every other due claim is declined with a reason the page carries.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -19,7 +20,7 @@ from typing import Any
 
 from pyrxd.constants import genesis_hash_for
 from pyrxd.gravity.swap_coordinator import _UNVERIFIABLE_COVENANT_PIN, MarginPolicy
-from pyrxd.gravity.swap_state import RecordRole, SwapRecord
+from pyrxd.gravity.swap_state import RecordRole, SwapRecord, is_terminal
 from pyrxd.gravity.watch.adapters import LEGACY_MARKER_SUFFIX
 from pyrxd.gravity.watch.claim_client import ClaimRxdClient
 from pyrxd.gravity.watch.claim_executor import ClaimExecutor, sidecar_leg_resolver
@@ -35,6 +36,7 @@ __all__ = [
     "CLAIM_TICK_WORST_CASE_S",
     "ArmedClaimExecutor",
     "ChainProvenClient",
+    "TickBudgetWarning",
     "WrongChainError",
     "build_claim_executor",
     "warn_missing_contexts",
@@ -48,10 +50,11 @@ ARM_TIMEOUT_S = 45.0
 CLAIM_CLIENT_TIMEOUT_S = 10.0
 #: How long one chain proof waits for one server.
 _PROOF_TIMEOUT_S = 10.0
-#: An armed claim tick with one server hanging on every call: ten waits of
-#: :data:`CLAIM_CLIENT_TIMEOUT_S`, the longest tick ``tests/test_watchtower_arm_claim.py`` measures
-#: (the first Esplora hanging; a hanging Radiant operator costs less). It does not cover two servers
-#: hanging at once, or an arming attempt made inside the same tick.
+#: An armed claim tick over ONE swap with one server hanging on every call: ten waits of
+#: :data:`CLAIM_CLIENT_TIMEOUT_S`, the longest such tick ``tests/test_watchtower_arm_claim.py``
+#: measures (the first Esplora hanging; a hanging Radiant operator costs less). With two and three
+#: swaps all due it measures that much per swap. It does not cover two servers hanging at once, or an
+#: arming attempt made inside the same tick.
 CLAIM_TICK_WORST_CASE_S = 10 * CLAIM_CLIENT_TIMEOUT_S
 
 
@@ -265,6 +268,50 @@ class ArmedClaimExecutor:
 
 
 _SIDECARS = (".refund.json", ".claim.json", LEGACY_MARKER_SUFFIX)
+
+
+def _active_swaps(records_dir: str | Path) -> int:
+    """The readable record files in *records_dir* whose swap is not in a terminal state."""
+    active = 0
+    for path in Path(records_dir).glob("*.json"):
+        if path.name.endswith(_SIDECARS):
+            continue
+        try:
+            record = SwapRecord.from_dict(json.loads(path.read_text()))
+            active += not is_terminal(record.state)
+        except Exception:
+            logger.debug("tick budget: a record was not counted", exc_info=True)
+    return active
+
+
+class TickBudgetWarning:
+    """Warns when the tick budget is below :data:`CLAIM_TICK_WORST_CASE_S` for each active swap
+    (at least one), once for each change of that number."""
+
+    def __init__(self, records_dir: str | Path, budget_s: float) -> None:
+        self._records_dir = records_dir
+        self._budget_s = budget_s
+        self._counted: int | None = None
+
+    def check(self) -> None:
+        """Count the active swaps again. Never raises."""
+        try:
+            swaps = max(1, _active_swaps(self._records_dir))
+        except Exception:
+            logger.exception("tick budget: could not list the records")
+            return
+        if swaps == self._counted:
+            return
+        self._counted = swaps
+        needed = swaps * CLAIM_TICK_WORST_CASE_S
+        if self._budget_s < needed:
+            logger.warning(
+                "tick budget %.0f s is below the %.0f s an armed claim tick can take with %d active swap(s) "
+                "all due and one server hanging; raise --tick-timeout-s",
+                self._budget_s,
+                needed,
+                swaps,
+            )
 
 
 def warn_missing_contexts(records_dir: str | Path, context_dir: str | Path, warned: set[str]) -> None:

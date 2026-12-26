@@ -78,6 +78,14 @@ class _Op:
         self.genesis = GENESIS_BLOCK_HASHES["mainnet"]
         self.broadcasts: list[bytes] = []
         self.listings = 0
+        self.depth_reads = 0
+        #: What this server lists at the fee wallet, in place of the chain's outputs there.
+        self.fee_view: list[UtxoRecord] | None = None
+        #: Transactions only this server serves, and the txids it never answers for.
+        self.own_raws: dict[str, bytes] = {}
+        self.stalls: set[str] = set()
+        #: Refuse a transaction that spends an output no transaction on the chain made.
+        self.checks_inputs = False
 
     async def _enter(self, timeout: float) -> None:
         if "down" in self.lies:
@@ -110,6 +118,7 @@ class _FakeElectrumX:
 
     async def get_tip_height(self) -> int:
         await self.op._enter(self.timeout)
+        self.op.depth_reads += 1
         return 1 if "low-tip" in self.op.lies else _TIP
 
     async def get_transaction_verbose(self, txid: Any) -> dict:
@@ -132,6 +141,8 @@ class _FakeElectrumX:
         if "hide" in self.op.lies:
             return []
         listed = list(self.op.chain.utxos.get(bytes(script_hash), []))
+        if self.op.fee_view is not None and bytes(script_hash) == self.op.chain.fee_script_hash:
+            listed = list(self.op.fee_view)
         if "invent" in self.op.lies:
             # An earlier output of the same value, at the covenant or at the fee wallet.
             listed += [
@@ -142,6 +153,11 @@ class _FakeElectrumX:
 
     async def get_transaction(self, txid: Any) -> bytes:
         await self.op._enter(self.timeout)
+        if str(txid) in self.op.stalls:
+            await asyncio.sleep(self.timeout)
+            raise NetworkError("ElectrumX request timed out")
+        if str(txid) in self.op.own_raws:
+            return self.op.own_raws[str(txid)]
         raw = self.op.chain.raws.get(str(txid))
         if "hide" in self.op.lies or raw is None:
             raise NetworkError("unknown transaction")
@@ -154,6 +170,10 @@ class _FakeElectrumX:
         txid = hash256(bytes(raw))[::-1].hex()
         if "refuse" in self.op.lies:
             raise PolicyRejection("refused", code=-26, reason="mempool min fee not met")
+        if self.op.checks_inputs and any(
+            i.source_txid not in self.op.chain.raws for i in Transaction.from_hex(bytes(raw)).inputs
+        ):
+            raise PolicyRejection("refused", code=-25, reason="Missing inputs")
         self.op.broadcasts.append(bytes(raw))
         if "drop" not in self.op.lies:
             self.op.chain.mempool[txid] = bytes(raw)
@@ -169,6 +189,7 @@ class _Radiant:
         self.mempool: dict[str, bytes] = {}
         self.ops = [_Op(self, name) for name in _OPERATORS[:operators]]
         self.opened: list[_FakeElectrumX] = []
+        self.fee_script_hash = b""
 
     def fund(self, spk: bytes, value: int, confs: int = 10) -> str:
         txid, raw = _funding(spk, value)
@@ -223,6 +244,7 @@ class _World:
         self.refunds: list[bytes] = []
         self.fee_key = PrivateKey(os.urandom(32))
         self.fee_spk = b"\x76\xa9\x14" + self.fee_key.public_key().hash160() + b"\x88\xac"
+        self.rxd.fee_script_hash = _sh(self.fee_spk)
         self.wif_file = tmp_path / "fee.wif"
         self.wif_file.write_text(self.fee_key.wif(network=Network.MAINNET))
         self.wif_file.chmod(0o600)
@@ -939,6 +961,7 @@ class _FeeOp:
         self.fetched: list[str] = []
         self.busy = self.most_busy = 0
         self.hangs = False
+        self.hangs_on: set[str] = set()
 
     async def get_utxos(self, script_hash: bytes) -> list[UtxoRecord]:
         if self.hangs:
@@ -950,7 +973,7 @@ class _FeeOp:
         self.busy += 1
         self.most_busy = max(self.most_busy, self.busy)
         try:
-            await asyncio.sleep(3600 if self.hangs else 0.001)
+            await asyncio.sleep(3600 if self.hangs or str(txid) in self.hangs_on else 0.001)
         finally:
             self.busy -= 1
         if str(txid) not in self.txs:
@@ -1017,3 +1040,293 @@ def test_the_reader_takes_the_request_timeout() -> None:
         assert [r._http._timeout_s for r in readers] == [10.0] * len(readers)
         default = w._build_funding_reader(network, [url], 1).panel()[0]
         assert {r._http._timeout_s for r in default} == {30.0}
+
+
+# --------------------------------------------------------------------------- one operator floods and stalls
+
+
+def _flood_and_stall(world: _World, op: _Op, count: int = 63) -> None:
+    """*op* lists *count* outputs at the fee wallet that do not exist and never answers for them."""
+    real = list(world.rxd.utxos[world.rxd.fee_script_hash])
+    decoys = [_listed(_FEE_INPUT) for _ in range(count)]
+    op.fee_view = real + decoys
+    op.stalls = {u.tx_hash for u in decoys}
+
+
+@_AT
+def test_a_flood_and_stall_does_not_stop_arming_at_startup(three, monkeypatch, at) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    _flood_and_stall(three, three.rxd.ops[at])
+    _ticks(monkeypatch, 1)
+    assert _warp(w._amain(three.argv(drop=("--once",)))) == 0
+    three.assert_one_claim()
+
+
+@_AT
+def test_a_flood_and_stall_does_not_stop_arming_on_a_due_tick(three, monkeypatch, at) -> None:
+    three.swap()
+    for op in three.rxd.ops:
+        op.lies.add("down")
+
+    def before(n: int) -> None:
+        if n == 1:
+            for op in three.rxd.ops:
+                op.lies.clear()
+            three.fund_fee_wallet()
+            _flood_and_stall(three, three.rxd.ops[at])
+
+    seconds = _ticks(monkeypatch, 1, before)
+    assert _warp(w._amain(three.argv(drop=("--once",)))) == 0
+    three.assert_one_claim()
+    assert seconds and seconds[0] < 120, seconds
+
+
+def _timed_load(wif: str, ops: list[_FeeOp]) -> tuple[Any, float]:
+    async def timed() -> tuple[Any, float]:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        pool = await _load_pool(wif, ops)
+        return pool, loop.time() - start
+
+    return _warp(timed())
+
+
+@pytest.mark.parametrize("down", ["refused", "hang"])
+@pytest.mark.parametrize(("liar", "dead"), [(0, 1), (0, 2), (2, 0), (2, 1), (1, 0), (1, 2)])
+def test_one_operator_down_and_one_flooding_and_stalling_keeps_the_honest_outputs(liar, dead, down) -> None:
+    wif, spk, ops, first = _fee_wallet()
+    honest = ops[({0, 1, 2} - {liar, dead}).pop()]
+    real = {first}
+    for _ in range(20):
+        txid, raw = _funding(spk, _FEE_INPUT)
+        real.add(txid)
+        honest.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_FEE_INPUT, height=5))
+        honest.txs[txid] = raw
+    ops[dead].listing = []
+    ops[dead].txs = {}
+    if down == "hang":
+        ops[dead].hangs = True
+    else:
+
+        async def refused(_sh: bytes) -> list[UtxoRecord]:
+            raise NetworkError("connection refused")
+
+        ops[dead].get_utxos = refused  # type: ignore[method-assign]
+    decoys = [_listed(_FEE_INPUT) for _ in range(100)]
+    ops[liar].listing = decoys
+    ops[liar].txs = {}
+    ops[liar].hangs_on = {u.tx_hash for u in decoys} | real
+    pool, seconds = _timed_load(wif, ops)
+    held = []
+    while pool.remaining_inputs:
+        held.append(pool._CappedFeeWalletSource__pool[len(held)].txid)
+        pool._CappedFeeWalletSource__cursor += 1
+    assert set(held) == real, len(set(held) & real)
+    # A chain proof and the load both fit the arming timeout.
+    assert seconds + 10 < claim_arming.ARM_TIMEOUT_S, seconds
+
+
+# --------------------------------------------------------------------------- one operator and the fee cap
+
+
+def _decoys(world: _World, liar: _Op, values: list[int]) -> None:
+    """*liar* hides the fee wallet's outputs and lists ones that were never mined, serving their bytes."""
+    listed = []
+    for value in values:
+        txid, raw = _funding(world.fee_spk, value)
+        liar.own_raws[txid] = raw
+        listed.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=value, height=1))
+    liar.fee_view = listed
+
+
+@_AT
+@pytest.mark.parametrize(
+    "values", [[20_000_000], [2_700_000] * 60, [19_999_999]], ids=["cap-sized", "many-small", "just-under-cap"]
+)
+@pytest.mark.parametrize("broadcast", ["refuse", "drop"])
+def test_one_operators_decoys_do_not_use_up_the_cap(world, monkeypatch, at, values, broadcast) -> None:
+    world.swap()
+    for _ in range(4):
+        world.fund_fee_wallet()
+    liar = world.rxd.ops[at]
+    _decoys(world, liar, values)
+    liar.lies.add(broadcast)
+    world.rxd.ops[-1 - at].checks_inputs = True
+    _ticks(monkeypatch, 30)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    # The honest server took a claim: it holds one only if the claim spends outputs that exist. The
+    # fake does not refuse a second spend of the covenant, so there can be more than one.
+    taker = world.covenants["swap-1"].taker_holder_script
+    held = [Transaction.from_hex(raw).outputs[0].locking_script.serialize() for raw in world.rxd.mempool.values()]
+    assert held and set(held) == {taker}, world.said()
+
+
+@pytest.mark.parametrize(("cap", "warns"), [(9_999_999, True), (10_000_000, False)])
+async def test_a_share_too_small_for_an_operators_input_is_warned_at_arming(caplog, cap, warns) -> None:
+    wif, spk, ops, _first = _fee_wallet()
+    two = ops[:2]
+    for op in two:
+        op.listing = []
+        txid, raw = _funding(spk, _FEE_INPUT)
+        for server in two:
+            server.txs[txid] = raw
+        op.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_FEE_INPUT, height=5))
+    with caplog.at_level(logging.WARNING):
+        await load_claim_fee_pool(wif=wif, clients=two, total_cap_photons=cap, max_input_photons=50_000_000)
+    said = [r.getMessage() for r in caplog.records if "at least one input per operator" in r.getMessage()]
+    assert bool(said) is warns, said
+
+
+# --------------------------------------------------------------------------- what a value-bearing claim refuses
+
+
+_SIGNET = ("--network", "signet", "--rxd-network", "testnet")
+
+
+async def test_testnet_needs_two_esplora_sources(world) -> None:
+    for op in world.rxd.ops:
+        op.genesis = GENESIS_BLOCK_HASHES["testnet"]
+    one = world.argv(*_SIGNET, drop=("--esplora-url",))
+    with pytest.raises(ValidationError, match="Esplora servers of two operators"):
+        await w._amain(one)
+    with pytest.raises(ValidationError, match="Esplora servers of two operators"):
+        await w._amain([*one, "--esplora-url", _ESPLORAS[0] + "/signet"])
+    assert not world.rxd.opened
+
+
+async def test_the_default_bitcoin_mainnet_esploras_are_enough(world) -> None:
+    args = w._parse_args(world.argv(drop=("--mempool-base-url", "--esplora-url")))
+    assert w._check_claim_args(args, w._policy_from_args(args)) is not None
+
+
+@pytest.mark.parametrize("network", ["mainnet", "testnet"])
+@pytest.mark.parametrize("url", ["ws://electrum.alpha.example:50010", "ws://192.0.2.5:50010", "ws://0.0.0.0:1"])
+@pytest.mark.parametrize("allow", [(), ("--allow-insecure",)], ids=["plain", "allow-insecure"])
+async def test_a_remote_ws_server_is_refused_on_a_value_bearing_network(world, network, url, allow) -> None:
+    for op in world.rxd.ops:
+        op.genesis = GENESIS_BLOCK_HASHES[network]
+    world.rxd.ops[0].url = url
+    with pytest.raises(ValidationError, match="ws://"):
+        await w._amain(world.argv("--rxd-network", network, *allow))
+    assert not world.rxd.opened
+
+
+@pytest.mark.parametrize("url", ["ws://127.0.0.1:1", "ws://localhost:1", "ws://[::1]:1"])
+async def test_a_loopback_ws_server_is_allowed(world, url) -> None:
+    world.rxd.ops[0].url = url
+    world.swap()
+    world.fund_fee_wallet()
+    assert await w._amain(world.argv("--allow-insecure")) == 0
+    world.assert_one_claim()
+
+
+# --------------------------------------------------------------------------- the exhausted-pool page
+
+
+@_AT
+def test_an_exhausted_pool_page_says_a_restart_is_needed(world, monkeypatch, at) -> None:
+    world.swap()
+    world.fund_fee_wallet()
+    for op in world.rxd.ops:
+        op.lies.add("refuse")
+    _ticks(monkeypatch, 3)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    last = [p.message for p in world.pages if "fee pool exhausted" in p.message]
+    assert last, world.said()
+    assert "restart" in last[-1] and "--claim-fee-cap-photons" in last[-1], last[-1]
+    assert "it tries again next tick" not in last[-1] and "Re-fund the capped pool to continue" not in last[-1]
+
+
+# --------------------------------------------------------------------------- guards of the armed claim
+
+
+@_AT
+async def test_a_wrong_chain_server_is_not_used_for_the_claim(three, at) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    wrong = three.rxd.ops[at]
+    wrong.genesis = GENESIS_BLOCK_HASHES["testnet"]
+    assert await w._amain(three.argv()) == 0
+    three.assert_one_claim()
+    assert wrong.listings == 0 and not wrong.broadcasts
+    # The tower's own depth reads still ask it, as the runbook says.
+    assert wrong.depth_reads
+
+
+@pytest.mark.parametrize("first", ["raises", "has-nothing"])
+async def test_the_claim_bytes_come_from_any_esplora(monkeypatch, first) -> None:
+    async def tx_hex(_session: Any, base_url: str, _txid: str, **_kw: Any) -> bytes | None:
+        if base_url != _ESPLORAS[2]:
+            if first == "raises":
+                raise NetworkError("down")
+            return None
+        return b"claim"
+
+    monkeypatch.setattr(adapters, "mempool_space_tx_hex", tx_hex)
+    assert await w._ClaimBytesFromAny(None, _ESPLORAS).claim_tx_bytes("ab" * 32) == b"claim"
+
+
+@pytest.mark.parametrize(("budget", "arm_timeout"), [("40", 30.0), ("120", claim_arming.ARM_TIMEOUT_S)])
+async def test_the_arming_timeout_fits_the_tick_budget(world, monkeypatch, budget, arm_timeout) -> None:
+    given: list[float] = []
+
+    class Spy(claim_arming.ArmedClaimExecutor):
+        def __init__(self, arm: Any, *, arm_timeout_s: float) -> None:
+            given.append(arm_timeout_s)
+            super().__init__(arm, arm_timeout_s=arm_timeout_s)
+
+    monkeypatch.setattr(w, "ArmedClaimExecutor", Spy)
+    assert await w._amain(world.argv("--tick-timeout-s", budget)) == 0
+    assert given == [arm_timeout]
+
+
+def _budget_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("tick budget")]
+
+
+@pytest.mark.parametrize(("budget", "warns"), [("99", True), ("120", False)])
+async def test_a_tick_budget_too_small_for_one_swap_is_warned_about(world, caplog, budget, warns) -> None:
+    world.swap()
+    assert await w._amain(world.argv("--tick-timeout-s", budget)) == 0
+    assert bool(_budget_warnings(caplog)) is warns
+
+
+@pytest.mark.parametrize("swaps", [2, 3])
+@pytest.mark.parametrize("due", ["all", "last"])
+@pytest.mark.parametrize("which", [0, 2], ids=["first", "last"])
+def test_the_tick_grows_with_the_number_of_swaps(three, monkeypatch, caplog, swaps, due, which) -> None:
+    """One Esplora hanging: at most ``CLAIM_TICK_WORST_CASE_S`` per swap, all of them due."""
+    for n in range(swaps):
+        three.swap(f"swap-{n}", claimed=due == "all" or n == swaps - 1)
+        three.fund_fee_wallet()
+    three.hanging_esplora = which
+
+    async def hang(*_a: Any, **_kw: Any) -> Any:
+        await asyncio.sleep(claim_arming.CLAIM_CLIENT_TIMEOUT_S)
+        raise NetworkError("timed out")
+
+    for source in three.esplora_sources[which]:
+        for name in ("outpoint_spender", "confirmations", "tx_block"):
+            setattr(source, name, hang)
+    seconds = _ticks(monkeypatch, 1)
+    assert _warp(w._amain(three.argv("--tick-timeout-s", "1000", drop=("--once",)))) == 0
+    one = claim_arming.CLAIM_TICK_WORST_CASE_S
+    bound = swaps * one if due == "all" else one + (swaps - 1) * 2 * claim_arming.CLAIM_CLIENT_TIMEOUT_S
+    assert len(seconds) == 1 and seconds[0] < bound + 1, seconds
+    assert len(three.rxd.sent) == (swaps if due == "all" else 1)
+    assert not _budget_warnings(caplog)
+
+
+def test_the_tick_budget_warning_follows_the_number_of_active_swaps(world, monkeypatch, caplog) -> None:
+    world.swap("swap-1", claimed=False)
+
+    def before(n: int) -> None:
+        if n == 3:
+            world.swap("swap-2", claimed=False)
+            world.swap("swap-3", claimed=False, state=SwapState.COMPLETED)
+
+    _ticks(monkeypatch, 5, before)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    (said,) = _budget_warnings(caplog)
+    assert "200 s" in said and "2 active swap(s)" in said, said

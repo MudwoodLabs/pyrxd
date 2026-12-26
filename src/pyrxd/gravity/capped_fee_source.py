@@ -202,13 +202,15 @@ class CappedFeeWalletSource:
             if self.__cursor >= len(self.__pool):
                 raise FeePoolExhaustedError(
                     f"capped fee pool exhausted: all {len(self.__pool)} pre-funded input(s) dispensed "
-                    f"({self.__dispensed_photons} photons). Re-fund the capped pool to continue."
+                    f"({self.__dispensed_photons} photons). This source takes no new inputs: build a new one over "
+                    "funded outputs (pyrxd-watchtower: restart it)."
                 )
             nxt = self.__pool[self.__cursor]
             if self.__dispensed_photons + nxt.value > self.__cap:
                 raise FeePoolExhaustedError(
                     f"capped fee cap reached: dispensing {nxt.value} photons would exceed "
-                    f"total_cap_photons={self.__cap} (already dispensed {self.__dispensed_photons}). Fail-closed."
+                    f"total_cap_photons={self.__cap} (already dispensed {self.__dispensed_photons}). Fail-closed. "
+                    "The cap is fixed for this source: a higher one needs a new source (pyrxd-watchtower: restart it)."
                 )
             self.__cursor += 1
             self.__dispensed_photons += nxt.value
