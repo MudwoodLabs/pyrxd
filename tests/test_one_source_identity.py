@@ -44,6 +44,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import functools
+import inspect
 import pathlib
 import re
 import sys
@@ -282,12 +283,22 @@ def _has_counting_param(fn: ast.AST) -> bool:
     )
 
 
+#: A quorum class that counts sources only when handed this keyword: a construction without it has
+#: one client and counts nothing. ``test_the_opt_in_keywords_are_keyword_only`` keeps a positional
+#: argument from slipping past.
+_COUNTS_ONLY_WHEN_PASSED = {"RadiantChainIO": "second_opinion"}
+
+
 def _constructs(fn: ast.AST, classes: set[str]) -> bool:
     """Whether *fn* builds one of *classes*: `C(...)` or a constructor classmethod `C.x(...)`."""
     for n in ast.walk(fn):
         if not isinstance(n, ast.Call):
             continue
         f = n.func
+        named = f.id if isinstance(f, ast.Name) else getattr(f, "attr", None)
+        opt_in = _COUNTS_ONLY_WHEN_PASSED.get(named)
+        if opt_in is not None and not any(k.arg in (opt_in, None) for k in n.keywords):
+            continue  # ``None`` is a ``**kwargs`` splat, which may carry it
         if isinstance(f, ast.Name) and f.id in classes:
             return True
         if isinstance(f, ast.Attribute) and (
@@ -581,6 +592,78 @@ def _plant_rxd_quorum(a: str, b: str, _mp) -> int:
     from pyrxd.gravity.watch.adapters import MultiSourceRxdChainSource
 
     return _refused_as_one_host(lambda: len(MultiSourceRxdChainSource(_rxd_clients(a, b), quorum=1)._sources))
+
+
+def _second_opinion_count(build: Callable[[], int]) -> int:
+    """1 when the second opinion is refused as the broadcast client's own operator."""
+    try:
+        return build()
+    except ValidationError as exc:
+        if "same operator" not in str(exc):
+            raise
+        return 1
+
+
+def _plant_chain_io(a: str, b: str, _mp) -> int:
+    from pyrxd.gravity.radiant_leg import RadiantChainIO
+    from pyrxd.network.electrumx import ElectrumXClient
+
+    def build() -> int:
+        io = RadiantChainIO(ElectrumXClient([a]), second_opinion=(ElectrumXClient([b]),), corroborate_acceptance=True)
+        return 1 + len(io.second_opinion)
+
+    return _second_opinion_count(build)
+
+
+def _plant_with_second_opinion(a: str, b: str, _mp) -> int:
+    from pyrxd.gravity.radiant_leg import RadiantChainIO
+    from pyrxd.network.electrumx import ElectrumXClient
+
+    def build() -> int:
+        io = RadiantChainIO(ElectrumXClient([a])).with_second_opinion(
+            (ElectrumXClient([b]),), corroborate_acceptance=True
+        )
+        return 1 + len(io.second_opinion)
+
+    return _second_opinion_count(build)
+
+
+class _UnusedFees:
+    def next_fee_input(self):  # pragma: no cover - the planters build a leg and never claim
+        raise AssertionError("no claim is built here")
+
+
+def _claim_leg_wiring(a: str, b: str) -> dict:
+    from pyrxd.gravity.radiant_leg import RadiantChainIO
+    from pyrxd.network.electrumx import ElectrumXClient
+
+    return {
+        "chain_io": RadiantChainIO(ElectrumXClient([a])),
+        "fee_source": _UnusedFees(),
+        "network": "bcrt",
+        "second_opinion": (ElectrumXClient([b]),),
+        "corroborate_acceptance": True,
+    }
+
+
+def _plant_claim_leg(a: str, b: str, _mp) -> int:
+    from pyrxd.gravity.watch.claim_executor import CovenantClaimContext, make_radiant_claim_leg
+
+    context = CovenantClaimContext(swap_id="s", taker_pkh=b"\x11" * 20, maker_pkh=b"\x22" * 20)
+    return _second_opinion_count(
+        lambda: 1 + len(make_radiant_claim_leg(context, **_claim_leg_wiring(a, b)).chain_io.second_opinion)
+    )
+
+
+def _plant_sidecar_resolver(a: str, b: str, _mp) -> int:
+    from pyrxd.gravity.watch.claim_executor import sidecar_leg_resolver
+
+    def build() -> int:
+        wiring = _claim_leg_wiring(a, b)
+        sidecar_leg_resolver("unused", **wiring)  # refuses a bad set when it is built
+        return 1 + len(wiring["second_opinion"])
+
+    return _second_opinion_count(build)
 
 
 def _plant_eth_quorum(a: str, b: str, _mp) -> int:
@@ -898,6 +981,10 @@ async def _plant_walker(a: str, b: str, _mp, operators=None) -> int:
 
 
 PLANTERS: dict[str, Callable] = {
+    "pyrxd.gravity.radiant_leg:RadiantChainIO.__init__": _plant_chain_io,
+    "pyrxd.gravity.radiant_leg:RadiantChainIO.with_second_opinion": _plant_with_second_opinion,
+    "pyrxd.gravity.watch.claim_executor:make_radiant_claim_leg": _plant_claim_leg,
+    "pyrxd.gravity.watch.claim_executor:sidecar_leg_resolver": _plant_sidecar_resolver,
     "pyrxd.network.bitcoin:MultiSourceBtcDataSource.__init__": _plant_btc_data_source,
     "pyrxd.network.bitcoin:MultiSourceBtcFundingReader.__init__": _plant_funding_reader_init,
     "pyrxd.network.bitcoin:MultiSourceBtcFundingReader.from_endpoints": _plant_from_endpoints,
@@ -919,6 +1006,29 @@ PLANTERS: dict[str, Callable] = {
     "pyrxd.btc_wallet.disposition:read_btc_counter_disposition": _plant_btc_disposition,
     "pyrxd.btc_wallet.disposition:read_btc_funding_conflict": _plant_btc_funding_conflict,
 }
+
+
+def test_the_opt_in_keywords_are_keyword_only() -> None:
+    from pyrxd.gravity.radiant_leg import RadiantChainIO
+
+    classes = {"RadiantChainIO": RadiantChainIO}
+    assert set(classes) == set(_COUNTS_ONLY_WHEN_PASSED)
+    for name, cls in classes.items():
+        param = inspect.signature(cls).parameters[_COUNTS_ONLY_WHEN_PASSED[name]]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY, name
+
+
+@pytest.mark.parametrize(
+    ("source", "counts"),
+    [
+        ("RadiantChainIO(client)", False),
+        ("RadiantChainIO(client, second_opinion=others)", True),
+        ("RadiantChainIO(client, **kw)", True),
+    ],
+)
+def test_a_chain_io_is_a_counting_site_only_when_given_second_opinions(source, counts) -> None:
+    fn = ast.parse(f"def build(client, others, kw):\n    return {source}\n").body[0]
+    assert _constructs(fn, {"RadiantChainIO"}) is counts
 
 
 def test_every_counting_site_has_a_planter_and_every_planter_a_site() -> None:

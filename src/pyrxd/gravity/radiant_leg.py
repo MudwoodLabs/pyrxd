@@ -291,12 +291,22 @@ class RadiantEchoMismatch(BroadcastEchoMismatch):
         self.raw = bytes(raw)
 
 
+class _Uncorroborated(Exception):
+    """The ``__cause__`` of a cancellation that arrived while a second operator was asked about a
+    transaction the broadcast client had taken: the bytes went out, and :attr:`raw` is those bytes."""
+
+    def __init__(self, raw: bytes) -> None:
+        super().__init__("the broadcast client took the transaction; no second operator has yet")
+        self.raw = bytes(raw)
+
+
 class SecondOpinionTxid(str):
-    """A txid :meth:`RadiantChainIO.broadcast` returns when ONLY a second-opinion client took the
-    transaction, after the broadcast client rejected it (#937).
+    """A txid :meth:`RadiantChainIO.broadcast` returns when only ONE client's word says the
+    transaction is held: the broadcast client rejected it and a second-opinion client took it (#937),
+    or, with ``corroborate_acceptance``, the broadcast client took it and no second-opinion client did.
 
     It is a ``str`` like any other txid, so callers need not change. The difference matters to a
-    caller that stops retrying on success: the one client that answered may be lying (a reply equal
+    caller that stops retrying on success: the one client that took it may be lying (a reply equal
     to the txid, and an "already have" with the bytes served back, cost a liar nothing, since it was
     just handed the bytes), so its answer alone must not end the retries. :class:`ClaimExecutor
     <pyrxd.gravity.watch.claim_executor.ClaimExecutor>` does not mark the claim seen on one; it
@@ -373,7 +383,13 @@ class RadiantChainIO:
     ``second_opinion_timeout_s`` (default :data:`SECOND_OPINION_TIMEOUT_S`) ran out first. A TLS pin
     mismatch from one is raised instead when no other takes it. The first one that takes it (its reply checked against the
     txid hashed from the bytes sent) makes the broadcast a success, returned as a
-    :class:`SecondOpinionTxid` because that one client's word is all there is. Only the autonomous claim leg
+    :class:`SecondOpinionTxid` because that one client's word is all there is.
+
+    ``corroborate_acceptance`` (default False; needs a non-empty ``second_opinion`` and a ``client``
+    that says which one operator runs it) does the same for a transaction ``client`` itself takes, or
+    says it already has: the same bytes go to the second opinions. When one takes them the txid is
+    returned as a plain ``str``; when none does (a TLS pin mismatch included, which is logged) it is a
+    :class:`SecondOpinionTxid`. Only the autonomous claim leg
     turns this on (:func:`pyrxd.gravity.watch.claim_executor.make_radiant_claim_leg`); see
     :meth:`with_second_opinion` for the rules on which clients qualify.
 
@@ -392,11 +408,23 @@ class RadiantChainIO:
         depth_timeout_s: float = DEPTH_SOURCE_TIMEOUT_S,
         second_opinion: tuple[Any, ...] = (),
         second_opinion_timeout_s: float = SECOND_OPINION_TIMEOUT_S,
+        corroborate_acceptance: bool = False,
     ) -> None:
         for m in ("broadcast", "get_transaction_verbose", "get_utxos"):
             if not hasattr(client, m):
                 raise ValidationError(f"RadiantChainIO client must provide {m}()")
         second_opinion = _checked_second_opinion(client, second_opinion)
+        if not isinstance(corroborate_acceptance, bool):
+            raise ValidationError("RadiantChainIO corroborate_acceptance must be a bool")
+        if corroborate_acceptance and not second_opinion:
+            raise ValidationError("RadiantChainIO corroborate_acceptance needs a non-empty second_opinion")
+        # A client over several operators cannot be left out of its own second opinions, so the one
+        # that accepted could corroborate itself.
+        if corroborate_acceptance and not isinstance(getattr(client, "source_key", None), SourceKey):
+            raise ValidationError(
+                "RadiantChainIO corroborate_acceptance needs a broadcast client run by one operator "
+                "(a source_key), so that a second opinion is a different operator"
+            )
         if (
             not isinstance(depth_timeout_s, (int, float))
             or isinstance(depth_timeout_s, bool)
@@ -417,8 +445,11 @@ class RadiantChainIO:
         self._depth_timeout_s = float(depth_timeout_s)
         self._second_opinion = second_opinion
         self._second_opinion_timeout_s = float(second_opinion_timeout_s)
+        self._corroborate_acceptance = corroborate_acceptance
 
-    def with_second_opinion(self, second_opinion: tuple[Any, ...]) -> RadiantChainIO:
+    def with_second_opinion(
+        self, second_opinion: tuple[Any, ...], *, corroborate_acceptance: bool = False
+    ) -> RadiantChainIO:
         """A NEW chain IO over the same clients whose :meth:`broadcast` asks *second_opinion* after a
         node rejection (#937) or a reply naming another txid. This one is unchanged, so a chain IO shared with attended callers keeps
         today's behaviour.
@@ -432,6 +463,10 @@ class RadiantChainIO:
         this check cannot run and the caller must leave out the operator that answered: its
         ``per_source_clients()`` gives one client per operator, the one that refused among them. The
         round keeps this chain IO's ``second_opinion_timeout_s``. Empty turns it off.
+
+        ``corroborate_acceptance`` also asks them about a transaction ``client`` takes (see the class
+        docstring). It is refused with an empty *second_opinion*, or when ``client`` has no single
+        ``source_key``.
         """
         return RadiantChainIO(
             self._client,
@@ -440,11 +475,12 @@ class RadiantChainIO:
             depth_timeout_s=self._depth_timeout_s,
             second_opinion=second_opinion,
             second_opinion_timeout_s=self._second_opinion_timeout_s,
+            corroborate_acceptance=corroborate_acceptance,
         )
 
     @property
     def second_opinion(self) -> tuple[Any, ...]:
-        """The clients :meth:`broadcast` asks after a node rejection; empty when off."""
+        """The clients :meth:`broadcast` asks for a second opinion; empty when off."""
         return self._second_opinion
 
     async def broadcast(self, raw_tx: bytes) -> str:
@@ -452,8 +488,15 @@ class RadiantChainIO:
             raise ValidationError("raw_tx must be non-empty bytes")
         rejection: PolicyRejection | None = None
         mismatch: RadiantEchoMismatch | None = None
+        word: str | None = None  # set when ``client`` holds it and that is still to be corroborated
         try:
-            return str(await self._client.broadcast(bytes(raw_tx)))
+            reply = str(await self._client.broadcast(bytes(raw_tx)))
+            if not self._corroborate_acceptance:
+                return reply
+            local = str(Txid(hash256(bytes(raw_tx))[::-1].hex()))
+            if reply != local:  # a custom client that does not check its own echo
+                raise BroadcastEchoMismatch(local, reply)
+            word = "accepted"
         except BroadcastEchoMismatch as exc:
             # Raised as a mismatch, not a NetworkError (#789): the bytes went out and may have
             # relayed, so the caller must not read this as "the server could not be reached".
@@ -466,14 +509,19 @@ class RadiantChainIO:
             if "already" in msg and ("known" in msg or "mempool" in msg or "chain" in msg):
                 # Idempotent: the node already has it. Re-derive nothing; the caller
                 # tracks the txid from the builder. Surface a sentinel for the leg.
-                raise _AlreadyKnown() from exc
-            if not isinstance(exc, PolicyRejection):
+                if not self._corroborate_acceptance:
+                    raise _AlreadyKnown() from exc
+                word = "already has"
+            elif not isinstance(exc, PolicyRejection):
                 raise NetworkError(f"radiant broadcast failed: {exc}") from exc
-            if not self._second_opinion:
+            elif not self._second_opinion:
                 # The node's verdict, raised as itself: ClaimExecutor tells a consensus rejection
                 # from any other only by this type and its reason, and retries both (#934).
                 raise
-            rejection = exc
+            else:
+                rejection = exc
+        if word is not None:
+            return await self._corroborate(bytes(raw_tx), word)
         if mismatch is not None:
             # The broadcast client answered with another txid. The same bytes go to the second
             # opinions too (Mythos combo 3.3): if that client dropped them, an honest operator still
@@ -502,9 +550,30 @@ class RadiantChainIO:
             raise rejection
         return txid
 
-    async def _ask_second_opinion(self, raw: bytes, *, verb: str, detail: str) -> str | None:
-        """The txid of *raw* if a second-opinion client takes it after ``client`` rejected it, or
-        answered with another txid (*verb* and *detail* say which, for the log), else None.
+    async def _corroborate(self, raw: bytes, word: str) -> str:
+        """The txid of *raw*, which ``client`` took or says it already has (*word*, for the log):
+        a plain ``str`` when a second-opinion client takes the same bytes, else a
+        :class:`SecondOpinionTxid`."""
+        expected = str(Txid(hash256(raw)[::-1].hex()))
+        try:
+            taken = await self._ask_second_opinion(
+                raw, verb=word, detail="a second operator is asked to hold it too", level=logging.INFO
+            )
+        except TlsPinMismatchError:
+            taken = None  # logged by the round; the bytes are out, so this is not a failed broadcast
+        except asyncio.CancelledError as cancelled:
+            raise cancelled from _Uncorroborated(raw)
+        if taken is None:
+            _LOG.warning("broadcast: no second operator took tx %s; only the first endpoint's word holds it", expected)
+            return SecondOpinionTxid(expected, raw)
+        return str(taken)
+
+    async def _ask_second_opinion(
+        self, raw: bytes, *, verb: str, detail: str, level: int = logging.WARNING
+    ) -> str | None:
+        """The txid of *raw* if a second-opinion client takes it, else None. It is asked after
+        ``client`` rejected it or answered with another txid, or to corroborate ``client`` taking it
+        (*verb* and *detail* say which, for the log; *level* is that log line's).
 
         Every client is asked AT ONCE, and the first that takes the transaction ends the round; the
         others are then cancelled. Asked one after another, a client that hangs would spend the round's
@@ -566,7 +635,8 @@ class RadiantChainIO:
                         raise error
                 for ask in finished:
                     if ask.exception() is None and ask.result():
-                        _LOG.warning(
+                        _LOG.log(
+                            level,
                             "broadcast: the first endpoint %s tx %s (%s) and %s took it; asks still "
                             "open (cancelled, their outcome unknown): %s",
                             verb,
@@ -602,9 +672,7 @@ class RadiantChainIO:
         except PolicyRejection as exc:
             if _is_already_have(exc) and await self._holds_tx(client, expected, raw):
                 return True
-            _LOG.warning(
-                "broadcast: second opinion from %s also rejected tx %s: %s", label, expected, exc.reason or exc
-            )
+            _LOG.warning("broadcast: second opinion from %s rejected tx %s: %s", label, expected, exc.reason or exc)
             return False
         except Exception as exc:  # NetworkError, BroadcastEchoMismatch, or a custom client's own error
             _LOG.warning("broadcast: second opinion from %s failed for tx %s: %r", label, expected, exc)
