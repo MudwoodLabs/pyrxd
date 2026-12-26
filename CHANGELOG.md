@@ -75,24 +75,31 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one; a marker that names a swap whose new file is missing refuses too.
 
   **The two-host runners refuse a changed hashlock.** They take `H` from `envelope.json`, which the
-  counterparty writes. If this host has no record for that `H` while the same `--local-out` holds the
-  record of another swap that is not finished (or one that cannot be read or is missing where the
-  marker says it is), every phase that reads the record refuses and sends nothing, as 0.30 did. A
-  maker's swap counts as not finished even once it has claimed, or refunded through `--phase refund`
-  (its record ends at `secret_revealed` or `asset_refunded_taker_acts`), so give each two-host swap its
-  own `--local-out`; the maker's `--phase envelope` makes the same check before it publishes. When a
-  taker records its intent to fund (a `negotiated` record naming no deployed contract or signed BTC
-  funding transaction), the check and the write are one step, under a lock on the records' directory
-  (`.pyrxd-swap-records.lock`, never deleted), so two funds started together cannot both pass. It waits
-  up to 10 s for the lock, then refuses with nothing sent; on a filesystem without file locks that
-  write is refused. The maker's writes take no lock.
+  counterparty writes. If this host has no record for that `H` while the same `--local-out` holds
+  the record of another swap that is not finished (or one that cannot be read or is missing where
+  the marker says it is), every phase that reads the record refuses and sends nothing, as 0.30 did.
+  A maker's swap counts as not finished even once it has claimed, or refunded through `--phase
+  refund` (its record ends at `secret_revealed` or `asset_refunded_taker_acts`), so give each
+  two-host swap its own `--local-out`; the maker's `--phase envelope` makes the same check before it
+  publishes. When a taker records its intent to fund (a `negotiated` record naming no deployed
+  contract or signed BTC funding transaction), the check and the write are one step, under a lock on
+  the records' directory (`.pyrxd-swap-records.lock`, which pyrxd never deletes), so two funds
+  started together cannot both pass. Do not delete it while a runner is running: a deletion is not
+  always noticed, and two funds can then pass. It waits up to 10 s for the lock, then refuses with
+  nothing sent; on a filesystem without file locks that write is refused. The maker's writes take no
+  lock. A second run of the same swap from the same name is refused at that write when the record
+  already shows the first run's fund (a pending deploy or signed BTC funding transaction, or a later
+  state): the record is kept, and the swap is continued from it. When the record already holds
+  exactly what would be written, nothing is written.
 
-  **One hashlock is not funded from two names in one directory.** Unless it is resuming an interrupted
-  fund, `--phase fund` refuses when the directory holds a record of the same `H` under another
-  `--local-out` name, in any state (a maker's record passes: a one-host dry run keeps both roles' files
-  together), or a moved-record marker naming `H` whose record is missing. So after copying
-  `--local-out` to a new name in the same directory for a second swap, that swap cannot be funded again from the old name while the new name's record is
-  there. A copy in another directory or on another host is not seen.
+  **One hashlock is not funded from two names in one directory.** Unless it is resuming an
+  interrupted fund, `--phase fund` refuses when the directory holds a record of the same `H` under
+  another `--local-out` name, in any state (a maker's record passes: a one-host dry run keeps both
+  roles' files together), a moved-record marker naming `H` whose record is missing, or a damaged
+  `<other>.swaprec.json` that contains `H` in hex. A damaged file there that does not show `H` is
+  not seen. So after copying `--local-out` to a new name in the same directory for a second swap,
+  that swap cannot be funded again from the old name while the new name's record is there. A copy in
+  another directory or on another host is not seen.
 
   **pyrxd 0.30 and earlier read only the old path.** Where the old path holds the marker, the record
   sinks of pyrxd 0.24 to 0.30 refuse to load it or write over it ("is a list, not an object") rather

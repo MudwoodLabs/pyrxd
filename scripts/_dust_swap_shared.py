@@ -520,7 +520,8 @@ async def _records_lock(directory: Path) -> Any:
     sent. The kernel releases it if the process dies. Host-local, as ``FileFundLock`` is.
 
     Yields a function saying whether the locked file is still the one at that name: a holder whose
-    file was deleted or replaced no longer excludes anyone, so it asks again before it writes."""
+    file was deleted or replaced no longer excludes anyone, so it asks again before it writes. That is a
+    check at one moment: deleting the lock file while a runner runs can still let two funds pass."""
     path = directory / _RECORDS_LOCK_NAME
     try:
         import fcntl
@@ -538,8 +539,8 @@ async def _records_lock(directory: Path) -> Any:
                 why = f"another process held the swap records lock {path}"
             except OSError as exc:
                 raise NetworkError(
-                    f"could not lock {path}: {exc}. The swap records need a filesystem that supports file "
-                    "locks. Nothing was sent; retry."
+                    f"could not lock {path}: {exc}. Nothing was sent. The swap records need a filesystem with "
+                    "file locks: move the --local-out file and its records to one."
                 ) from exc
             else:
                 if _is_the_file_at(fd, path):
@@ -560,11 +561,13 @@ class _TwoHostRecordSink(JsonFileRecordSink):
     """The record sink of :func:`two_host_record_sink`. It judges a write at NEGOTIATED three ways:
 
     * **An intent to fund** (:meth:`_is_a_fund_intent`), how a fund records itself before it sends
-      anything: under an exclusive lock on the records' directory (:func:`_records_lock`), it repeats
-      that function's check, refuses a hashlock recorded under another ``--local-out`` name here
-      (:meth:`recorded_under_another_name`), then writes. One step, among processes on this host that
-      use this sink.
-    * **A maker's**: repeats that function's check, without the lock or the other-name check.
+      anything. Over an own record that shows a fund (past NEGOTIATED, or naming a pending contract or
+      BTC funding transaction) it is refused: another run got there first. Otherwise, under an exclusive
+      lock on the records' directory (:func:`_records_lock`), it repeats that check and
+      :func:`two_host_record_sink`'s, refuses a hashlock recorded under another ``--local-out`` name here
+      (:meth:`recorded_under_another_name`), then writes, unless the file already holds exactly what
+      would be written. One step, among processes on this host that use this sink.
+    * **A maker's**: repeats :func:`two_host_record_sink`'s check, without the lock or the other-name check.
     * **Any other** (it may follow a send, and may be the only record of it): written, no lock, never
       refused here, as is every write at a later state."""
 
@@ -579,25 +582,42 @@ class _TwoHostRecordSink(JsonFileRecordSink):
         return getattr(role, "value", role) == "maker"
 
     def _is_a_fund_intent(self, record: Any) -> bool:
-        """Whether *record* says this host is about to fund and nothing of it can have been sent: a
-        non-maker's write at NEGOTIATED naming no pending contract or BTC funding transaction, over
-        no record or a bare one. A record that cannot be read counts: without hard links that can be
-        another process's write in progress, and under the lock it is judged again."""
+        """Whether *record* says this host is about to fund: a non-maker's write at NEGOTIATED naming no
+        pending contract or BTC funding transaction."""
         if getattr(record, "state", None) is not SwapState.NEGOTIATED or self._is_the_makers(record):
             return False
-        if getattr(record, "pending_counter_contract", None) or getattr(record, "pending_btc_funding_tx", None):
-            return False
+        return not (
+            getattr(record, "pending_counter_contract", None) or getattr(record, "pending_btc_funding_tx", None)
+        )
+
+    def _own_record_before_a_fund(self) -> dict[str, Any] | None:
+        """This swap's record before an intent to fund is written over it; ``ValidationError`` when it
+        already shows a fund. ``None`` when there is none, or it cannot be read: without hard links that
+        can be another process's write in progress, so the lock's holder looks again, and the write
+        itself refuses a record that stays unreadable."""
         try:
             own = self.load()
         except (ValidationError, NetworkError):
-            return True
-        if own is None:
-            return True
-        return (
-            own.get("state") == SwapState.NEGOTIATED.value
-            and not own.get("pending_counter_contract")
-            and not own.get("pending_btc_funding_tx")
-        )
+            return None
+        if own is not None and (
+            own.get("state") != SwapState.NEGOTIATED.value
+            or own.get("pending_counter_contract")
+            or own.get("pending_btc_funding_tx")
+        ):
+            raise ValidationError(
+                f"another run of this swap recorded its fund first: {self.found_at} (state {own.get('state')}). "
+                "That record is kept and this run sent nothing. Continue the swap from the record."
+            )
+        return own
+
+    def _is_already_written(self, record: Any, own: dict[str, Any]) -> bool:
+        """Whether writing *record* would leave the file as it is. Then it is not written: the other run's
+        pending write takes no lock, and a rewrite of the same content could land over it."""
+        if not self.path.exists():  # only at the old path: the write moves it
+            return False
+        landing = record.to_dict()
+        self._keep_the_persisted_role(own, landing)
+        return landing == own
 
     async def __call__(self, record: Any) -> None:
         if not self._is_a_fund_intent(record):
@@ -607,25 +627,28 @@ class _TwoHostRecordSink(JsonFileRecordSink):
                     raise ValidationError(refusal)
             await super().__call__(record)
             return
+        self._own_record_before_a_fund()  # refusing needs no lock
         async with _records_lock(self.path.parent) as still_locked:
-            if self._is_a_fund_intent(record):  # again: another process may have written since
-                refusal = _another_swap_unfinished(self, self._local_out, self._hashlock)
-                if refusal is None:
-                    refusal = self.recorded_under_another_name()
-                if refusal is not None:
-                    raise ValidationError(refusal)
+            own = self._own_record_before_a_fund()  # again: another process may have written since
+            refusal = _another_swap_unfinished(self, self._local_out, self._hashlock)
+            if refusal is None:
+                refusal = self.recorded_under_another_name()
+            if refusal is not None:
+                raise ValidationError(refusal)
             if not still_locked():
                 raise NetworkError(
                     f"the swap records lock in {self.path.parent} was deleted or replaced while held, so another "
                     "process may be funding too. Nothing was sent; retry."
                 )
-            await super().__call__(record)
+            if own is None or not self._is_already_written(record, own):
+                await super().__call__(record)
 
     def recorded_under_another_name(self) -> str | None:
         """Why this hashlock may not be FUNDED from this ``--local-out``: the directory holds a record
         of it under another name, whose role is not the maker's (a one-host dry run keeps both roles'
-        files in one directory), or a marker saying such a record moved to a file that is missing.
-        ``None`` when there is neither. Any state refuses, a finished one too: funding a second leg
+        files in one directory), a marker saying such a record moved to a file that is missing, or a file
+        at another name's old path that does not load and has this H in hex in it.
+        ``None`` when there is none of these. Any state refuses, a finished one too: funding a second leg
         under a used H is unsafe. A copy in another directory or on another host is not seen. For
         funding only; claim, abort and refund never ask."""
         base = Path(self._local_out).expanduser()
@@ -650,14 +673,21 @@ class _TwoHostRecordSink(JsonFileRecordSink):
             except (ValidationError, NetworkError) as exc:
                 if keyed is None:
                     # A marker naming this H says ``other`` had a record of it. Any other file here that
-                    # does not load is not taken as this swap's.
-                    moved_to = base.parent / f"{other}.{hexed}.swaprec.json"
-                    if _marked_hashlock(path) == hexed and not moved_to.exists():
+                    # does not load is taken as this swap's only if H is in it.
+                    if _marked_hashlock(path) == hexed:
+                        moved_to = base.parent / f"{other}.{hexed}.swaprec.json"
+                        if moved_to.exists():
+                            names.append(moved_to.name)  # the listing may predate the move: judge it too
+                            continue
                         return (
                             f"{path} says a record of this swap moved to {moved_to.name}, and there is no file "
                             "there. Nothing was sent. Restore that file: that swap may already be funded."
                         )
-                    continue
+                    data = b""
+                    with contextlib.suppress(OSError):
+                        data = path.read_bytes()
+                    if hexed.encode() not in data.lower():
+                        continue
                 return (
                     f"{path} is named as a record of this swap under another --local-out and could not be read "
                     f"({exc}). Nothing was sent. Inspect it: that swap may already be funded."
@@ -673,6 +703,11 @@ class _TwoHostRecordSink(JsonFileRecordSink):
             found = (
                 f"{path} is a record of this swap ({hexed[:16]}…) under another --local-out (state {raw.get('state')})"
             )
+            if raw.get("role") == "none":
+                return (
+                    f"{found}. Nothing was sent. It was written by a single-operator run: recover it with that "
+                    "runner, and do not use its --local-out here."
+                )
             try:
                 has_own = self.load() is not None
             except (ValidationError, NetworkError):
@@ -681,11 +716,13 @@ class _TwoHostRecordSink(JsonFileRecordSink):
                 return (
                     f"{found}, and this name has its own: {self.found_at}. Nothing was sent. There are two "
                     "records of this swap: continue with the one that shows the fund. If neither shows one, "
-                    "move one of them aside, with the .swaprec.json marker beside it if that says it moved."
+                    "move one of them out of this directory, with the .swaprec.json marker beside it if that says "
+                    "it moved."
                 )
             return (
                 f"{found}. Nothing was sent. Run this swap with --local-out {base.parent / other}, "
-                "the one that file is beside: funding it from two names could lock two counter legs."
+                "the one that file is beside: funding it from two names could lock two counter legs. If "
+                f"{base.parent / other} was renamed to {base.name}, rename this file back."
             )
         return None
 
@@ -747,7 +784,7 @@ def _another_swap_unfinished(sink: JsonFileRecordSink, local_out: Any, hashlock:
         return f"the directory of {base} could not be listed ({exc}). Nothing was sent."
     for path in beside:
         try:
-            state = _state_of_another_swaps_record(path)
+            state = _state_of_another_swaps_record(path, own=sink.path)
         except (ValidationError, NetworkError) as exc:
             state = f"unreadable: {exc}"
         if state is not None and state not in {s.value for s in FINISHED_STATES}:
@@ -765,9 +802,10 @@ def _another_swap_unfinished(sink: JsonFileRecordSink, local_out: Any, hashlock:
     return None
 
 
-def _state_of_another_swaps_record(path: Path) -> str | None:
-    """The ``state`` in the record at *path*; ``None`` when there is no record there: it is gone, or it
-    is the marker at the old path. A marker that says a swap's record moved to a file that is missing
+def _state_of_another_swaps_record(path: Path, *, own: Path) -> str | None:
+    """The ``state`` in the record at *path*, or, when that is the marker at the old path, in the record
+    it says moved (a listing may predate the move); ``None`` when there is no record there, or the moved
+    one is *own*, this swap's. A marker that says a swap's record moved to a file that is missing
     refuses (``ValidationError``): that swap had a record, and its state is not known."""
     value = None
     with contextlib.suppress(OSError, ValueError, RecursionError):  # load() below reports these
@@ -778,7 +816,9 @@ def _state_of_another_swaps_record(path: Path) -> str | None:
             target = path.with_name(path.name.removesuffix(".swaprec.json") + f".{moved}.swaprec.json")
             if not target.exists():
                 raise ValidationError(f"it says a record moved to {target.name}, and there is no file there")
-        return None
+        if moved is None or target == own:
+            return None
+        path = target
     raw = JsonFileRecordSink(path).load()
     return None if raw is None else str(raw.get("state"))
 
