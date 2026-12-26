@@ -1,7 +1,7 @@
 """Swap records with an ETH counter leg, for the ``pyrxd swap build-eth-refund`` tests (#818).
 
 The record is what ``scripts/eth_swap_run.py`` writes beside its recovery file
-(``<keys-out>.swaprec.json``, through :class:`~pyrxd.gravity.record_sink.JsonFileRecordSink`), so
+(``<keys-out>.<H>.swaprec.json``, through :class:`~pyrxd.gravity.record_sink.JsonFileRecordSink`), so
 the tests write it the same way.
 """
 
@@ -13,7 +13,7 @@ from typing import Any
 
 from pyrxd.btc_wallet import taproot as t
 from pyrxd.eth_wallet.locator import Erc20HtlcLocator, EthHtlcLocator
-from pyrxd.gravity.record_sink import JsonFileRecordSink
+from pyrxd.gravity.record_sink import JsonFileRecordSink, swap_record_path
 from pyrxd.gravity.swap_state import NegotiatedTerms, RecordRole, SwapRecord, SwapState
 
 
@@ -50,7 +50,7 @@ def eth_record(
 
 
 def write_record(swap_file: Path, record: SwapRecord) -> Path:
-    """Persist *record* where the ETH runners do: ``<swap_file>.swaprec.json``."""
-    path = Path(str(swap_file) + ".swaprec.json")
+    """Persist *record* where the ETH runners do: ``<swap_file>.<H>.swaprec.json``."""
+    path = swap_record_path(swap_file, record.terms.hashlock)
     asyncio.run(JsonFileRecordSink(path)(record))
     return path
