@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 import ssl
 from typing import Any
 
@@ -47,6 +48,11 @@ from tests.test_verify_cli_block_verification import REFERENCE, Chain, _checkpoi
 SHIPPED = tuple(e.url for e in SHIPPED_ENDPOINTS["mainnet"])
 FIRST, OTHER_OPERATOR, SECOND = SHIPPED
 MARK = Chain(REFERENCE)
+
+
+def _hosts_in(text: str) -> set[str]:
+    """The whole host of every ``wss://`` URL printed in ``text``."""
+    return set(re.findall(r"wss://([A-Za-z0-9.-]+)", text))
 
 
 def test_the_shipped_shape_these_tests_stand_on() -> None:
@@ -254,7 +260,7 @@ def test_a_credential_in_a_fallback_url_is_not_printed(monkeypatch, tmp_path) ->
     Net(monkeypatch, up={OTHER_OPERATOR: _mark_answers()}, down={one: "tls", two: "tls"})
     r = _verify(tmp_path, config=_servers_config(one, OTHER_OPERATOR, two), json_out=False)
     assert r.exit_code == 2, r.output
-    assert "k1.radiant4people.com" in r.output and "k2.radiant4people.com" in r.output
+    assert {"k1.radiant4people.com", "k2.radiant4people.com"} <= _hosts_in(r.output), r.output
     assert "SEKRIT" not in r.output
 
 
@@ -791,7 +797,7 @@ def test_setup_redacts_the_urls_it_could_not_reach(monkeypatch, tmp_path) -> Non
     Net(monkeypatch, up={}, down={_CRED_ONE: "tls", _CRED_TWO: "tls"})
     (tmp_path / "c.toml").write_text(_servers_config(_CRED_ONE, _CRED_TWO))
     out = _setup(monkeypatch, tmp_path).output
-    assert "NOT reachable" in out and "k1.radiant4people.com" in out and "k2.radiant4people.com" in out
+    assert "NOT reachable" in out and {"k1.radiant4people.com", "k2.radiant4people.com"} <= _hosts_in(out), out
     assert "SEKRIT" not in out, out
 
 
@@ -799,7 +805,7 @@ def test_setup_redacts_the_urls_it_skipped(monkeypatch, tmp_path) -> None:
     Net(monkeypatch, up={_CRED_TWO: _tip_only}, down={_CRED_ONE: "tls"})
     (tmp_path / "c.toml").write_text(_servers_config(_CRED_ONE, _CRED_TWO))
     out = _setup(monkeypatch, tmp_path).output
-    assert "(skipped " in out and "k1.radiant4people.com" in out
+    assert "(skipped " in out and {"k1.radiant4people.com"} <= _hosts_in(out), out
     assert "SEKRIT" not in out, out
 
 
