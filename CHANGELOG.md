@@ -28,6 +28,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A covenant with a large UTXO listing is still found.** `ElectrumXClient` accepts replies up to
+  its own 10 MB limit (the websocket library's 1 MiB default applied before), counts that limit in
+  bytes, and refuses a larger reply with "exceeds maximum allowed size". When the listing for a
+  covenant cannot be read and its outpoint is already recorded, `find_covenant_utxo` reads the
+  recorded transaction instead and checks its hash, script and value. That read does not show the
+  output is unspent; a node refuses a second spend.
 - **The watchtower pages an unrecorded BTC fund once it is too late to refund (#982).** A fund that
   had not engaged was watched in silence even past t_rxd. The tower now pages `PAGE_SQUEEZED`
   (CRITICAL; situations `unrecorded_fund_too_late`, `unrecorded_fund_too_late_confirmed`,

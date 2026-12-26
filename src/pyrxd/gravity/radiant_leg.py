@@ -685,6 +685,16 @@ class RadiantChainIO:
         element is a :data:`~pyrxd.security.units.ChainHeight` — the height the covenant was
         MINED at, never a confirmation depth; the two sort in opposite directions and the
         earliest-confirmed rule below inverts under the wrong one.
+
+        WHEN THE LISTING FAILS (``NetworkError``; a TLS pin mismatch is raised as it is) and
+        ``pin_outpoint`` is given, the pinned transaction is read instead: its bytes must hash to
+        the pinned txid, the pinned output must pay ``spk`` and, when ``expected_value`` is given,
+        carry it. That read does NOT show the output is UNSPENT: a spent output is returned too,
+        and the node refuses a transaction that spends it again. The height is derived as
+        ``tip - confirmations + 1`` (0 when unconfirmed), with the tip read first, so a block mined
+        between the two reads makes it lower, never higher. A client without ``get_transaction``
+        and ``get_tip_height``, or a read that fails, raises the listing's error. A listing that
+        ANSWERS without the pin is refused.
         """
         import hashlib
 
@@ -697,7 +707,14 @@ class RadiantChainIO:
         if callable(register):
             register(bytes(spk))
         script_hash = hashlib.sha256(bytes(spk)).digest()[::-1]
-        utxos = await self._client.get_utxos(script_hash)
+        try:
+            utxos = await self._client.get_utxos(script_hash)
+        except TlsPinMismatchError:
+            raise
+        except NetworkError as exc:
+            if pin_outpoint is None:
+                raise
+            return await self._read_pinned_output(bytes(spk), pin_outpoint, expected_value, exc)
         if not utxos:
             raise NetworkError("no UTXO found for the covenant scriptPubKey (not yet funded / wrong SPK)")
         if expected_value is not None:
@@ -750,6 +767,49 @@ class RadiantChainIO:
             )
         u = utxos[0]
         return f"{u.tx_hash}:{u.tx_pos}", PhotonValue(int(u.value)), ChainHeight(int(u.height))
+
+    async def _read_pinned_output(
+        self, spk: bytes, pin_outpoint: str, expected_value: PhotonValue | None, listing_error: NetworkError
+    ) -> tuple[str, PhotonValue, ChainHeight]:
+        """:meth:`find_covenant_utxo`'s answer from the pinned transaction, after its listing failed."""
+        from pyrxd.transaction.transaction import Transaction
+
+        read_raw = getattr(self._client, "get_transaction", None)
+        read_tip = getattr(self._client, "get_tip_height", None)
+        if not callable(read_raw) or not callable(read_tip):
+            raise listing_error
+        txid, vout = _split_outpoint(pin_outpoint)
+        try:
+            raw = bytes(await read_raw(Txid(txid)))
+            # Tip before depth: see the height note in find_covenant_utxo.
+            tip = finite_int(await read_tip())
+            depth = await self.confirmations(txid)
+        except TlsPinMismatchError:
+            raise
+        except (NetworkError, ValueError) as exc:
+            _LOG.warning("could not read the recorded covenant transaction %s either: %s", txid, exc)
+            raise listing_error from exc
+        refused = f"the covenant listing failed and the recorded covenant outpoint {pin_outpoint}"
+        if hash256(raw)[::-1].hex() != txid:
+            raise NetworkError(f"{refused} was served bytes that do not hash to its txid; fail-closed")
+        tx = Transaction.from_hex(raw)
+        if tx is None or vout >= len(tx.outputs):
+            raise NetworkError(f"{refused} is not an output of its transaction; fail-closed")
+        output = tx.outputs[vout]
+        if output.locking_script.serialize() != spk:
+            raise NetworkError(f"{refused} does not pay this scriptPubKey; fail-closed")
+        if expected_value is not None and output.satoshis != int(expected_value):
+            raise NetworkError("no covenant UTXO matches the expected carrier value; fail-closed")
+        height = tip - depth + 1 if depth > 0 else 0
+        if depth > 0 and height <= 0:
+            raise NetworkError(f"{refused} is reported deeper than the chain; fail-closed")
+        _LOG.warning(
+            "covenant listing failed (%s); read the recorded outpoint %s from its transaction instead. "
+            "This does not show the output is unspent.",
+            listing_error,
+            pin_outpoint,
+        )
+        return pin_outpoint, PhotonValue(int(output.satoshis)), ChainHeight(height)
 
     async def funding_evidence(
         self, outpoint: str, height: int, *, header_ranges: tuple[tuple[int, int], ...]
