@@ -33,7 +33,7 @@ from pyrxd.gravity.swap_state import NegotiatedTerms, RecordRole, SwapRecord, Sw
 from pyrxd.gravity.watch import CallbackAlertChannel, Decision, ExecOutcome, Intent, adapters, claim_arming
 from pyrxd.gravity.watch import run as w
 from pyrxd.gravity.watch.claim_context import write_claim_context
-from pyrxd.gravity.watch.claim_fee_pool import MAX_FETCHED_CANDIDATES, load_claim_fee_pool
+from pyrxd.gravity.watch.claim_fee_pool import MAX_FEE_TX_BYTES, MAX_FETCHED_CANDIDATES, load_claim_fee_pool
 from pyrxd.gravity.watch.executor import PresignedRefund
 from pyrxd.hash import hash256
 from pyrxd.keys import PrivateKey
@@ -1604,6 +1604,30 @@ def test_the_deadline_ends_a_shared_read_in_flight_without_leftovers(caplog, at)
     assert liar.fetched.count(stuck) == 1
     assert sum("not proven within 10 s" in r.getMessage() for r in caplog.records) > 0
     assert [r.getMessage() for r in caplog.records if r.name == "asyncio" and r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.parametrize("count", [8, 40, 1600])
+@_AT
+def test_one_oversized_transaction_does_not_crowd_out_the_real_input(caplog, at, count) -> None:
+    """Every server lists its outputs, and one never answers for it."""
+    wif, spk, ops, real = _fee_wallet()
+    tx = Transaction(
+        tx_inputs=[
+            TransactionInput(source_txid=os.urandom(32).hex(), source_output_index=0, unlocking_script=Script(b""))
+        ],
+        tx_outputs=[TransactionOutput(Script(spk), _DUST_LISTED_AS)] * count
+        + [TransactionOutput(Script(bytes(MAX_FEE_TX_BYTES)), 0)],
+    )
+    raw = tx.serialize()
+    big = hash256(raw)[::-1].hex()
+    for op in ops:
+        op.txs[big] = raw
+        op.listing += [UtxoRecord(tx_hash=big, tx_pos=v, value=_DUST_LISTED_AS, height=5) for v in range(count)]
+    ops[at].hangs_on = {big}
+    pool = _warp(_load_pool(wif, ops))
+    assert pool.next_fee_input().txid == real and pool.remaining_inputs == 0
+    assert [op.fetched.count(big) for op in ops] == [1, 1, 1]
+    assert f"larger than {MAX_FEE_TX_BYTES} bytes" in caplog.text
 
 
 def test_two_operators_giving_different_values_do_not_vouch(caplog) -> None:

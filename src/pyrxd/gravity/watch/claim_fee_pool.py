@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 #: signature varies by a few bytes; tests/test_claim_fee_pool.py builds claims and compares.
 RXD_CLAIM_TX_BYTES = 267
 
-#: A raw transaction larger than this is neither hashed nor parsed.
+#: A raw transaction larger than this is not parsed, and its outputs are not used.
 MAX_FEE_TX_BYTES = 100_000
 
 #: Each queue stops once this many of its outputs are proven. An output that fails does not count.
@@ -50,6 +50,10 @@ _PROVE_TIMEOUT_S = 10.0
 #: At most this many skipped outputs are named in one message.
 _NAMED_SKIPS = 5
 _COINBASE = "a coinbase output cannot be spent until it is mature, and this tool does not track that"
+
+_TOO_LARGE = (
+    f"the raw transaction is larger than {MAX_FEE_TX_BYTES} bytes; send the output again in a smaller transaction"
+)
 
 _COMPRESSED_PUBKEY_BYTES = 33
 _READ_TIMEOUT_S = 15.0
@@ -95,8 +99,8 @@ _Outputs = tuple[int | None, ...]
 async def _from_served(clients: Sequence[Any], txid: str, spk: bytes) -> tuple[_Outputs | str, bool]:
     """``(outputs or why not, whether that was read from bytes that hash to txid)``.
 
-    Every client is asked at once and the first bytes that are within :data:`MAX_FEE_TX_BYTES` and
-    hash to ``txid`` are used, so one client that hangs delays nothing another can serve.
+    Every client is asked at once and the first bytes that hash to ``txid`` settle it, so one client
+    that hangs delays nothing another can serve. Above :data:`MAX_FEE_TX_BYTES` they are not parsed.
     """
     reason = "no operator served the raw transaction"
     asked = [asyncio.ensure_future(_served(client, txid)) for client in clients]
@@ -105,15 +109,12 @@ async def _from_served(clients: Sequence[Any], txid: str, spk: bytes) -> tuple[_
             raw = await next_answer
             if raw is None:
                 continue
-            if len(raw) > MAX_FEE_TX_BYTES:
-                reason = (
-                    f"the raw transaction served is larger than {MAX_FEE_TX_BYTES} bytes; "
-                    "send the output again in a smaller transaction"
-                )
-                continue
             if hash256(raw)[::-1].hex() != txid:
                 reason = "the raw transaction served does not hash to the txid"
                 continue
+            if len(raw) > MAX_FEE_TX_BYTES:
+                # Final: these are the transaction's bytes, so no other client has a smaller answer.
+                return _TOO_LARGE, True
             tx = Transaction.from_hex(raw)
             if tx is None:
                 return "the raw transaction does not parse", True
