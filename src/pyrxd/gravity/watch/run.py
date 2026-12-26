@@ -20,7 +20,7 @@ Backends:
 Example (console script, installed with the package):
     pyrxd-watchtower \
         --records-dir ~/.pyrxd/watchtower/swaps \
-        --rxd-electrumx-url wss://electrumx.radiant4people.com:50022 \
+        --rxd-electrumx-url wss://electrumx2.radiant4people.com:50022 \
         --poll-interval-s 30
 
 Also runnable in-tree as ``python scripts/watchtower_run.py`` (a thin back-compat shim

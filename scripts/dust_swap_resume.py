@@ -73,12 +73,13 @@ from radiant_mainnet_chainio import SshTrRadiantClient
 _MAINNET_BTC_API = "https://mempool.space/api"
 
 
-def _funding_txid_from_record(keys_out: str) -> str:
-    """The BTC HTLC funding txid the forward run recorded in its swap record (pending or funded)."""
-    from pyrxd.gravity.record_sink import JsonFileRecordSink
+def _funding_txid_from_record(keys_out: str, hashlock: bytes) -> str:
+    """The BTC HTLC funding txid the forward run recorded in this swap's record (pending or funded)."""
+    from pyrxd.gravity.record_sink import swap_record_sink
 
-    path = str(Path(keys_out).expanduser()) + ".swaprec.json"
-    rec = JsonFileRecordSink(path).load_record()
+    sink = swap_record_sink(keys_out, hashlock)
+    path = sink.found_at
+    rec = sink.load_record()
     if rec is None:
         raise SystemExit(f"no --btc-htlc-funding-txid given and no swap record at {path}")
     if rec.counterchain_locator is not None:
@@ -189,7 +190,7 @@ async def resume(args) -> None:
             f"rebuilt HTLC address {htlc.address} != persisted {keys['btc_htlc_address']}; "
             "t_btc/keys drift — refusing to operate on the wrong taproot key"
         )
-    funding_txid = args.btc_htlc_funding_txid or _funding_txid_from_record(args.keys_out)
+    funding_txid = args.btc_htlc_funding_txid or _funding_txid_from_record(args.keys_out, h)
     on_chain_amount = await btc_reader.read_output_amount_sats(funding_txid, 0, min_confirmations=1)
     if on_chain_amount != terms.btc_sats:
         raise SystemExit(f"on-chain HTLC amount {on_chain_amount} != terms {terms.btc_sats}")
@@ -238,9 +239,9 @@ async def resume(args) -> None:
     )
     # The forward run's persisted record, merged with this rebuild (#850 PR R): fields it holds are
     # kept, the rebuild fills only what it lacks, and different terms or a different locator refuse.
-    from pyrxd.gravity.record_sink import JsonFileRecordSink
+    from pyrxd.gravity.record_sink import swap_record_sink
 
-    sink = JsonFileRecordSink(str(Path(args.keys_out).expanduser()) + ".swaprec.json")
+    sink = swap_record_sink(args.keys_out, h)
     record = merge_with_persisted_record(
         sink,
         rebuilt,
@@ -402,7 +403,7 @@ def _parse_args(argv):
     ap.add_argument(
         "--btc-htlc-funding-txid",
         default=None,
-        help="the confirmed HTLC funding txid (default: read from <keys-out>.swaprec.json, where "
+        help="the confirmed HTLC funding txid (default: read from <keys-out>.<H>.swaprec.json, where "
         "dust_swap_run.py records the funding transaction before broadcasting it)",
     )
     ap.add_argument(

@@ -22,6 +22,7 @@ the daemon shell so the brain stays unit-testable with fakes.
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -58,6 +59,8 @@ __all__ = [
     "EthClaimStatus",
     "RxdChainSource",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -324,23 +327,32 @@ class ChainObserver(Observer):
 
         The outpoint is output 0 of the record's own bytes (:func:`unrecorded_btc_fund_locator`; a
         record whose bytes do not pay its HTLC raises, and the reconciler pages it). It is watched as a
-        recorded lock is, over the record viewed at BTC_LOCKED. The covenant is read only once the BTC
-        side gives a reason (:func:`unrecorded_fund_engaged`): before that a healthy fund in flight
-        would turn an RXD source below quorum into a page every tick (Mythos review of #891, F3)."""
+        recorded lock is, over the record viewed at BTC_LOCKED. The covenant's lock height is read only
+        once the BTC side gives a reason (:func:`unrecorded_fund_engaged`): before that a healthy fund in
+        flight would turn an RXD source below quorum into a page every tick (Mythos review of #891, F3).
+        The covenant's depth by quorum, for the too-late rule (#982), is read on every tick, and a
+        failed read of it pages nothing."""
         locator = unrecorded_btc_fund_locator(record, network=self._btc_network)
         view = unrecorded_lock_view(record, locator)
         tip = await self._rxd.tip_height()
         deepest = await self._deepest_funding_confirmations(locator.funding_outpoint.txid)
-        fields = await self._observe_btc(view, None)
+        fields = await self._observe_btc(view, None, unrecorded=True)
+        spend_seen = bool(fields["maker_has_claimed_btc"] or fields.get("btc_spenders_named", False))
         engaged = unrecorded_fund_engaged(
             record,
-            spend_seen=bool(fields["maker_has_claimed_btc"] or fields.get("btc_spenders_named", False)),
+            spend_seen=spend_seen,
             deepest_confirmations=deepest,
             grace_blocks=self._unrecorded_grace,
         )
         asset_locked: ChainHeight | None = None
+        vouched: Confirmations | None = None
         if engaged:
             tip, asset_locked = await self._asset_lock(view, tip)
+        # For the too-late rule (#982) on every tick, however deep the fund and whatever a source says
+        # spends it: the deepest source alone must not take the page away (review of #1058, finding 1),
+        # a fund a quorum sees engaged can still be too late (re-review, finding 3), and one source naming
+        # a spender must not either (re-review 2, R1). A failed read pages nothing.
+        vouched = await self._covenant_confirmations_by_quorum(view)
         return Observations(
             now_rxd_height=tip,
             asset_locked_at_height=asset_locked,
@@ -348,8 +360,29 @@ class ChainObserver(Observer):
             btc_unrecorded_fund=True,
             btc_unrecorded_fund_deepest=deepest,
             btc_unrecorded_fund_grace_blocks=self._unrecorded_grace,
+            btc_unrecorded_fund_covenant_confs=vouched,
             **fields,
         )
+
+    async def _covenant_confirmations_by_quorum(self, record: SwapRecord) -> Confirmations | None:
+        """The covenant's depth as a quorum of RXD sources vouches for it, for an unrecorded fund's
+        too-late rule (#982), or ``None``. Read only through the source's optional
+        ``covenant_confirmations_by_quorum`` (:class:`~pyrxd.gravity.watch.adapters.MultiSourceRxdChainSource`):
+        a single source, or one without it, reads nothing here. A failed read is ``None`` and pages
+        nothing: an RXD source below quorum must not page a healthy fund every tick
+        (Mythos review of #891, F3), so this read can raise a page, never an error."""
+        outpoint = record.radiant_covenant_outpoint
+        read = getattr(self._rxd, "covenant_confirmations_by_quorum", None)
+        if outpoint is None or not callable(read):
+            return None
+        try:
+            got = await read(outpoint)
+        except Exception as exc:  # below quorum, or a transport error: silent, as before #982
+            logger.info("covenant depth by quorum unread for an unrecorded BTC fund (%s)", exc)
+            return None
+        if got is None or isinstance(got, bool) or not isinstance(got, int) or got < 1:
+            return None
+        return Confirmations(int(got))
 
     async def _deepest_funding_confirmations(self, funding_txid: str) -> Confirmations | None:
         """The deepest depth any one BTC source reports for *funding_txid* (``None`` when none answers);
@@ -391,9 +424,14 @@ class ChainObserver(Observer):
                 asset_locked = ChainHeight(candidate)
         return tip, asset_locked
 
-    async def _observe_btc(self, record: SwapRecord, asset_locked: ChainHeight | None) -> dict[str, Any]:
+    async def _observe_btc(
+        self, record: SwapRecord, asset_locked: ChainHeight | None, *, unrecorded: bool = False
+    ) -> dict[str, Any]:
         """The BTC counter-leg fields of :class:`Observations` for *record* (its claim, the claim's
-        depth, the funding depth when a refund is in view, and the spender classification)."""
+        depth, the funding depth when a refund is in view, and the spender classification). For an
+        *unrecorded* fund, a claim whose depth no quorum can read leaves the depth unread instead of
+        raising: one source serving a spender no other source knows must not turn the #982 page into a
+        reconcile error (Mythos review of #1058, F2); decide() pages such a claim as unassessable."""
         if self._btc is None:
             raise ValidationError("ChainObserver has no BtcClaimSource for a BTC swap")
         maker_claimed = False
@@ -417,7 +455,12 @@ class ChainObserver(Observer):
                     spend.get("btc_disposition") is BtcDispositionKind.REFUNDED and not spend.get("btc_single_source")
                 )
             ):
-                btc_confs = await self._btc.confirmations(claim_txid)
+                try:
+                    btc_confs = await self._btc.confirmations(claim_txid)
+                except NetworkError as exc:
+                    if not unrecorded:
+                        raise
+                    logger.info("claim depth unread for an unrecorded BTC fund (%s)", exc)
             # BTC-refund maturity: read the FUNDING outpoint depth ONLY when heading toward a BTC refund
             # (avoids a per-tick quorum round-trip for every swap on every tick). decide() gates the
             # autonomous refund on funding >= t_btc; a None here keeps decide() fail-closed. At

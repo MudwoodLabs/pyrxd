@@ -1615,7 +1615,7 @@ class TestBothRolesReDeriveTheSameCovenant:
 # ---------------------------------------------------------------------------
 #
 # Before PR R every recovery phase built a FRESH record from the exchange files, and the coordinator
-# persisted it over `<local_out>.swaprec.json`, dropping whatever an earlier phase had saved (#850
+# persisted it over `<local_out>.swaprec.json` (today `<local_out>.<H>.swaprec.json`), dropping whatever an earlier phase had saved (#850
 # review B1). These drive the RUNNER ENTRY POINTS: each run loads a fresh copy of the script module,
 # and the record is read back from disk through a new sink after every run.
 
@@ -1626,7 +1626,10 @@ _OVERRIDE_STATEMENT = "single-operator depth accepted up to 5 RXD by user overri
 
 
 def _record_path(args) -> Path:
-    return Path(str(Path(args.local_out).expanduser()) + ".swaprec.json")
+    from pyrxd.gravity.record_sink import swap_record_path
+
+    envelope = json.loads((Path(args.io) / "envelope.json").read_text())
+    return swap_record_path(args.local_out, bytes.fromhex(envelope["terms"]["hashlock"]))
 
 
 def _read_back(args):
@@ -2976,7 +2979,7 @@ class TestDustSwapResumeMergesThroughTheScript:
         return seen[0]
 
     async def test_the_persisted_fields_reach_the_coordinator(self, tmp_path, monkeypatch):
-        from pyrxd.gravity.record_sink import JsonFileRecordSink
+        from pyrxd.gravity.record_sink import JsonFileRecordSink, swap_record_path
 
         keys, htlc = self._keys(tmp_path)
         rebuilt = await self._resume(keys, htlc, monkeypatch)  # no record yet: the rebuild as before
@@ -2987,7 +2990,7 @@ class TestDustSwapResumeMergesThroughTheScript:
             radiant_covenant_spk_hex="51",
             single_operator_override=_OVERRIDE_STATEMENT,
         )
-        await JsonFileRecordSink(str(keys) + ".swaprec.json")(persisted)
+        await JsonFileRecordSink(swap_record_path(keys, rebuilt.terms.hashlock))(persisted)
         merged = await self._resume(keys, htlc, monkeypatch)
         assert merged.radiant_covenant_outpoint == "cc" * 32 + ":0"
         assert merged.single_operator_override == _OVERRIDE_STATEMENT
@@ -2997,7 +3000,7 @@ class TestDustSwapResumeMergesThroughTheScript:
         """The resume drives the reveal and the claims; with no ``persist=`` none of it reached the file
         (pre-release review F3). The coordinator must get a sink, and a write through it must land in
         the record the next process reads, the same file the merge read from."""
-        from pyrxd.gravity.record_sink import JsonFileRecordSink
+        from pyrxd.gravity.record_sink import JsonFileRecordSink, swap_record_path
 
         keys, htlc = self._keys(tmp_path)
         mod = _load("dust_swap_resume")
@@ -3015,15 +3018,16 @@ class TestDustSwapResumeMergesThroughTheScript:
         sink = handed.get("persist")
         assert sink is not None, "the resume coordinator persists nothing"
         await sink(handed["record"].with_state(SwapState.BOTH_LOCKED))
-        assert JsonFileRecordSink(str(keys) + ".swaprec.json").load_record().state is SwapState.BOTH_LOCKED
+        written = JsonFileRecordSink(swap_record_path(keys, handed["record"].terms.hashlock)).load_record()
+        assert written.state is SwapState.BOTH_LOCKED
 
     async def test_different_terms_refuse_before_the_coordinator(self, tmp_path, monkeypatch):
-        from pyrxd.gravity.record_sink import JsonFileRecordSink
+        from pyrxd.gravity.record_sink import JsonFileRecordSink, swap_record_path
 
         keys, htlc = self._keys(tmp_path)
         rebuilt = await self._resume(keys, htlc, monkeypatch)
         other = dataclasses.replace(rebuilt.terms, radiant_amount=rebuilt.terms.radiant_amount + 1)
-        await JsonFileRecordSink(str(keys) + ".swaprec.json")(dataclasses.replace(rebuilt, terms=other))
+        await JsonFileRecordSink(swap_record_path(keys, other.hashlock))(dataclasses.replace(rebuilt, terms=other))
         mod = _load("dust_swap_resume")
         seen: list = []
         self._wire(mod, monkeypatch, htlc, seen)

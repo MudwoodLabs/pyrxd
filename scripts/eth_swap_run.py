@@ -96,7 +96,7 @@ from pyrxd.gravity.eth_rxd_timelock import CrossClockMargin, eth_absolute_to_rxd
 from pyrxd.gravity.funding_spv import DEFAULT_ELAPSED_BOUND_POLICY
 from pyrxd.gravity.htlc_covenant import build_htlc_covenant_ft, build_htlc_covenant_nft, build_htlc_covenant_rxd
 from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg, RxinDexerRefAdapter
-from pyrxd.gravity.record_sink import FileFundLock, JsonFileRecordSink
+from pyrxd.gravity.record_sink import FileFundLock, swap_record_sink
 from pyrxd.gravity.swap_coordinator import (
     ESTIMATED_RXD_CLAIM_BURIAL_BLOCKS,
     CoordinatorConfig,
@@ -1428,7 +1428,7 @@ async def run_sepolia_dust(args: argparse.Namespace) -> None:
                 # An ETH contract address depends on the deployer's nonce and exists nowhere until the
                 # deploy receipt returns, so this hook is the ONLY thing that makes a mid-fund crash
                 # recoverable. The coordinator refuses an ETH counter-leg without it.
-                persist=JsonFileRecordSink(str(Path(args.keys_out).expanduser()) + ".swaprec.json"),
+                persist=swap_record_sink(args.keys_out, terms.hashlock),
                 config=cfg,
                 # The ETH deadline is absolute, so the coordinator judges its ordering against t_rxd
                 # from the clock when it is built (a NEGOTIATED record on mainnet Radiant).
@@ -1463,11 +1463,7 @@ async def run_sepolia_dust(args: argparse.Namespace) -> None:
         )
         # On a resume the swap may be past NEGOTIATED; the preflight then builds on the persisted
         # record, so an in-flight swap is not refused the negotiation-time checks it already passed.
-        persisted = (
-            JsonFileRecordSink(str(Path(args.keys_out).expanduser()) + ".swaprec.json").load_record()
-            if args.resume
-            else None
-        )
+        persisted = swap_record_sink(args.keys_out, pre_terms.hashlock).load_record() if args.resume else None
         # On a resume the covenant may already be funded (and deep): read its depth, so the
         # coordinator does not project the whole wait for a funding that already exists.
         funding_confs = (
@@ -1596,7 +1592,7 @@ async def run_sepolia_dust(args: argparse.Namespace) -> None:
         # believed the swap had not started while the durable record said otherwise. That is why
         # `resume_interrupted_fund` was the ONLY resumable point — anything past the fund had a record
         # the coordinator never read, and the run could not continue from it.
-        _sink = JsonFileRecordSink(str(Path(args.keys_out).expanduser()) + ".swaprec.json")
+        _sink = swap_record_sink(args.keys_out, terms.hashlock)
         _loaded = _sink.load_record() if args.resume else None
         if _loaded is not None:
             print(f"  RESUMED record: state={_loaded.state.value}")
@@ -1680,7 +1676,7 @@ async def run_sepolia_dust(args: argparse.Namespace) -> None:
             f"taker_funds_btc: deploy+fund the {_asset} HTLC on {_eth_chain.name} (taker pays gas)",
             auto_yes=args.yes,
         )
-        _swaprec = Path(str(Path(args.keys_out).expanduser()) + ".swaprec.json")
+        _swaprec = swap_record_sink(args.keys_out, terms.hashlock)
         _already_funded = (
             _loaded is not None
             and _loaded.state != SwapState.NEGOTIATED
@@ -1692,7 +1688,7 @@ async def run_sepolia_dust(args: argparse.Namespace) -> None:
             # rightly refuses a record with no pending deploy. Continue from where the swap is.
             rec = _loaded
             print(f"  counter leg already funded ({rec.counterchain_locator.contract_address}) — skipping the fund")
-        elif args.resume and not _swaprec.exists():
+        elif args.resume and _swaprec.load() is None:
             # RESUME MEANS "continue from wherever this swap actually is", and that is not always
             # mid-fund. The covenant can be funded while the ETH fund never started — which is
             # exactly what happens when the pre-lock gate refuses a shallow covenant and you come
@@ -1701,14 +1697,14 @@ async def run_sepolia_dust(args: argparse.Namespace) -> None:
             # ("resuming into a fresh fund would deploy a second HTLC").
             print("  --resume: covenant funded, ETH fund never started -> taking the FORWARD path")
             rec = await coord.taker_funds_btc(terms, now_unix_s=int(time.time()))
-        elif args.resume and _swaprec.exists():
+        elif args.resume and _swaprec.load() is not None:
             # THE READ SIDE. Loads the record the interrupted run persisted and completes the fund
             # it describes — reusing the deployed contract and the pinned nonce, so a retry cannot
             # deploy a second HTLC or send a second transfer. Without this entry point the durable
             # record was written and never read, and every guard on the resume path was unreachable.
             rec = await coord.resume_interrupted_fund(
                 terms,
-                sink=JsonFileRecordSink(str(Path(args.keys_out).expanduser()) + ".swaprec.json"),
+                sink=swap_record_sink(args.keys_out, terms.hashlock),
                 now_unix_s=int(time.time()),
             )
         else:

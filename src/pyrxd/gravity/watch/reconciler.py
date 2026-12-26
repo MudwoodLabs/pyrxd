@@ -35,6 +35,7 @@ from pyrxd.gravity.swap_state import SwapRecord
 from pyrxd.gravity.watch.decide import (
     SITUATION_ARMED_BTC_REFUND,
     SITUATION_CLAIM_RACE,
+    SITUATION_UNRECORDED_FUND_PREFIX,
     Decision,
     Intent,
     LegacyCheck,
@@ -44,7 +45,7 @@ from pyrxd.gravity.watch.decide import (
     decide_legacy,
 )
 from pyrxd.gravity.watch.executor import ExecOutcome, ExecReason, Executor, NullExecutor, take_exec_reason
-from pyrxd.security.errors import ValidationError
+from pyrxd.security.errors import TransportError, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -446,11 +447,14 @@ class Reconciler:
         page used to silence the swap for as long as the fault lasted: a refund that became due or
         runnable meanwhile paged nothing (re-review of the 0.27 fixes, F-1). A new error class, or each
         further :func:`reconcile_error_repage_s` of the same fault, is a new situation, so an ACK holds
-        for one class and at most one safety window."""
+        for one class and at most one safety window. A :class:`TransportError` counts as ``NetworkError``."""
         now = self._clock()
         since = self._error_since.setdefault(swap_id, now)
         period = int((now - since) // self._error_repage_s)
-        return f"{SITUATION_RECONCILE_ERROR}:{type(exc).__name__}:{period}"
+        # A transport failure was a plain NetworkError before TransportError existed. Keeping that key
+        # keeps one ACK covering both when a source alternates between them.
+        name = "NetworkError" if isinstance(exc, TransportError) else type(exc).__name__
+        return f"{SITUATION_RECONCILE_ERROR}:{name}:{period}"
 
     def _claim_situation(self, swap_id: str, situation: str) -> str:
         """The armed claim page's situation, with how many :func:`reconcile_error_repage_s` bounds it has
@@ -527,6 +531,15 @@ class Reconciler:
                         decision,
                         reason=decision.reason + _executor_outcome_note(executed),
                         situation=f"{SITUATION_ARMED_BTC_REFUND}:{executed.value if executed is not None else 'none'}",
+                    )
+                elif (decision.situation or "").startswith(SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE):
+                    # An unrecorded fund's claim page, assessable or not (its form starts with
+                    # claim_race), keeps one situation for as long as one source names the spender, so an
+                    # ACK of it would hold until t_rxd and past it, over the refund pages it pre-empts.
+                    # Each further bound is a new situation, as for an armed claim (final re-review of
+                    # #1058, 1; re-review of that round, 1).
+                    decision = dataclasses.replace(
+                        decision, situation=self._claim_situation(swap_id, decision.situation or "")
                     )
                 delivered = await self._safe_handle(swap_id, decision)
                 return ReconcileResult(swap_id, decision, alert_delivered=delivered, executed=executed)

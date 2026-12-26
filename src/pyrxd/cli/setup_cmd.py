@@ -18,6 +18,7 @@ import socket
 import click
 
 from ..network.redaction import redacted_url
+from ..security.errors import ValidationError
 from . import config as _config
 from .context import CliContext
 from .format import emit
@@ -61,6 +62,38 @@ async def _probe_electrumx(url: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def _configured_urls(ctx: CliContext) -> list[str]:
+    """Every endpoint URL configured for the selected network, in the order they are used."""
+    if ctx.config.endpoint_gap is None:
+        try:
+            return [e.url for e in ctx.config.require_profile().endpoints]
+        except ValidationError:  # a malformed list: probe the display URL, as before
+            pass
+    return [ctx.electrumx_url]
+
+
+async def _first_reachable(urls: list[str]) -> str | None:
+    """The first of *urls*, in order, that passes :func:`_probe_electrumx`, or ``None``.
+
+    The first is asked alone. Only if it fails are the others asked, all at once, so several
+    unresponsive servers are waited for together rather than one after another.
+    """
+    if not urls:
+        return None
+    if await _probe_electrumx(urls[0]):
+        return urls[0]
+    probes = [asyncio.ensure_future(_probe_electrumx(url)) for url in urls[1:]]
+    try:
+        for url, probe in zip(urls[1:], probes):
+            if await probe:
+                return url
+        return None
+    finally:
+        for probe in probes:
+            probe.cancel()
+        await asyncio.gather(*probes, return_exceptions=True)
 
 
 # --coin-type choices, mapped to the wallet each value is for (Avian-UI
@@ -138,7 +171,9 @@ def setup_cmd(ctx: CliContext, no_interactive: bool, coin_type: str | None) -> N
     has_node = _probe_local_node()
 
     # 3. ElectrumX probe.
-    has_electrumx = asyncio.run(_probe_electrumx(ctx.electrumx_url))
+    urls = _configured_urls(ctx)
+    answered = asyncio.run(_first_reachable(urls))
+    has_electrumx = answered is not None
 
     # 4. Wallet presence.
     wallet_path = ctx.wallet_path
@@ -151,6 +186,7 @@ def setup_cmd(ctx: CliContext, no_interactive: bool, coin_type: str | None) -> N
         "node_reachable": has_node,
         "electrumx_url": redacted_url(ctx.electrumx_url) if ctx.electrumx_url else "",
         "electrumx_reachable": has_electrumx,
+        "electrumx_answered_url": redacted_url(answered) if answered else "",
         "wallet_path": str(wallet_path),
         "wallet_exists": has_wallet,
         "coin_type": coin_type_int,
@@ -171,7 +207,13 @@ def setup_cmd(ctx: CliContext, no_interactive: bool, coin_type: str | None) -> N
     click.echo("\npyrxd setup status:")
     click.echo(f"  config:    {config_path} {'(exists)' if config_existed else '(written with defaults)'}")
     click.echo(f"  node:      {_NODE_PROBE_HOST}:{_NODE_PROBE_PORT} {'reachable' if has_node else 'NOT reachable'}")
-    click.echo(f"  electrumx: {redacted_url(ctx.electrumx_url)} {'reachable' if has_electrumx else 'NOT reachable'}")
+    if answered is None:
+        tried = ", ".join(redacted_url(u) for u in urls if u) or redacted_url(ctx.electrumx_url)
+        click.echo(f"  electrumx: {tried} NOT reachable")
+    else:
+        passed = ", ".join(redacted_url(u) for u in urls[: urls.index(answered)])
+        note = f" (skipped {passed}: no usable reply to the probe)" if passed else ""
+        click.echo(f"  electrumx: {redacted_url(answered)} reachable{note}")
     click.echo(f"  wallet:    {wallet_path} {'(exists)' if has_wallet else '(missing)'}")
     click.echo(f"  coin type: {coin_type_int}  (new wallets derive at m/44'/{coin_type_int}'/0')")
 
