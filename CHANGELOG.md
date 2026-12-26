@@ -33,8 +33,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `claim_status`, checks each on its own, and uses the depth of the deepest one that passes. New and
   off by default: `corroborate_acceptance` on `RadiantChainIO.with_second_opinion`,
   `make_radiant_claim_leg` and `sidecar_leg_resolver` sends a claim the broadcast client took to the
-  second opinions too, and the executor marks it seen only when one of them takes it. It needs a
-  broadcast client run by one operator.
+  second opinions too, and the executor marks it seen only when one of them takes it. It also sends
+  them a claim the broadcast client gave no usable reply about (unreachable or timed out); if one
+  takes it, the claim is held and re-sent, not marked seen. It needs a broadcast client run by one
+  operator.
 
 - **The watchtower pages an unrecorded BTC fund once it is too late to refund (#982).** A fund that
   had not engaged was watched in silence even past t_rxd. The tower now pages `PAGE_SQUEEZED`

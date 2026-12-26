@@ -212,7 +212,9 @@ def make_radiant_claim_leg(
 
     ``corroborate_acceptance`` (default False) also sends a claim the first endpoint took, or says it
     already has, to the ``second_opinion`` clients, and marks it seen only when one of them takes it
-    too, so one endpoint that says it accepted and drops the claim cannot end the retries. It needs a
+    too, so one endpoint that says it accepted and drops the claim cannot end the retries. It also
+    sends the claim to them when the first endpoint gives no usable reply (unreachable or timed out),
+    so one endpoint that is down does not hold the claim back. It needs a
     non-empty ``second_opinion`` and a ``chain_io`` client run by one operator
     (:meth:`~pyrxd.gravity.radiant_leg.RadiantChainIO.with_second_opinion`)."""
     from pyrxd.gravity.radiant_leg import RadiantCovenantLeg
@@ -681,9 +683,9 @@ class ClaimExecutor:
             txid = await leg.claim_asset(record, bytes(p))
         except asyncio.CancelledError as exc:
             # The tick was cancelled while the second opinions were asked, after the broadcast client
-            # answered with another txid or took the claim (RadiantChainIO.broadcast chains the
-            # mismatch, or _Uncorroborated, as the cause): the bytes went out, so they are held, not
-            # lost (Mythos pass on #986, F3.1).
+            # answered with another txid, took the claim or (corroborate_acceptance) gave no usable
+            # reply (RadiantChainIO.broadcast chains the mismatch, or _Uncorroborated, as the cause):
+            # the bytes may have gone out, so they are held, not lost (Mythos pass on #986, F3.1).
             if isinstance(exc.__cause__, (RadiantEchoMismatch, _Uncorroborated)):
                 self._held[outpoint] = (exc.__cause__.raw, self._resend_ticks)
             raise
@@ -798,7 +800,7 @@ class ClaimExecutor:
         # transient failure above still retries, and a crash here costs at most ONE re-carve, not per-tick.
         # Not on a SecondOpinionTxid: only one server's word says the claim is held (the broadcast
         # client refused it and a second opinion took it, #937, or the broadcast client took it and no
-        # second opinion did). That server may be lying, so its word alone must not end the retries.
+        # second opinion did, or it gave no usable reply and a second opinion took it). That server may be lying, so its word alone must not end the retries.
         # Instead the exact bytes are held and re-sent on later ticks (see _resend_held), which spends no new fee input.
         from pyrxd.gravity.radiant_leg import SecondOpinionTxid
 
@@ -897,7 +899,8 @@ class ClaimExecutor:
         runs out (a server that timed out may still have relayed them). A second opinion's refusal
         or failure counts as not taking them, with one exception: a TLS pin mismatch on its
         broadcast that arrives in time is raised (see ``RadiantChainIO._ask_second_opinion``), and
-        then, as when the broadcast client fails in transport, the re-send only spends one tick. Every other outcome of a re-send, an
+        then, as when the broadcast client fails in transport and no second opinion takes them, the
+        re-send only spends one tick. Every other outcome of a re-send, an
         unexpected exception or a cancelled tick included, spends one of those ticks.
 
         What the hold does NOT remove: once it ends while the claim is still unmined and the broadcast
@@ -1208,5 +1211,5 @@ def _is_missing_utxo(exc: Exception) -> bool:
     """True ONLY if a NetworkError signals an ABSENT covenant UTXO (the SPK has no live UTXO = spent/
     settled or not-yet-funded), vs a transient read fault OR a fail-closed anomaly (a value mismatch, which
     must NOT read as benign settlement; several matches are selected, never raised). Matches the exact 'no
-    UTXO found' message radiant_leg raises at find_covenant_utxo (radiant_leg.py:770), not the mismatch."""
+    UTXO found' message radiant_leg raises at find_covenant_utxo (radiant_leg.py:799), not the mismatch."""
     return "no utxo found" in str(exc).lower()

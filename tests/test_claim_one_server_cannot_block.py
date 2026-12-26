@@ -504,3 +504,92 @@ def test_the_wiring_refuses_the_flag_without_a_second_opinion(tmp_path, flag) ->
         make_radiant_claim_leg(ctx, **kw)
     with pytest.raises(ValidationError):
         sidecar_leg_resolver(tmp_path, **kw)
+
+
+# --------------------------------------------------------------------------- the first endpoint gives no reply
+
+_NO_REPLY = NetworkError("connection refused")
+
+
+async def test_an_unreachable_primary_does_not_hold_the_claim_back(caplog) -> None:
+    primary, second = _primary(), _second()
+    primary.fail = _NO_REPLY
+    ex, rec, fees, seen, tick = await _corroborating(primary, second)
+    with caplog.at_level(logging.WARNING):
+        outcome, reason = await tick()
+    assert outcome is ExecOutcome.BROADCAST, reason
+    claim = primary.broadcasts[0]
+    assert set(second.mempool) == {_txid(claim)} and ex._held and not seen.has_seen(_seen_key(rec))
+    said = " | ".join(r.getMessage() for r in caplog.records)
+    assert "gave no usable reply for" in said and "beta.example took it" in said, said
+
+    outcome, reason = await tick()
+    assert outcome is ExecOutcome.DECLINED and "one server's word only" in reason, reason
+    assert second.broadcasts == [claim, claim] and not seen.has_seen(_seen_key(rec))
+
+    primary.fail = None
+    outcome, reason = await tick()
+    assert outcome is ExecOutcome.DECLINED and "now taken by the broadcast client" in reason, reason
+    assert seen.has_seen(_seen_key(rec)) and ex._held == {}
+    assert primary.broadcasts == second.broadcasts == [claim] * 3 and len(fees.outpoints) == 1
+
+
+@pytest.mark.parametrize(
+    "refusal", [NetworkError("connection reset"), TlsPinMismatchError("pin mismatch"), None], ids=["down", "pin", "no"]
+)
+async def test_when_no_operator_takes_it_nothing_is_held(refusal) -> None:
+    primary, second = _primary(), _second()
+    primary.fail = _NO_REPLY
+    second.fail = refusal
+    if refusal is None:
+        second.reject = (-26, "refused here")
+    ex, rec, _fees, seen, tick = await _corroborating(primary, second)
+    outcome, reason = await tick()
+    assert outcome is ExecOutcome.FAILED and "claim broadcast failed" in reason, reason
+    assert "connection refused" in reason
+    assert len(second.broadcasts) == 1 and ex._held == {} and not seen.has_seen(_seen_key(rec))
+
+
+async def test_off_an_unreachable_primary_asks_nobody_else() -> None:
+    primary, second = _primary(), _second()
+    primary.fail = _NO_REPLY
+    with pytest.raises(NetworkError, match="radiant broadcast failed: connection refused") as info:
+        await _io(primary, second, on=False).broadcast(os.urandom(80))
+    assert info.value.__cause__ is _NO_REPLY and second.broadcasts == []
+
+
+@pytest.mark.parametrize(
+    "failure", [NetworkError("timed out"), TlsPinMismatchError("pin mismatch"), RuntimeError("client broke")]
+)
+async def test_on_a_primary_failure_goes_to_the_second_operator(failure) -> None:
+    primary, second, raw = _primary(), _second(), os.urandom(80)
+    primary.fail = failure
+    io = _io(primary, second, on=True)
+    txid = await io.broadcast(raw)
+    assert isinstance(txid, SecondOpinionTxid) and txid == _txid(raw) and txid.raw == raw
+    assert second.broadcasts == [raw]
+
+    second.fail = NetworkError("connection reset")
+    with pytest.raises(NetworkError) as info:
+        await io.broadcast(raw)
+    assert type(info.value) is NetworkError and info.value.__cause__ is failure
+    assert str(info.value) == f"radiant broadcast failed: {failure}"
+
+
+async def test_on_a_pin_mismatch_in_the_round_raises_the_primary_failure(caplog) -> None:
+    primary, second = _primary(), _second()
+    primary.fail, second.fail = _NO_REPLY, TlsPinMismatchError("pin mismatch")
+    with caplog.at_level(logging.ERROR), pytest.raises(NetworkError) as info:
+        await _io(primary, second, on=True).broadcast(os.urandom(80))
+    assert type(info.value) is NetworkError and info.value.__cause__ is _NO_REPLY
+    assert any("TLS pin" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_tick_cancelled_after_an_unreachable_primary_holds_the_claim() -> None:
+    primary, second = _primary(), _HangingNode("wss://electrum.beta.example/")
+    primary.fail = _NO_REPLY
+    ex, rec, fees, seen, tick = await _corroborating(primary, second)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(tick(), 0.5)
+    assert [raw for raw, _left in ex._held.values()] == primary.broadcasts
+    assert not seen.has_seen(_seen_key(rec)) and len(fees.outpoints) == 1
