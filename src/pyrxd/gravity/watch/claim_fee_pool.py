@@ -5,7 +5,8 @@ takes only the outpoints it is given, each checked against the bytes of the tran
 it, within a size band.
 
 The fee wallet's UTXO listing only orders the pool: an output that two operators list confirmed (with
-one client, its own listing) is dispensed before the others. It neither adds nor removes an input.
+one client, its own listing) is dispensed before the others. It neither adds nor removes an input, and
+it is asked for only once the transactions are read.
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ MAX_FEE_TX_BYTES = 100_000
 
 #: The most outpoints a pool can be given.
 MAX_FEE_OUTPOINTS = 64
-#: How long the raw transactions and the listings have, all at once. What is proven by then is kept.
+#: How long the raw transactions have, all at once, and then the listings. What is proven by then is kept.
 _LOAD_TIMEOUT_S = 10.0
 _OUTPOINT = re.compile(r"([0-9a-fA-F]{64}):([0-9]{1,10})")
 _COINBASE = "a coinbase output cannot be spent until it is mature, and this tool does not track that"
@@ -157,6 +158,16 @@ async def _from_served(clients: Sequence[Any], txid: str, spk: bytes) -> tuple[_
         await asyncio.wait(asked)
 
 
+async def _finish(tasks: Sequence[asyncio.Task[Any]]) -> None:
+    """Wait for *tasks* for at most :data:`_LOAD_TIMEOUT_S`, then cancel those still running."""
+    try:
+        await asyncio.wait(tasks, timeout=_LOAD_TIMEOUT_S)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.wait(tasks)
+
+
 def _confirmed_by_quorum(listings: Sequence[set[tuple[str, int]] | None], quorum: int) -> set[tuple[str, int]]:
     """The outpoints that at least *quorum* operators list as confirmed."""
     counts = Counter(outpoint for listed in listings for outpoint in listed or ())
@@ -199,11 +210,11 @@ async def load_claim_fee_pool(
     transaction, and the first bytes that hash to the txid are used. The default minimum is the relay
     floor of a native RXD claim; an FT or NFT claim is larger.
 
-    Every client is also asked to list the wallet's UTXOs. Named outputs that two operators (the only
+    Then every client is asked to list the wallet's UTXOs. Named outputs that two operators (the only
     one, with one client) list confirmed are dispensed first, the others after them, smallest first
     within each group; then an input that would not fit under the cap at its turn is moved to the end.
-    The listings and the transactions share one limit of :data:`_LOAD_TIMEOUT_S` (a parse under way
-    is finished first).
+    The transactions have :data:`_LOAD_TIMEOUT_S`, and then the listings have as long again (a parse
+    under way is finished first).
 
     The raw transaction does not show that an output is unspent. A spent named output that is
     dispensed costs a refused claim and its value against the cap. A named output that is not proven
@@ -236,14 +247,10 @@ async def load_claim_fee_pool(
 
     txids = dict.fromkeys(txid for txid, _ in named)  # each transaction is read once
     reads = {txid: asyncio.ensure_future(_from_served(clients, txid, spk)) for txid in txids}
+    await _finish(list(reads.values()))
+    # Only now: a client's requests share one connection, and a listing too large for it closes it.
     listings = [asyncio.ensure_future(_listed_confirmed(c, script_hash, frozenset(named))) for c in clients]
-    asked: list[asyncio.Task[Any]] = [*reads.values(), *listings]
-    try:
-        await asyncio.wait(asked, timeout=_LOAD_TIMEOUT_S)
-    finally:
-        for task in asked:
-            task.cancel()
-        await asyncio.wait(asked)
+    await _finish(listings)
     for client, task in zip(clients, listings):
         if task.cancelled():
             logger.warning("claim fee pool: operator %s did not list UTXOs in time", client.source_key)

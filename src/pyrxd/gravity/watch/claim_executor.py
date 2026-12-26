@@ -729,7 +729,7 @@ class ClaimExecutor:
             pool = _fee_pool_state(getattr(leg, "fee_source", None))
             logger.error(
                 "autonomous claim swap %s: the fee pool is EXHAUSTED (%s; %s) — nothing broadcast; operator "
-                "must give the tower a funded fee source (pyrxd-watchtower: refill the fee wallet or raise "
+                "must give the tower a funded fee source (pyrxd-watchtower: name new fee outputs or raise "
                 "the cap, then restart), or claim by hand, before the maker's CSV refund opens",
                 swap_id,
                 exc,

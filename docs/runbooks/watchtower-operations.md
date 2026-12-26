@@ -212,7 +212,7 @@ included. A token swap's `<swap_id>.claim.json` can be written, and
    the index of the output in it. Your sending wallet shows the txid, and
    `getrawtransaction <txid> true` on a node lists each output with its index (`vout[].n`). The
    tower uses only the outputs you name with `--claim-fee-outpoint`, from 1 to 64 of them. Anything
-   else sent to the wallet is ignored.
+   else sent to the wallet is never spent by the tower.
 2. **Write each swap's claim context** beside its record:
    `pyrxd-claim-context --record <swap_id>.json --taker <your address> --maker <their address>`.
    The armed tower logs one warning for each record file that has none.
@@ -258,8 +258,9 @@ due; the claim page carries the reason.
 
 At arming, each named output is checked against the transaction that created it: it must pay the fee
 wallet's P2PKH script, not come from a coinbase (the tower does not track maturity), be within the
-size band, and that transaction must be at most 100,000 bytes. Each one that fails is named in a
-warning with its reason. If at least one passes, the tower arms with those that pass. Once armed it
+size band, and that transaction must be at most 100,000 bytes (a much larger one, from about 500,000
+bytes, can also stop the others being read, so do not name its outputs). Each one that fails is named
+in a warning with its reason. If at least one passes, the tower arms with those that pass. Once armed it
 stays armed for the life of the process, so **naming a new output needs a restart**, as does one that
 no server served at arming, and raising the cap. An exhausted pool's page says to restart.
 
@@ -267,8 +268,9 @@ The wallet's UTXO listing only orders the named outputs: those that two operator
 are used first, the others after them with a warning that they may be spent or unconfirmed, smallest
 first in each group. The check of the creating transaction does not show that an output is still
 unspent. **At the next restart, remove outputs the tower has spent from the command line.** A spent
-one that gets used costs one refused claim attempt and its value against the cap in that run. Let the
-cap cover at least two of your inputs, so one refused attempt does not use all of it.
+one that gets used costs one refused claim attempt and its value against the cap in that run. With two
+operators, one that is down or hides an output while the tower arms can put spent outputs first, so
+**let the cap cover every named output that may already be spent, plus one good one.**
 
 After a claim is mined the record still reads as open, so the tower keeps paging that the covenant is
 spent. An ACK holds that page for at most the safety window (`--safety-window-blocks` times

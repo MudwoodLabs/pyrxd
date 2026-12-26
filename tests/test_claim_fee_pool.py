@@ -6,12 +6,15 @@ The clients are fakes serving real serialized transactions. Every key is generat
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import json
 import logging
 import os
 from typing import Any
 
 import pytest
+import websockets
 
 import pyrxd.gravity.watch.claim_fee_pool as module
 from pyrxd.constants import Network
@@ -27,7 +30,7 @@ from pyrxd.gravity.watch.claim_fee_pool import (
 )
 from pyrxd.hash import hash256
 from pyrxd.keys import PrivateKey
-from pyrxd.network.electrumx import UtxoRecord
+from pyrxd.network.electrumx import ElectrumXClient, UtxoRecord
 from pyrxd.network.source_identity import source_key
 from pyrxd.script.script import Script
 from pyrxd.security.errors import FeePoolExhaustedError, InsufficientFundsError, NetworkError, ValidationError
@@ -726,3 +729,62 @@ async def test_a_load_cancelled_while_waiting_leaves_no_tasks() -> None:
     with pytest.raises(asyncio.CancelledError):
         await load
     assert len(asyncio.all_tasks()) == 1
+
+
+# --------------------------------------------------------------------------- the real client
+
+
+class _Named:
+    """A real client under the operator name a public URL would give it."""
+
+    def __init__(self, client: ElectrumXClient, name: str) -> None:
+        self.source_key = source_key(f"wss://electrum.{name}.example/")
+        self.get_utxos = client.get_utxos
+        self.get_transaction = client.get_transaction
+
+
+@pytest.mark.parametrize("operators", [2, 3])
+@pytest.mark.parametrize("others", [0, 12_000], ids=["short-listing", "long-listing"])
+async def test_a_long_listing_does_not_disturb_the_transaction_reads(operators: int, others: int) -> None:
+    """Each client has one connection, and the server answers a listing sooner than a transaction."""
+    key = _key()
+    named = dict(_funding(_spk(key), _FLOOR + n) for n in range(4))
+    entry = {"tx_hash": "cd" * 32, "tx_pos": 0, "height": 5, "value": 1}
+    listing = [entry | {"tx_pos": n} for n in range(others)]
+    listing += [entry | {"tx_hash": txid, "value": _FLOOR} for txid in named]
+    listed = 0
+
+    async def serve(ws: Any) -> None:
+        async def answer(request: dict[str, Any]) -> None:
+            nonlocal listed
+            result: Any = ["fake", "1.4"]
+            if request["method"].endswith("listunspent"):
+                listed += 1
+                result = listing
+            elif request["method"].endswith("transaction.get"):
+                await asyncio.sleep(0.05)
+                result = named[request["params"][0]].hex()
+            with contextlib.suppress(websockets.ConnectionClosed):
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+
+        async with asyncio.TaskGroup() as tasks:
+            with contextlib.suppress(websockets.ConnectionClosed):
+                async for message in ws:
+                    tasks.create_task(answer(json.loads(message)))
+
+    async with websockets.serve(serve, "127.0.0.1", 0, max_size=None) as server:
+        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        clients = [ElectrumXClient([url], allow_insecure=True) for _ in range(operators)]
+        try:
+            source = await load_claim_fee_pool(
+                wif=_wif(key),
+                clients=[_Named(c, n) for c, n in zip(clients, ("alpha", "beta", "gamma"))],
+                outpoints=[f"{txid}:0" for txid in named],
+                total_cap_photons=_CAP,
+                max_input_photons=_MAX,
+            )
+        finally:
+            for client in clients:
+                await client.close()
+    assert [i.txid for i in _drain(source)] == list(named)
+    assert listed == operators
