@@ -2423,6 +2423,21 @@ def test_a_skipped_intent_write_still_needs_a_directory_that_takes_a_new_file(tm
     asyncio.run(sink(_bare(H_A)))  # the honest rerun: the probe leaves nothing behind
     assert not list(tmp_path.glob(".swaprec-*"))
 
+    real_fsync = os.fsync
+    synced: list[int] = []
+
+    def disk_full(fd):
+        synced.append(os.fstat(fd).st_size)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", disk_full)
+    with pytest.raises(NetworkError, match="could not persist a copy.*No space left.*record is unchanged"):
+        asyncio.run(sink(_bare(H_A)))
+    assert synced == [len(before)]  # the whole copy was written before the flush
+    assert sink.path.read_bytes() == before
+    assert not list(tmp_path.glob(".swaprec-*"))
+    monkeypatch.setattr(os, "fsync", real_fsync)
+
     def read_only(*a, **k):
         raise PermissionError(errno.EACCES, "denied")
 
@@ -2453,6 +2468,7 @@ def test_an_old_path_file_of_another_name_that_cannot_be_opened(tmp_path: Path, 
     refusal = _guard(tmp_path / "local.json", H_A).recorded_under_another_name()
     if kind == "file":
         assert refusal is not None and str(other) in refusal and "could not be opened" in refusal
+        assert "a directory of your own" in refusal  # the way out when the file is another user's
     else:
         assert refusal is None
 

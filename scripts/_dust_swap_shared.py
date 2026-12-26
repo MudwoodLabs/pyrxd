@@ -606,7 +606,8 @@ class _TwoHostRecordSink(JsonFileRecordSink):
         ):
             raise ValidationError(
                 f"the record of this swap already shows more than an intent to fund: {self.found_at} (state "
-                f"{own.get('state')}). That record is kept and this run sent nothing. Continue the swap from the record."
+                f"{own.get('state')}). That record is kept and this run sent nothing. If it shows a fund, "
+                "continue the swap from it."
             )
         return own
 
@@ -620,14 +621,26 @@ class _TwoHostRecordSink(JsonFileRecordSink):
         return bool(landing == own)
 
     def _refuse_a_directory_that_takes_no_new_file(self) -> None:
-        """What a skipped write would have shown: a new file can be made beside the record. Without it
-        the coordinator goes on to reserve H and fails at the next write, and a retry is refused as reuse."""
+        """What a skipped write would have shown: a copy of the record can be written beside it (and is
+        then removed). Without this the coordinator goes on to reserve H and fails at the next write, and
+        a retry is refused as reuse."""
+        tmp = None
         try:
+            payload = self.path.read_bytes()
             fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".swaprec-", suffix=".tmp")
-            os.close(fd)
-            os.unlink(tmp)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
         except OSError as exc:
-            raise NetworkError(f"could not persist the swap record to {self.path}: {exc}") from exc
+            raise NetworkError(
+                f"could not persist a copy of the swap record beside {self.path}: {exc}. The record is unchanged and "
+                "nothing was sent."
+            ) from exc
+        finally:
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
 
     async def __call__(self, record: Any) -> None:
         if not self._is_a_fund_intent(record):
@@ -704,7 +717,8 @@ class _TwoHostRecordSink(JsonFileRecordSink):
                         return (
                             f"{path} may be a record of this swap under another --local-out and could not be opened "
                             f"({unopened}). Nothing was sent. Make it readable and retry: that swap may already be "
-                            "funded."
+                            "funded. If it is another user's, move your --local-out file, its records and its "
+                            ".seen.sqlite files to a directory of your own."
                         )
                     if hexed.encode() not in data.lower():
                         continue
