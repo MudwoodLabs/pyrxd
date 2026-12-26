@@ -1,0 +1,142 @@
+"""One ``RadiantChainIO`` client over one ElectrumX-like client per operator, for the claim leg.
+
+A chain IO reads through one client, so one server answering "no such UTXO" reads as "the covenant
+is already claimed". :class:`ClaimRxdClient` asks every operator and merges the answers toward not
+concluding that.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from collections.abc import Sequence
+from typing import Any
+
+from pyrxd.network._guards import finite_int
+from pyrxd.network.electrumx import UtxoRecord, verified_broadcast_txid
+from pyrxd.network.source_identity import require_distinct_sources
+from pyrxd.security.errors import NetworkError, ValidationError
+from pyrxd.security.units import ChainHeight
+
+__all__ = ["READ_TIMEOUT_S", "ClaimRxdClient"]
+
+#: How long one read waits for one operator's client.
+READ_TIMEOUT_S = 15.0
+
+
+class ClaimRxdClient:
+    """The ``client`` of the claim leg's :class:`~pyrxd.gravity.radiant_leg.RadiantChainIO`.
+
+    ``clients`` are ElectrumX-like clients of distinct operators (refused otherwise). Pass
+    :attr:`others` to :meth:`~pyrxd.gravity.radiant_leg.RadiantChainIO.with_second_opinion`.
+
+    * :meth:`broadcast` uses the first client only. Its errors are unchanged, and a reply naming
+      another txid raises ``BroadcastEchoMismatch``.
+    * :meth:`get_transaction` returns the first client's answer that does not fail, in order.
+    * :meth:`get_utxos` returns the union of every operator's list. An empty union with a failed
+      client raises instead of returning ``[]``.
+    * :meth:`get_transaction_verbose` returns the reply reporting the greatest depth.
+
+    What one bad operator can still do:
+
+    * over-report depth, so the finality gate reads the claim window as closing and the tower pages
+      instead of claiming;
+    * list a spent (or never created) covenant output as unspent, so the tower builds a claim the
+      honest operator refuses, which uses up inputs of the capped fee pool;
+    * report a lower height for an extra output, which wins the earliest-confirmed choice when no
+      covenant outpoint is recorded yet;
+    * fail its reads, so that a covenant the others report spent raises instead of reading as spent.
+    """
+
+    def __init__(self, clients: Sequence[Any], *, read_timeout_s: float = READ_TIMEOUT_S) -> None:
+        clients = tuple(clients)
+        if not clients:
+            raise ValidationError("ClaimRxdClient needs at least one client")
+        if (
+            not isinstance(read_timeout_s, (int, float))
+            or isinstance(read_timeout_s, bool)
+            or not math.isfinite(read_timeout_s)
+            or read_timeout_s <= 0
+        ):
+            raise ValidationError("ClaimRxdClient read_timeout_s must be a finite number > 0")
+        keys = require_distinct_sources(clients, what="ClaimRxdClient")
+        self._clients = clients
+        self._read_timeout_s = float(read_timeout_s)
+        self.source_key = keys[0]
+        #: Every client after the first.
+        self.others: tuple[Any, ...] = clients[1:]
+
+    async def broadcast(self, raw_tx: bytes) -> str:
+        return verified_broadcast_txid(raw_tx, await self._clients[0].broadcast(raw_tx))
+
+    async def get_transaction(self, txid: Any) -> Any:
+        failures: list[str] = []
+        for client in self._clients:
+            try:
+                return await asyncio.wait_for(client.get_transaction(txid), self._read_timeout_s)
+            except Exception as exc:
+                failures.append(type(exc).__name__)
+        raise NetworkError(f"no operator served the transaction ({', '.join(failures)})")
+
+    async def get_utxos(self, script_hash: Any) -> list[UtxoRecord]:
+        answers, failures = await self._ask_all("get_utxos", script_hash)
+        merged: dict[tuple[str, int, int], UtxoRecord] = {}
+        for records in answers:
+            for record in records:
+                key = (str(record.tx_hash).lower(), int(record.tx_pos), int(record.value))
+                seen = merged.get(key)
+                if seen is None:
+                    merged[key] = record
+                    continue
+                heights = [int(h) for h in (seen.height, record.height) if int(h) > 0]
+                merged[key] = UtxoRecord(
+                    tx_hash=seen.tx_hash,
+                    tx_pos=seen.tx_pos,
+                    value=seen.value,
+                    height=ChainHeight(min(heights, default=0)),
+                )
+        if not merged and failures:
+            # The text is fixed apart from exception type names: a caller reads the phrase for an
+            # absent covenant out of this message, and a server's error text could carry it.
+            raise NetworkError(
+                f"{len(failures)} of {len(self._clients)} operators failed to list the UTXOs and the rest "
+                f"listed none; absence is not established ({', '.join(failures)})"
+            )
+        return list(merged.values())
+
+    async def get_transaction_verbose(self, txid: Any) -> dict[str, Any]:
+        answers, failures = await self._ask_all("get_transaction_verbose", txid)
+        best: dict[str, Any] | None = None
+        best_depth = 0
+        for reply in answers:
+            if not isinstance(reply, dict):
+                continue
+            try:
+                depth = finite_int(reply.get("confirmations", 0) or 0)
+            except ValueError:
+                continue
+            # The DEEPEST reply, as in MultiSourceRxdChainSource.covenant_confirmations: a depth
+            # under-reported would let the claim gate read a closing window as safe.
+            if best is None or depth > best_depth:
+                best, best_depth = reply, depth
+        if best is None:
+            raise NetworkError(f"no operator gave a readable verbose transaction ({', '.join(failures)})")
+        return best
+
+    async def _ask_all(self, method: str, arg: Any) -> tuple[list[Any], list[str]]:
+        """``(answers, failure type names)`` from every client at once, each under the timeout."""
+
+        async def one(client: Any) -> Any:
+            return await asyncio.wait_for(getattr(client, method)(arg), self._read_timeout_s)
+
+        results = await asyncio.gather(*(one(c) for c in self._clients), return_exceptions=True)
+        answers: list[Any] = []
+        failures: list[str] = []
+        for result in results:
+            if isinstance(result, Exception):
+                failures.append(type(result).__name__)
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                answers.append(result)
+        return answers, failures
