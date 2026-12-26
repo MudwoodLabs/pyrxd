@@ -1141,7 +1141,7 @@ def test_envelope_beside_an_unreadable_old_path_file_writes_nothing(tmp_path: Pa
     assert _legacy(Path(args.local_out)).read_bytes() == body
 
 
-# ── only a first write at NEGOTIATED is refused ─────────────────────────────────────────────────
+# ── only a write at NEGOTIATED is refused ───────────────────────────────────────────────────────
 
 
 def _record_at(hashlock: bytes, state: SwapState) -> SwapRecord:
@@ -1382,7 +1382,7 @@ def test_a_first_write_waits_without_blocking_the_loop_then_refuses(tmp_path: Pa
 
         task = asyncio.create_task(ticker())
         try:
-            await sink(_bare(H_A))
+            await asyncio.wait_for(sink(_bare(H_A)), 5)  # a wait with no deadline fails here
         finally:
             task.cancel()
 
@@ -1398,8 +1398,8 @@ def test_a_write_that_may_follow_a_send_never_waits_for_the_lock(tmp_path: Path,
     contract holding value. It is not held up, and not refused beside another unfinished swap."""
     mod, sink = _guarded(tmp_path / "local.json", H_B)
     monkeypatch.setattr(mod, "_RECORDS_LOCK_WAIT_S", 0.1, raising=False)
-    if write == "own-record-present":
-        asyncio.run(sink(_with_role(_bare(H_B), "taker")))
+    if write == "own-record-present":  # an interrupted fund: its record names what was deployed
+        asyncio.run(sink(_with_role(_rec(H_B), "taker")))
     _put(tmp_path / "local.json", _bare(H_A, SwapState.BTC_LOCKED))
     _put(tmp_path / "other.json", _bare(H_B))  # and the same hashlock under another name
     # Two different exemptions, so each case carries only its own: the resumed write names no contract.
@@ -1531,7 +1531,17 @@ def test_an_old_path_record_naming_the_hashlock_in_upper_case_is_seen(tmp_path: 
 
 @pytest.mark.parametrize(
     "beside_it",
-    ["maker-keyed", "maker-old-path", "other-swap-finished", "other-swap-unfinished", "bad-file", "marker"],
+    [
+        "maker-keyed",
+        "maker-old-path",
+        "other-swap-finished",
+        "other-swap-unfinished",
+        "bad-file",
+        "marker",
+        "other-list",
+        "marker-without-info",
+        "marker-with-odd-info",
+    ],
 )
 def test_what_does_not_stop_a_fund(tmp_path: Path, beside_it: str) -> None:
     other = tmp_path / "other.json"
@@ -1546,8 +1556,14 @@ def test_what_does_not_stop_a_fund(tmp_path: Path, beside_it: str) -> None:
     elif beside_it == "bad-file":
         _legacy(other).write_bytes(b"{torn")
         swap_record_path(tmp_path / "third.json", H_A).write_bytes(b"")
-    else:
-        _legacy(other).write_text(json.dumps([MOVED_RECORD_MARKER, {"hashlock": H_C.hex()}]))
+    elif beside_it == "marker":  # it names another swap, whose record is gone
+        _legacy(other).write_text(json.dumps([MOVED_RECORD_MARKER, {"hashlock": H_A.hex()}]))
+    elif beside_it == "marker-without-info":
+        _legacy(other).write_text(json.dumps([MOVED_RECORD_MARKER]))
+    elif beside_it == "marker-with-odd-info":
+        _legacy(other).write_text(json.dumps([MOVED_RECORD_MARKER, 7]))
+    else:  # a list naming this hashlock that is not the marker
+        _legacy(other).write_text(json.dumps(["something else", {"hashlock": H_C.hex()}]))
     mod, sink = _guarded(tmp_path / "local.json", H_C)
     assert mod.prior_fund_record(sink, terms=_bare(H_C).terms) is None
     asyncio.run(sink(_with_role(_bare(H_C), "taker")))
@@ -1562,12 +1578,417 @@ def test_a_makers_first_write_is_not_refused_by_the_takers_record(tmp_path: Path
     assert sink.load_record().terms.hashlock == H_C
 
 
+def _interrupted_btc_fund(beside: Path):
+    """A BTC fund through the real coordinator and the guarded sink, stopped after its funding
+    transaction was recorded and sent."""
+    from tests import test_btc_fund_interrupted_resume as R
+
+    coord, btc, terms, _ = R._coord()
+    mod, sink = _guarded(beside, terms.hashlock)
+    coord._persist = sink
+    btc.read = "network"
+    with pytest.raises(NetworkError):
+        asyncio.run(coord.taker_funds_btc(terms))
+    assert sink.load_record().pending_btc_funding_tx is not None
+    return mod, sink, coord, btc, terms
+
+
 def test_a_resume_with_its_own_record_is_not_refused(tmp_path: Path) -> None:
+    mod, sink, coord, btc, terms = _interrupted_btc_fund(tmp_path / "local.json")
+    _put(tmp_path / "other.json", _with_role(SwapRecord(state=SwapState.NEGOTIATED, terms=terms), "taker"))
+    assert mod.prior_fund_record(sink, terms=terms).pending_btc_funding_tx is not None
+    btc.read = "ok"
+    rec = asyncio.run(coord.resume_interrupted_fund(terms, sink=sink, now_unix_s=None))
+    assert rec.state is SwapState.BTC_LOCKED and len(btc.broadcasts) == 1
+    assert sink.load_record().state is SwapState.BTC_LOCKED
+
+
+def test_an_interrupted_eth_deploy_is_not_asked_about_other_names(tmp_path: Path) -> None:
     mod, sink = _guarded(tmp_path / "local.json", H_C)
-    asyncio.run(sink(_with_role(_bare(H_C), "taker")))
-    _put(tmp_path / "other.json", _with_role(_bare(H_C), "taker"))
-    assert mod.prior_fund_record(sink, terms=_bare(H_C).terms) is not None
     asyncio.run(sink(_with_role(_rec(H_C), "taker")))
+    _put(tmp_path / "other.json", _with_role(_bare(H_C), "taker"))
+    assert mod.prior_fund_record(sink, terms=_bare(H_C).terms).pending_counter_contract is not None
+
+
+@pytest.mark.parametrize("other_state", ["bare", "funded", "finished"])
+def test_a_bare_record_under_both_names_funds_from_neither(tmp_path: Path, other_state: str) -> None:
+    """The intent was written and nothing is pending: this name's record does not excuse the other's."""
+    beside, other = tmp_path / "local.json", tmp_path / "other.json"
+    _put(beside, _with_role(_bare(H_C), "taker"))
+    theirs = {
+        "bare": _bare(H_C),
+        "funded": _record_at(H_C, SwapState.BTC_LOCKED),
+        "finished": _record_at(H_C, SwapState.COMPLETED),
+    }[other_state]
+    _put(other, _with_role(theirs, "taker"))
+    mod, sink = _guarded(beside, H_C)
+    with pytest.raises(SystemExit, match="two records of this swap") as asked:
+        mod.prior_fund_record(sink, terms=_bare(H_C).terms)
+    with pytest.raises(ValidationError, match="two records of this swap") as written:
+        asyncio.run(sink(_with_role(_bare(H_C), "taker")))
+    for message in (str(asked.value.code), str(written.value)):
+        assert str(swap_record_path(beside, H_C)) in message and str(swap_record_path(other, H_C)) in message
+        assert "Run this swap with" not in message  # the other name would point back here
+
+
+def test_an_unreadable_record_of_its_own_is_still_one_of_two(tmp_path: Path) -> None:
+    _mod, sink = _guarded(tmp_path / "local.json", H_C)
+    sink.path.write_bytes(b"{torn")
+    _put(tmp_path / "other.json", _with_role(_bare(H_C), "taker"))
+    assert "two records of this swap" in sink.recorded_under_another_name()
+
+
+@pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
+def test_taker_fund_with_a_bare_record_under_both_names_waits_for_one_to_be_moved(
+    tmp_path: Path, monkeypatch, script: str
+) -> None:
+    mod, args, terms, funded = _taker_fund_run(script, tmp_path, monkeypatch)
+    other = Path(args.local_out).parent / "other.json"
+    record = _with_role(SwapRecord(state=SwapState.NEGOTIATED, terms=terms), "taker")
+    _put(Path(args.local_out), record)
+    _put(other, record)
+    with pytest.raises(SystemExit, match="two records of this swap"):
+        asyncio.run(mod.taker_phase_fund(args))
+    assert funded == []
+    swap_record_path(other, terms.hashlock).rename(tmp_path / "moved-aside")
+    with pytest.raises(_Funded):
+        asyncio.run(mod.taker_phase_fund(args))
+    assert funded == [terms.hashlock]
+
+
+def _moved_then_lost(other: Path, role: str) -> Path:
+    """Another name's record that was moved off the old path, so its marker names H_C."""
+    _write_legacy(other, _with_role(_bare(H_C), role))
+    _put(other, _with_role(_bare(H_C), role))
+    assert json.loads(_legacy(other).read_text())[1]["hashlock"] == H_C.hex()
+    return swap_record_path(other, H_C)
+
+
+@pytest.mark.parametrize("case", ["as-written", "upper-case"])
+def test_a_marker_naming_this_hashlock_whose_record_is_missing_refuses(tmp_path: Path, case: str) -> None:
+    other = tmp_path / "other.json"
+    keyed = _moved_then_lost(other, "taker")
+    keyed.unlink()
+    if case == "upper-case":
+        _legacy(other).write_text(json.dumps([MOVED_RECORD_MARKER, {"hashlock": H_C.hex().upper()}]))
+    mod, sink = _guarded(tmp_path / "local.json", H_C)
+    with pytest.raises(SystemExit, match="Restore that file") as raised:
+        mod.prior_fund_record(sink, terms=_bare(H_C).terms)
+    assert keyed.name in str(raised.value.code) and str(_legacy(other)) in str(raised.value.code)
+    with pytest.raises(ValidationError, match="Restore that file"):
+        asyncio.run(sink(_with_role(_bare(H_C), "taker")))
+    assert not sink.path.exists()
+
+
+def test_beside_a_marker_the_record_that_is_there_decides(tmp_path: Path) -> None:
+    _moved_then_lost(tmp_path / "other.json", "maker")
+    _mod, sink = _guarded(tmp_path / "local.json", H_C)
+    assert sink.recorded_under_another_name() is None
+
+
+def test_its_own_name_is_not_another_name(tmp_path: Path) -> None:
+    beside = tmp_path / "local.json"
+    _write_legacy(beside, _with_role(_bare(H_C), "taker"))
+    swap_record_path(beside, H_C).write_bytes(_legacy(beside).read_bytes())
+    _mod, sink = _guarded(beside, H_C)
+    assert sink.recorded_under_another_name() is None
+
+
+def test_the_other_name_check_refuses_a_directory_it_cannot_list(tmp_path: Path, monkeypatch) -> None:
+    _mod, sink = _guarded(tmp_path / "local.json", H_C)
+
+    def iterdir(self):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    assert "could not be listed" in sink.recorded_under_another_name()
+
+
+# ── which writes are an intent to fund ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("own", ["absent", "bare"])
+def test_a_write_naming_a_btc_funding_transaction_is_never_held_up(tmp_path: Path, monkeypatch, own: str) -> None:
+    """It may follow a send. No lock, and no refusal beside another unfinished swap."""
+    _mod, _sink, coord, _btc, terms = _interrupted_btc_fund(tmp_path / "source" / "local.json")
+    record = coord.record
+    assert record.state is SwapState.NEGOTIATED and record.pending_btc_funding_tx is not None
+    beside = tmp_path / "local.json"
+    mod, sink = _guarded(beside, terms.hashlock)
+    monkeypatch.setattr(mod, "_RECORDS_LOCK_WAIT_S", 0.1)
+    if own == "bare":
+        asyncio.run(sink(dataclasses.replace(record, pending_btc_funding_tx=None)))
+    _put(beside, _bare(H_A, SwapState.BTC_LOCKED))
+    with _someone_else_holds_the_lock(tmp_path):
+        asyncio.run(sink(record))
+    assert sink.load_record().pending_btc_funding_tx == record.pending_btc_funding_tx
+
+
+@pytest.mark.parametrize("own", ["pending-btc-funding", "funded"])
+def test_a_bare_write_over_a_record_past_its_intent_takes_no_lock(tmp_path: Path, monkeypatch, own: str) -> None:
+    beside = tmp_path / "local.json"
+    if own == "funded":
+        mod, sink = _guarded(beside, H_C)
+        _put(beside, _with_role(_record_at(H_C, SwapState.BTC_LOCKED), "taker"))
+        again = _with_role(_bare(H_C), "taker")
+    else:
+        mod, sink, _coord, _btc, _terms = _interrupted_btc_fund(beside)
+        again = dataclasses.replace(sink.load_record(), pending_btc_funding_tx=None)
+    monkeypatch.setattr(mod, "_RECORDS_LOCK_WAIT_S", 0.1)
+    with _someone_else_holds_the_lock(tmp_path):
+        asyncio.run(sink(again))
+    assert sink.load() == again.to_dict()
+
+
+@pytest.mark.parametrize("state", [s for s in SwapState if s is not SwapState.NEGOTIATED], ids=lambda s: s.value)
+def test_a_makers_later_write_is_not_refused(tmp_path: Path, state: SwapState) -> None:
+    beside = tmp_path / "local.json"
+    sink = _guard(beside, H_B)
+    _put(beside, _record_at(H_A, SwapState.BTC_LOCKED))
+    asyncio.run(sink(_with_role(_record_at(H_B, state), "maker")))
+    assert sink.load_record().state is state
+
+
+def test_a_makers_first_write_needs_no_file_locks(tmp_path: Path, monkeypatch) -> None:
+    """``--phase abort`` persists before its refund: a filesystem without ``flock`` must not stop it."""
+    import fcntl
+
+    def no_locks(*a):
+        raise OSError(errno.ENOLCK, "no locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    sink = _guard(tmp_path / "local.json", H_C)
+    asyncio.run(sink(_with_role(_bare(H_C), "maker")))
+    assert sink.load_record().terms.hashlock == H_C and not _lock_file(tmp_path).exists()
+
+    beside = tmp_path / "second.json"
+    blocked = _guard(beside, H_B)
+    _put(beside, _bare(H_A, SwapState.BTC_LOCKED))
+    with pytest.raises(ValidationError, match="different swap"):
+        asyncio.run(blocked(_with_role(_bare(H_B), "maker")))
+    assert not blocked.path.exists()
+
+
+@pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
+def test_a_makers_abort_sends_its_refund_where_there_are_no_file_locks(
+    tmp_path: Path, monkeypatch, script: str
+) -> None:
+    import fcntl
+
+    from tests import test_two_host_recovery_phases as R
+
+    mod = R._load(script)
+    eth = script == "eth_swap_two_host"
+    args, terms, _io = (R._eth_scenario if eth else R._btc_scenario)(mod, tmp_path, role="maker", with_funding=False)
+    (R._wire_eth if eth else R._wire_btc)(mod, monkeypatch)
+    R._wire_rxd_height(mod, monkeypatch, tip=1_120, locked_at=1_000)
+
+    def no_locks(*a):
+        raise OSError(errno.ENOLCK, "no locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    asyncio.run(mod._DISPATCH[("maker", "abort")](R._with_fee(args)))
+    written = JsonFileRecordSink(swap_record_path(args.local_out, terms.hashlock)).load_record()
+    assert written.asset_refund_txid is not None
+
+
+def test_a_record_that_cannot_be_read_is_judged_again_under_the_lock(tmp_path: Path, monkeypatch) -> None:
+    """The first look fails; by the second the record shows an interrupted fund, so no other name is asked."""
+    _mod, sink = _guarded(tmp_path / "local.json", H_C)
+    asyncio.run(sink(_with_role(_rec(H_C), "taker")))
+    _put(tmp_path / "other.json", _with_role(_bare(H_C), "taker"))
+    real_load, looks = sink.load, []
+
+    def load():
+        looks.append(1)
+        if len(looks) == 1:
+            raise ValidationError("half written")
+        return real_load()
+
+    monkeypatch.setattr(sink, "load", load)
+    asyncio.run(sink(_with_role(_bare(H_C), "taker")))
+    assert len(looks) > 1 and _lock_file(tmp_path).exists()
+
+
+def test_a_record_that_stays_unreadable_is_reported_by_the_write(tmp_path: Path) -> None:
+    sink = _guard(tmp_path / "local.json", H_C)
+    sink.path.write_bytes(b"{torn")
+    with pytest.raises(ValidationError, match="not valid JSON"):
+        asyncio.run(sink(_with_role(_bare(H_C), "taker")))
+    assert sink.path.read_bytes() == b"{torn" and _lock_is_free(tmp_path)
+
+
+def test_without_hard_links_a_half_written_marker_does_not_let_a_second_write_skip_the_checks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """B looks while A, inside its first write, has half of the marker both share in place."""
+    beside = tmp_path / "local.json"
+    a, b = _guard(beside, H_A), _guard(beside, H_B)
+    _no_hard_links(monkeypatch)
+    real_open, real_fdopen, real_load = os.open, os.fdopen, b.load
+    in_place: list[int] = []
+    b_looked, a_done = threading.Event(), threading.Event()
+    failed_looks: list[BaseException] = []
+    refused: list[BaseException] = []
+
+    def b_load():
+        try:
+            return real_load()
+        except ValidationError as exc:
+            failed_looks.append(exc)
+            b_looked.set()
+            assert a_done.wait(10)  # by the time B goes on, A's write is whole
+            raise
+
+    def b_writes() -> None:
+        try:
+            asyncio.run(b(_with_role(_bare(H_B), "taker")))
+        except BaseException as exc:
+            refused.append(exc)
+
+    thread = threading.Thread(target=b_writes)
+
+    class _HalfThenB:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+            return False
+
+        def __getattr__(self, name):
+            return getattr(self._fh, name)
+
+        def write(self, data):
+            self._fh.write(data[: len(data) // 2])
+            self._fh.flush()
+            thread.start()
+            assert b_looked.wait(10)
+            return self._fh.write(data[len(data) // 2 :])
+
+    def watch_open(path, flags, *args, **kw):
+        fd = real_open(path, flags, *args, **kw)
+        if Path(path) == _legacy(beside) and flags & os.O_EXCL:
+            in_place.append(fd)
+        return fd
+
+    def fdopen(fd, *args, **kw):
+        fh = real_fdopen(fd, *args, **kw)
+        if fd in in_place:
+            in_place.remove(fd)  # the number is reused
+            return _HalfThenB(fh)
+        return fh
+
+    monkeypatch.setattr(b, "load", b_load)
+    monkeypatch.setattr(os, "open", watch_open)
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    try:
+        asyncio.run(a(_with_role(_bare(H_A), "taker")))
+    finally:
+        a_done.set()
+    thread.join(timeout=20)
+    assert not thread.is_alive() and failed_looks, "the interleaving never happened"
+    assert len(refused) == 1 and "different swap" in str(refused[0]), refused
+    assert [p.name for p in tmp_path.glob("local.json.*.swaprec.json")] == [a.path.name]
+
+
+# ── a lock file that is deleted or replaced ────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("how", ["deleted", "replaced"])
+def test_a_holder_whose_lock_file_went_away_does_not_write_beside_the_next_taker(
+    tmp_path: Path, monkeypatch, how: str
+) -> None:
+    a, b = _guard(tmp_path / "local.json", H_A), _guard(tmp_path / "local.json", H_B)
+    real_check = a.recorded_under_another_name
+
+    def check_then_lose_the_lock_file():
+        found = real_check()
+        _lock_file(tmp_path).unlink()
+        if how == "replaced":
+            _lock_file(tmp_path).touch()
+        thread = threading.Thread(target=lambda: asyncio.run(b(_bare(H_B))))
+        thread.start()
+        thread.join(timeout=20)
+        assert not thread.is_alive()
+        return found
+
+    monkeypatch.setattr(a, "recorded_under_another_name", check_then_lose_the_lock_file)
+    with pytest.raises(NetworkError, match="deleted or replaced while held"):
+        asyncio.run(a(_bare(H_A)))
+    assert b.path.exists() and not a.path.exists()
+
+
+@pytest.mark.parametrize("new_file", ["none", "free", "held"])
+def test_a_waiter_moves_on_from_a_lock_file_that_went_away(tmp_path: Path, new_file: str) -> None:
+    """It was waiting on the old file, which locks nothing once another is at that name."""
+    import fcntl
+
+    sink = _guard(tmp_path / "local.json", H_A)
+
+    async def run() -> None:
+        with _someone_else_holds_the_lock(tmp_path):
+            task = asyncio.create_task(sink(_bare(H_A)))
+            await asyncio.sleep(0.2)
+            _lock_file(tmp_path).unlink()
+            newer = None
+            if new_file != "none":
+                newer = os.open(_lock_file(tmp_path), os.O_RDWR | os.O_CREAT, 0o644)
+            if new_file == "held":
+                fcntl.flock(newer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            if new_file == "held":
+                await asyncio.sleep(0.3)
+                assert not task.done() and not sink.path.exists(), "it wrote while the lock was held"
+                fcntl.flock(newer, fcntl.LOCK_UN)
+            await asyncio.wait_for(task, 5)
+        finally:
+            if newer is not None:
+                os.close(newer)
+
+    asyncio.run(run())
+    assert sink.load_record().terms.hashlock == H_A
+    assert _lock_file(tmp_path).exists(), "it wrote under a lock on a file that is no longer there"
+
+
+def _open_fds() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+@pytest.mark.parametrize("how", ["cancelled", "timed-out", "kept-replaced"])
+def test_a_wait_for_the_lock_that_ends_badly_leaves_no_file_open(tmp_path: Path, monkeypatch, how: str) -> None:
+    mod, sink = _guarded(tmp_path / "local.json", H_A)
+    monkeypatch.setattr(mod, "_RECORDS_LOCK_WAIT_S", 30.0 if how == "cancelled" else 0.3)
+    real_check = mod._is_the_file_at
+
+    async def run() -> None:
+        held = contextlib.nullcontext() if how == "kept-replaced" else _someone_else_holds_the_lock(tmp_path)
+        if how == "kept-replaced":
+            monkeypatch.setattr(mod, "_is_the_file_at", lambda fd, path: False)
+        with held:
+            before = _open_fds()
+            task = asyncio.create_task(sink(_bare(H_A)))
+            if how == "cancelled":
+                await asyncio.sleep(0.2)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                why = "deleted or replaced" if how == "kept-replaced" else "another process held"
+                with pytest.raises(NetworkError, match=why):
+                    await asyncio.wait_for(task, 5)
+            assert _open_fds() == before
+
+    asyncio.run(run())
+    assert not sink.path.exists()
+    monkeypatch.setattr(mod, "_is_the_file_at", real_check)
+    assert _lock_is_free(tmp_path)
+    asyncio.run(sink(_bare(H_A)))
+    assert sink.load_record().terms.hashlock == H_A
 
 
 def test_prior_fund_record_accepts_a_plain_sink(tmp_path: Path) -> None:

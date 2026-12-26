@@ -80,17 +80,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   marker says it is), every phase that reads the record refuses and sends nothing, as 0.30 did. A
   maker's swap counts as not finished even once it has claimed, or refunded through `--phase refund`
   (its record ends at `secret_revealed` or `asset_refunded_taker_acts`), so give each two-host swap its
-  own `--local-out`; the maker's `--phase envelope` makes the same check before it publishes. A swap's
-  first record write at `negotiated` repeats the check and writes as one step, under a lock on the
-  records' directory (`.pyrxd-swap-records.lock`, never deleted), so two funds started together cannot
-  both pass. It waits up to 10 s for the lock, then refuses with nothing sent; a filesystem without
-  file locks is refused too.
+  own `--local-out`; the maker's `--phase envelope` makes the same check before it publishes. When a
+  taker records its intent to fund (a `negotiated` record naming no deployed contract or signed BTC
+  funding transaction), the check and the write are one step, under a lock on the records' directory
+  (`.pyrxd-swap-records.lock`, never deleted), so two funds started together cannot both pass. It waits
+  up to 10 s for the lock, then refuses with nothing sent; on a filesystem without file locks that
+  write is refused. The maker's writes take no lock.
 
-  **One hashlock is not funded from two names in one directory.** `--phase fund`, and the first record
-  write of any role but the maker's, refuse when the directory holds a record of the same `H` under
-  another `--local-out` name, in any state (a maker's record passes: a one-host dry run keeps both
-  roles' files together). So after copying `--local-out` to a new name in the same directory for a
-  second swap, that swap cannot be funded again from the old name while the new name's record is
+  **One hashlock is not funded from two names in one directory.** Unless it is resuming an interrupted
+  fund, `--phase fund` refuses when the directory holds a record of the same `H` under another
+  `--local-out` name, in any state (a maker's record passes: a one-host dry run keeps both roles' files
+  together), or a moved-record marker naming `H` whose record is missing. So after copying
+  `--local-out` to a new name in the same directory for a second swap, that swap cannot be funded again from the old name while the new name's record is
   there. A copy in another directory or on another host is not seen.
 
   **pyrxd 0.30 and earlier read only the old path.** Where the old path holds the marker, the record

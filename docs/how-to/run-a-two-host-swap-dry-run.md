@@ -290,8 +290,9 @@ it.) A changed hashlock is caught by the other records beside `--local-out`: whe
 record for the envelope's `H` but holds one of another swap that is not finished, the phase refuses.
 Use a fresh `--local-out` for each swap. For a swap already past `intro` or `envelope`, that means
 copying the `--local-out` file to a new name in the same directory and using only that name:
-`--phase fund` then refuses the old name while the new name's record of that hashlock is there. A
-copy in another directory or on another host is not seen.
+`--phase fund` then refuses the old name while the new name's record of that hashlock is there. If
+both names already hold a record of it, the refusal names both files. A copy in another directory or
+on another host is not seen.
 
 Each phase still drives the
 FSM state it always did, so a retry can rewind in memory (a claim retry after the reveal was
