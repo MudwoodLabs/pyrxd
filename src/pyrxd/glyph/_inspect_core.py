@@ -1406,8 +1406,8 @@ def _confusable_warnings(metadata) -> dict[str, str]:
 
     Whether a field is flagged is ``looks_confusable_with_latin``'s call, unchanged. A
     name in a script with no Latin look-alike letters is not flagged ("トークン", "中文",
-    "한국"). A whole word in Cyrillic, Greek, Hebrew or Arabic IS flagged ("москва",
-    "σοφία", "שלום", "مرحبا"), because the check judges each character on its own.
+    "한국"). A Cyrillic, Greek, Hebrew or Arabic word with ANY look-alike letter IS flagged
+    ("москва", "σοφία", "שלום", "مرحبا"): the check judges each character on its own.
 
     The reason says which kind of flag it is (``lookalike_reason``, issue #727): signs
     of imitation (mixed scripts in a word, styled text, a word of Latin look-alikes)

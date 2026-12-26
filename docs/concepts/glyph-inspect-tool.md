@@ -925,23 +925,31 @@ code rather than assumed:
    every legitimate Japanese token is the false positive that trains a
    reader to ignore the real one.
 
-   A word in Cyrillic, Greek, Hebrew or Arabic is still flagged, because
-   the check judges each letter on its own and many of those letters have
-   Latin look-alikes. The warning says which kind of flag it is
+   A word in Cyrillic, Greek, Hebrew or Arabic is still flagged when any
+   of its letters has a Latin look-alike, because the check judges each
+   letter on its own. The warning says which kind of flag it is
    (`lookalike_reason`): a word in one non-Latin alphabet with a letter
    that shows that alphabet ("москва") gets a softer reason that still
    says to identify the token by its txid, because some spoofs read that
-   way too: one letter TR39 does not reduce to plain Latin is enough, so
-   copies such as "РауҎаӏ" (PayPal) and "Віпапсе" (Binance) get it. Honest
-   names in capitals ("МОСКВА") mostly keep the mimicry reason. A Latin letter anywhere in the field, mixed scripts
-   within a word or a space-free stretch, styled or reordered text, and a word with nothing that
-   shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН", and some honest words such
-   as "рука", "обʼєкт" or "Αθήνα", or honest text with "№" or "™") are reported as
-   mimicry. The description is read as prose: one word of one or two
-   letters standing alone between spaces, such as "о" in "мир о любви",
-   does not make it mimicry when the words beside it show the same
-   alphabet and carry no punctuation; a second such word does, and so
-   does punctuation beside it ("мир, о любви"). Loosening the check so honest names are not
+   way too. One letter TR39 does not reduce to plain Latin is enough, so
+   copies such as "РауҎаӏ" (PayPal) and "Віпапсе" (Binance) get it, and
+   so does a styled copy the check does not flag by itself, such as
+   "🅑🅣🅒", beside an honest word (alone it gets no look-alike warning).
+
+   These are reported as mimicry: a Latin letter anywhere in the field,
+   mixed scripts within a word or a stretch without whitespace, reordered
+   text, styled letters the check flags by themselves, and a word with
+   nothing that shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН"). So is some
+   honest text: "рука", "обʼєкт", "Αθήνα", text with "№" or "™", and many
+   names in capitals ("МОСКВА", but not "РОССИЯ").
+
+   The description is read as prose: one word of one or two letters
+   standing alone between spaces, such as "о" in "мир о любви", does not
+   make it mimicry when the words beside it show the same alphabet and
+   carry no punctuation; a second such word does, and so does punctuation
+   beside it ("мир, о любви").
+
+   Loosening the check so honest names are not
    flagged at all was tried and dropped (#727): every looser rule let some
    spoof through with no warning.
 

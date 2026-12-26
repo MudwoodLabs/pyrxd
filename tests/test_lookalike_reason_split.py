@@ -1,7 +1,7 @@
 """The look-alike warning names which kind of flag it is (issue #727).
 
-``looks_confusable_with_latin`` flags every Cyrillic, Greek, Hebrew or Arabic word,
-honest or not. Loosening it was tried and dropped: four hostile reviews each found
+``looks_confusable_with_latin`` flags a Cyrillic, Greek, Hebrew or Arabic word with any
+look-alike letter, honest or not. Loosening it was tried and dropped: four hostile reviews each found
 new spoofs a looser rule let through with no warning at all. So the check stays as it
 is, and ``lookalike_reason`` only picks the reason: signs of imitation get the
 mimicry reason, a word in one non-Latin alphabet gets a softer reason that still says
@@ -201,6 +201,37 @@ def test_prose_excuses_only_a_word_in_the_script_other_words_show() -> None:
     assert lookalike_reason("\u043e \u03c3\u03bf\u03c6\u03af\u03b1", prose=True) == MIMICRY_REASON
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u0442\u043e\u043a\u0435\u043d \u0412\u0422 \u0417",  # токен ВТ З (reads BT3): З shows nothing
+        "\u0412\u0422 \u0417",  # ВТ З
+    ],
+    ids=ascii,
+)
+def test_prose_excuse_needs_a_neighbour_that_shows_the_alphabet(text: str) -> None:
+    """A neighbour in the right script is not enough: it must hold a letter that shows it."""
+    assert lookalike_reason(text, prose=True) == MIMICRY_REASON
+
+
+def test_prose_does_not_excuse_a_styled_latin_word() -> None:
+    """Mathematical bold "BT" is one short word of no single script: "𝐁𝐓 З" is mimicry."""
+    assert lookalike_reason("\U0001d401\U0001d413 \u0417", prose=True) == MIMICRY_REASON
+
+
+def test_a_word_holding_a_letter_with_no_readable_script_is_mimicry() -> None:
+    """A Tangut letter (no character name in some Python versions) inside "мова"."""
+    assert lookalike_reason("\u043c\u043e\U00017000\u0432\u0430") == MIMICRY_REASON
+
+
+def test_a_styled_copy_the_check_does_not_flag_is_softer_beside_an_honest_word() -> None:
+    """The limit the CHANGELOG states: "\U0001f151\U0001f163\U0001f152" is not flagged alone, so
+    beside "мо" only the honest word is judged. Pinned so a change is deliberate."""
+    styled = "\U0001f151\U0001f163\U0001f152"
+    assert lookalike_reason(styled) is None
+    assert lookalike_reason(styled + " \u043c\u043e") == ALPHABET_REASON
+
+
 def test_a_word_the_check_does_not_flag_is_not_judged() -> None:
     """ "З" alone folds to a digit, so the check does not flag it and it is not judged:
     "москва З" keeps the alphabet reason as a name."""
@@ -257,6 +288,8 @@ def test_documented_spoofs_that_get_the_softer_reason(name: str) -> None:
         "\u0440\u0443\u043a\u0430",  # рука
         "\u041c\u041e\u0421\u041a\u0412\u0410",  # МОСКВА
         "\u0395\u039b\u039b\u0391\u03a3",  # ΕΛΛΑΣ
+        "\u0391\u03b8\u03ae\u03bd\u03b1",  # Αθήνα
+        "\u043e\u0431\u02bc\u0454\u043a\u0442",  # обʼєкт
     ],
     ids=ascii,
 )
