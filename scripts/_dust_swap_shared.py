@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -33,9 +34,10 @@ from typing import Any
 
 from pyrxd.gravity import funding_spv
 from pyrxd.gravity.funding_spv import DEFAULT_ELAPSED_BOUND_POLICY, ElapsedBoundPolicy, MakerFundingNotVerified
+from pyrxd.gravity.record_sink import MOVED_RECORD_MARKER, JsonFileRecordSink, swap_record_sink
 from pyrxd.gravity.reorg_cost import PHOTONS_PER_RXD
 from pyrxd.gravity.swap_coordinator import measure_margin_from_btc_block_times, taker_gate_early_bound
-from pyrxd.gravity.swap_state import AbortReason, SwapState
+from pyrxd.gravity.swap_state import TERMINAL_STATES, AbortReason, SwapState
 from pyrxd.network.bitcoin import MempoolSpaceSource
 from pyrxd.security.errors import NetworkError, ValidationError
 from pyrxd.security.units import ChainHeight
@@ -465,6 +467,120 @@ def _refuse_another_roles_record(persisted: Any, *, role: str, path: Any) -> Non
         )
 
 
+def _record_found_at(sink: Any) -> Any:
+    """The file to name in a message: where the record was read, which is the old path until the first
+    write moves a record an older pyrxd saved (``JsonFileRecordSink.found_at``)."""
+    return getattr(sink, "found_at", None) or getattr(sink, "path", "the swap record")
+
+
+#: States that end a swap for the check below. ASSET_REFUNDED_TAKER_ACTS ends the state machine but not
+#: the taker's work (their own leg may still be locked), so it is left out. The rest can still have
+#: something left to look at: COMPLETED is written when the claim is sent, and ABORTED may be an
+#: operator's abandon. A maker's record ends at SECRET_REVEALED once it has claimed, or at
+#: ASSET_REFUNDED_TAKER_ACTS after ``--phase refund``, and neither counts as finished; ``--phase abort``
+#: ends it at ABORTED once the refund is buried, which does.
+FINISHED_STATES = TERMINAL_STATES - {SwapState.ASSET_REFUNDED_TAKER_ACTS}
+
+
+class _TwoHostRecordSink(JsonFileRecordSink):
+    """The record sink of :func:`two_host_record_sink`: it repeats that check before a write that would
+    start a new record at NEGOTIATED, which is how a fund records its intent before it broadcasts. So of
+    two funds started together for different hashlocks the later one stops at its first write. The check
+    and the write are not one step: two first writes at the same instant can both pass. A write at any
+    later state is never refused here: it may be the only record of something already sent."""
+
+    def __init__(self, local_out: Any, hashlock: bytes) -> None:
+        plain = swap_record_sink(local_out, hashlock)
+        super().__init__(plain.path, legacy_path=plain.legacy_path, hashlock=hashlock)
+        self._local_out, self._hashlock = local_out, bytes(hashlock)
+
+    async def __call__(self, record: Any) -> None:
+        if getattr(record, "state", None) is SwapState.NEGOTIATED:
+            other = _another_swap_unfinished(self, self._local_out, self._hashlock)
+            if other is not None:
+                raise ValidationError(other)
+        await super().__call__(record)
+
+
+def two_host_record_sink(local_out: Any, hashlock: bytes, *, new_swap: bool = False) -> JsonFileRecordSink:
+    """``swap_record_sink`` for a two-host runner, refusing a hashlock this host has not recorded while
+    the same ``--local-out`` holds the record of another swap that is not finished.
+
+    H comes from ``envelope.json``, which the counterparty writes. Looked up by H alone, a changed
+    envelope would find no record, and the phase would act as if this host had never funded anything
+    (a second ``--phase fund`` would lock a second counter leg). A record for H, or only finished
+    ones beside it, passes. A record that cannot be read may be the unfinished one, so it refuses.
+
+    *new_swap* is for the phase that generates H and so reads no record after this (``envelope``): a
+    record file every later phase would refuse to read is refused here, before anything is funded.
+    """
+    try:
+        sink = _TwoHostRecordSink(local_out, hashlock)
+    except ValidationError as exc:  # a file name with no room for the record's
+        raise SystemExit(f"REFUSING: {exc} Nothing was sent.") from None
+    if new_swap:
+        try:
+            sink.load()
+        except (ValidationError, NetworkError) as exc:
+            raise SystemExit(
+                f"REFUSING: the swap record at {_record_found_at(sink)} could not be read ({exc}). Nothing was "
+                "sent. No swap can run from this --local-out until it is inspected; use a file name not used before."
+            ) from None
+    other = _another_swap_unfinished(sink, local_out, hashlock)
+    if other is not None:
+        raise SystemExit(f"REFUSING: {other}")
+    return sink
+
+
+def _another_swap_unfinished(sink: JsonFileRecordSink, local_out: Any, hashlock: bytes) -> str | None:
+    """Why :func:`two_host_record_sink` refuses *hashlock*, or ``None``."""
+    try:
+        if sink.load() is not None:
+            return None
+    except (ValidationError, NetworkError):
+        return None  # the phase reads this same sink and reports it in its own words
+    base = Path(local_out).expanduser()
+    name = re.compile(re.escape(base.name) + r"(\.[0-9a-f]{64})?\.swaprec\.json")
+    try:
+        beside = sorted(p for p in base.parent.iterdir() if name.fullmatch(p.name) and p != sink.path)
+    except OSError as exc:
+        return f"the directory of {base} could not be listed ({exc}). Nothing was sent."
+    for path in beside:
+        try:
+            state = _state_of_another_swaps_record(path)
+        except (ValidationError, NetworkError) as exc:
+            state = f"unreadable: {exc}"
+        if state is not None and state not in {s.value for s in FINISHED_STATES}:
+            return (
+                f"this phase is for swap {bytes(hashlock).hex()[:16]}…, which this host has no record of, and "
+                f"{path} is the record of a different swap run from this --local-out that is not finished (state "
+                f"{state}). Nothing was sent. If you did not start a new swap, the exchange files were changed: "
+                "restore the envelope.json of the swap you are running. If you did, give the new swap its own "
+                "--local-out. At --phase intro or envelope that is a file name not used before. For a swap already "
+                "past those, copy the --local-out file to a new name and use only that name for this swap: running "
+                "it again under the old name could fund it twice."
+            )
+    return None
+
+
+def _state_of_another_swaps_record(path: Path) -> str | None:
+    """The ``state`` in the record at *path*; ``None`` when there is no record there: it is gone, or it
+    is the marker at the old path. A marker that says a swap's record moved to a file that is missing
+    refuses (``ValidationError``): that swap had a record, and its state is not known."""
+    value = None
+    with contextlib.suppress(OSError, ValueError, RecursionError):  # load() below reports these
+        value = json.loads(path.read_bytes())
+    if isinstance(value, list) and value and value[0] == MOVED_RECORD_MARKER:
+        moved = value[1].get("hashlock") if len(value) > 1 and isinstance(value[1], dict) else None
+        if moved is not None:
+            target = path.with_name(path.name.removesuffix(".swaprec.json") + f".{moved}.swaprec.json")
+            if not target.exists():
+                raise ValidationError(f"it says a record moved to {target.name}, and there is no file there")
+        return None
+    raw = JsonFileRecordSink(path).load()
+    return None if raw is None else str(raw.get("state"))
+
+
 def refuse_by_persisted_state(sink: Any, *, terms: Any, role: str, phase: str) -> None:
     """Apply :data:`PHASE_STATE_RULES` at the TOP of a phase, before any chain read.
 
@@ -474,7 +590,7 @@ def refuse_by_persisted_state(sink: Any, *, terms: Any, role: str, phase: str) -
     claim instruction only appeared once it was too late. Reads the file only; refuses an unreadable
     record or one for a different swap (the hashlock), and otherwise only what the table refuses.
     """
-    path = getattr(sink, "path", "the swap record")
+    path = _record_found_at(sink)
     try:
         persisted = sink.load_record()
     except (ValidationError, NetworkError) as exc:
@@ -564,7 +680,7 @@ def prior_fund_record(sink: Any, *, terms: Any) -> Any:
     second fund would at best be refused by the coordinator and at worst (a seen-store that lost H)
     put a second counter leg on chain under the same H. A NEGOTIATED record is returned for the
     caller to resume (BTC: a recorded funding transaction) or refuse (ETH: an interrupted deploy)."""
-    path = getattr(sink, "path", "the swap record")
+    path = _record_found_at(sink)
     try:
         prior = sink.load_record()
     except (ValidationError, NetworkError) as exc:
@@ -662,7 +778,7 @@ def merge_with_persisted_record(sink: Any, rebuilt: Any, *, source: str, role: s
     """
     from pyrxd.gravity.swap_state import SwapRecord
 
-    path = getattr(sink, "path", "the swap record")
+    path = _record_found_at(sink)
     try:
         persisted = sink.load_record()
     except (ValidationError, NetworkError) as exc:

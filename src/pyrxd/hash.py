@@ -46,7 +46,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 
 def sha1(payload: bytes) -> bytes:
@@ -62,6 +64,34 @@ def double_sha256(payload: bytes) -> bytes:
     return sha256(sha256(payload))
 
 
+#: The memo :func:`remembered_block_hashes` has made active, or ``None``. A ``ContextVar``, so who sees
+#: an active memo follows the context: see "Who else uses it" there.
+_block_hash_memo: ContextVar[dict[bytes, str] | None] = ContextVar("pyrxd_block_hash_memo", default=None)
+
+
+@contextmanager
+def remembered_block_hashes(memo: dict[bytes, str]) -> Iterator[None]:
+    """While active, :func:`radiant_block_hash` looks each header up in *memo*, and on a miss
+    computes the hash and stores it there.
+
+    Values come only from :func:`radiant_block_hash`'s own computation, keyed by the exact 80 bytes,
+    so a memo that nothing else writes to cannot change any result. Nested use restores the
+    previous memo on exit.
+
+    Who else uses it: whatever copies the current context inside the ``with``. An asyncio task
+    created there, or an ``asyncio.to_thread`` call made there, reads and writes the same *memo*, and
+    keeps doing so after the ``with`` exits, because the exit resets only this context. Not affected:
+    a task created outside the ``with``, and another thread, including a ``threading.Thread`` started
+    inside it (unless the interpreter runs with Python 3.14's ``thread_inherit_context`` on, which
+    makes such a thread inherit too).
+    """
+    token = _block_hash_memo.set(memo)
+    try:
+        yield
+    finally:
+        _block_hash_memo.reset(token)
+
+
 def radiant_block_hash(header: bytes) -> str:
     """The Radiant block hash of an 80-byte header, in display order: double SHA-512/256, reversed.
 
@@ -72,12 +102,21 @@ def radiant_block_hash(header: bytes) -> str:
 
     Raises ``ValueError`` if *header* is not 80 bytes, or if this runtime cannot compute
     SHA-512/256 at all (see :func:`_sha512_256`; with the pure-Python fallback, that takes the
-    fallback itself failing).
+    fallback itself failing). Under :func:`remembered_block_hashes` a header already hashed is
+    looked up instead of hashed again; the 80-byte check comes first either way.
     """
     if not isinstance(header, (bytes, bytearray)) or len(header) != 80:
         raise ValueError("a Radiant block header is exactly 80 bytes")
-    once = _sha512_256(bytes(header))
-    return _sha512_256(once)[::-1].hex()
+    exact = bytes(header)
+    memo = _block_hash_memo.get()
+    if memo is not None:
+        remembered = memo.get(exact)
+        if remembered is not None:
+            return remembered
+    block_hash = _sha512_256(_sha512_256(exact))[::-1].hex()
+    if memo is not None:
+        memo[exact] = block_hash
+    return block_hash
 
 
 def _sha512_256(payload: bytes) -> bytes:

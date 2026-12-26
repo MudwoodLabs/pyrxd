@@ -194,7 +194,7 @@ into the same app or receiver changes nothing.
 install -m 600 /dev/null /run/wt/acks
 pyrxd-watchtower \
     --records-dir ~/.pyrxd/watchtower/swaps \
-    --rxd-electrumx-url wss://electrumx.radiant4people.com:50022 \
+    --rxd-electrumx-url wss://electrumx2.radiant4people.com:50022 \
     --rxd-electrumx-url wss://electrumx.radiantcore.org \
     --poll-interval-s 30 \
     --heartbeat-file /run/wt/hb.json \

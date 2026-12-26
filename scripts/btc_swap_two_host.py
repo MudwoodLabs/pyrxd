@@ -95,6 +95,7 @@ from _dust_swap_shared import (
     refuse_by_persisted_state,
     refuse_maker_abort_with_a_counter_leg,
     resolve_asset_locked_at_height,
+    two_host_record_sink,
     wait_for_covenant_via_leg,
 )
 
@@ -109,7 +110,6 @@ from pyrxd.btc_wallet.keys import generate_keypair
 from pyrxd.btc_wallet.payment import BtcUtxo
 from pyrxd.gravity.htlc_covenant import build_htlc_covenant_rxd
 from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg
-from pyrxd.gravity.record_sink import JsonFileRecordSink
 from pyrxd.gravity.seen_store import DurableSeenStore
 from pyrxd.gravity.swap_coordinator import (
     ESTIMATED_RXD_CLAIM_BURIAL_BLOCKS,
@@ -490,25 +490,25 @@ def _coordinator(args, *, terms, btc_leg, rxd_leg, keys_out, record=None, phase=
         # The taker's BTC funding transaction is recorded here BEFORE it is broadcast, so a fund
         # whose post-broadcast readback fails is resumed from this file by re-running the taker's
         # fund step (see `_record_sink`). The coordinator refuses a value-bearing BTC fund without it.
-        persist=_record_sink(keys_out),
+        persist=_record_sink(keys_out, terms.hashlock),
     )
 
 
-def _record_sink(keys_out) -> JsonFileRecordSink:
-    """The swap record file beside the run's keys and seen-store."""
-    return JsonFileRecordSink(str(Path(keys_out).expanduser()) + ".swaprec.json")
+def _record_sink(keys_out, hashlock: bytes, *, new_swap: bool = False):
+    """This swap's record beside the run's local state, keyed by H (#504); see ``two_host_record_sink``."""
+    return two_host_record_sink(keys_out, hashlock, new_swap=new_swap)
 
 
 def _refuse_by_persisted_state(args, terms, *, phase: str) -> None:
     """``PHASE_STATE_RULES`` at the top of a phase, before any chain read, maturity or timeout check."""
-    refuse_by_persisted_state(_record_sink(args.local_out), terms=terms, role=args.role, phase=phase)
+    refuse_by_persisted_state(_record_sink(args.local_out, terms.hashlock), terms=terms, role=args.role, phase=phase)
 
 
 def _merged_record(args, rebuilt: SwapRecord, *, keys_out, phase: str) -> SwapRecord:
     """The persisted record merged with what this phase rebuilt (see ``_coordinator``). ``phase``
     selects the row of ``PHASE_STATE_RULES`` the persisted state is checked against."""
     return merge_with_persisted_record(
-        _record_sink(keys_out),
+        _record_sink(keys_out, rebuilt.terms.hashlock),
         rebuilt,
         source=f"what this phase rebuilt from the exchange files in {args.io}",
         role=args.role,
@@ -607,7 +607,7 @@ async def taker_phase_fund(args) -> None:
     terms = NegotiatedTerms.from_dict(env["terms"])
     # Before anything else: a record this swap's earlier fund left decides whether this run resumes
     # it, and one past NEGOTIATED (already funded) refuses here rather than at the coordinator.
-    sink = _record_sink(args.local_out)
+    sink = _record_sink(args.local_out, terms.hashlock)
     prior = prior_fund_record(sink, terms=terms)
 
     # THE safety gate: independent timelock-margin check from the envelope ALONE (the taker uses its
@@ -833,7 +833,7 @@ async def maker_phase_envelope(args) -> None:
         btc_claim_xonly=claim_xonly,
         btc_refund_xonly=taker_btc_refund_xonly,
     )
-
+    _record_sink(args.local_out, h, new_swap=True)  # refuse a --local-out whose records lock-claim refuses
     _persist_local_secret(
         args,
         {
@@ -1442,7 +1442,7 @@ async def maker_phase_abort(args) -> None:
     env = _read_public(io_dir, "envelope.json")
     terms = NegotiatedTerms.from_dict(env["terms"])
     _refuse_by_persisted_state(args, terms, phase="abort")  # before any chain read
-    state = maker_abort_rebuild_state(_record_sink(args.local_out).load_record())
+    state = maker_abort_rebuild_state(_record_sink(args.local_out, terms.hashlock).load_record())
     if state is None:
         return
     record = _merged_record(args, SwapRecord(state=state, terms=terms), keys_out=args.local_out, phase="abort")
@@ -1463,7 +1463,7 @@ async def maker_phase_abort(args) -> None:
         )
     fee_source = _require_fee_source(args, what="the maker's asset abort (--phase abort)")
     rxd_leg = _radiant_leg(args, taker_pkh=taker_pkh, maker_pkh=maker_pkh, fee_source=fee_source)
-    refuse_maker_abort_with_a_counter_leg(record, path=_record_sink(args.local_out).path)
+    refuse_maker_abort_with_a_counter_leg(record, path=_record_sink(args.local_out, terms.hashlock).found_at)
     # The coordinator needs a counter leg; nothing here calls it. maker_claim_privkey=None: this phase
     # must not be able to claim the taker's BTC. The funding UTXO is the recorded one at
     # PARAMS_MISMATCH, else a placeholder (the maker never funds the HTLC), as in --phase lock-claim.

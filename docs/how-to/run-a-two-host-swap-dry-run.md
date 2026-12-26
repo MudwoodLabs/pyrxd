@@ -277,13 +277,17 @@ followed by `refund` too, once the record is `both_locked`. A mined refund that 
 re-sent: the phase stops, names the revert, and `--resend-reverted-refund` sends one more.
 
 **The swap record carries across phases.** Each phase rebuilds its record from the exchange
-files, and then merges it with the record this host saved (`<--local-out>.swaprec.json`). Fields
+files, and then merges it with the record this host saved (`<--local-out>.<H>.swaprec.json`, one file
+per swap, keyed by the hashlock `H` in hex; a record that pyrxd 0.30 or earlier saved at
+`<--local-out>.swaprec.json` is still read, and moved to the new name by the next write). Fields
 the record already holds are kept, such as the covenant outpoint pinned by an earlier phase and
 the pending deploy or push handles. The exchange files only fill fields the record lacks. If
 the record and the exchange files disagree on the terms, the hashlock, the counter-leg contract
 or the covenant outpoint, the phase refuses and sends nothing. (An ETH locator's deploy
 transaction hash is not compared: it binds nothing, and the maker's own verification cannot know
-it.) Find out which one describes your swap before running it again. Each phase still drives the
+it.) A changed hashlock is caught by the other records beside `--local-out`: when this host has no
+record for the envelope's `H` but holds one of another swap that is not finished, the phase refuses.
+Use a fresh `--local-out` for each swap. Find out which one describes your swap before running it again. Each phase still drives the
 FSM state it always did, so a retry can rewind in memory (a claim retry after the reveal was
 recorded, a lock-claim retry), but the saved record never moves back from `secret_revealed` or a
 later state to an earlier one: a retry that stops part-way leaves the record of the reveal in

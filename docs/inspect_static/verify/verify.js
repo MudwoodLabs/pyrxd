@@ -189,7 +189,7 @@ async function onCheck() {
     }
   }
   // AFTER the answer is drawn, and never before it: verifying the block costs more round trips
-  // and, at the end, Python hashing on this thread, and the block the server reported is already on
+  // and Python hashing on this thread (in chunks), and the block the server reported is already on
   // screen with its caveat. `blockProof` is kept so a caller (the render harness) can wait for it.
   blockProof = verifyTheBlock(result, token);
   await blockProof;
@@ -212,6 +212,7 @@ async function verifyTheBlock(result, token) {
   const anchor = result.payload.mark_anchor;
   const answer = await proveMarkBlock(
     bridges && bridges.verifyMarkBlock, input.txid, input.rawHex, anchor, () => token !== inFlight,
+    bridges && bridges.rememberBlockHashes,
   );
   if (token !== inFlight) return;
   let settled;

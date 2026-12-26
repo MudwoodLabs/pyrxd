@@ -20,6 +20,9 @@ from __future__ import annotations
 import ast
 import asyncio
 import dataclasses
+import hashlib
+import json
+import os
 from pathlib import Path
 
 import pytest
@@ -27,7 +30,7 @@ import pytest
 from pyrxd.btc_wallet import taproot as bt
 from pyrxd.btc_wallet.keys import generate_keypair
 from pyrxd.btc_wallet.payment import BtcUtxo, build_payment_tx
-from pyrxd.gravity.record_sink import JsonFileRecordSink
+from pyrxd.gravity.record_sink import JsonFileRecordSink, swap_record_path, swap_record_sink
 from pyrxd.gravity.swap_state import SwapRecord, SwapState
 from tests import test_two_host_recovery_phases as H
 
@@ -100,7 +103,7 @@ def _taker_fund_harness(btc_mod, tmp_path, monkeypatch):
 
     async def _resume(self, terms, *, sink, now_unix_s):
         called.append("resume_interrupted_fund")
-        assert sink.path == Path(args.local_out + ".swaprec.json")
+        assert sink.path == swap_record_path(args.local_out, terms.hashlock)
         return self.record.with_counter_lock(locked).with_state(SwapState.BTC_LOCKED)
 
     monkeypatch.setattr(btc_mod.SwapCoordinator, "taker_funds_btc", _forward)
@@ -112,7 +115,7 @@ def test_the_two_host_taker_resumes_this_swaps_interrupted_fund_from_the_record(
     btc_mod = H._load("btc_swap_two_host")
     args, terms, called = _taker_fund_harness(btc_mod, tmp_path, monkeypatch)
     pending = SwapRecord(state=SwapState.NEGOTIATED, terms=terms, pending_btc_funding_tx=_signed_funding_tx_hex(terms))
-    asyncio.run(JsonFileRecordSink(args.local_out + ".swaprec.json")(pending))
+    asyncio.run(JsonFileRecordSink(swap_record_path(args.local_out, terms.hashlock))(pending))
     asyncio.run(btc_mod.taker_phase_fund(args))
     assert called == ["resume_interrupted_fund"]
 
@@ -126,8 +129,9 @@ def test_the_two_host_taker_funds_forward_when_there_is_no_interrupted_fund(tmp_
 
 def test_the_two_host_coordinator_writes_the_record_beside_the_run_keys(tmp_path):
     btc_mod = H._load("btc_swap_two_host")
-    sink = btc_mod._record_sink(str(tmp_path / "run.json"))
-    assert sink.path == Path(str(tmp_path / "run.json") + ".swaprec.json")
+    hashlock = b"\x5a" * 32
+    sink = btc_mod._record_sink(str(tmp_path / "run.json"), hashlock)
+    assert sink.path == Path(str(tmp_path / "run.json") + f".{hashlock.hex()}.swaprec.json")
 
 
 class TestDustResumeReadsTheTxidFromTheRecord:
@@ -143,8 +147,8 @@ class TestDustResumeReadsTheTxidFromTheRecord:
         terms = self._terms(tmp_path, monkeypatch)
         keys = str(tmp_path / "keys.json")
         rec = SwapRecord(state=SwapState.NEGOTIATED, terms=terms, pending_btc_funding_tx=_signed_funding_tx_hex(terms))
-        asyncio.run(JsonFileRecordSink(keys + ".swaprec.json")(rec))
-        assert self._mod()._funding_txid_from_record(keys) == rec.pending_btc_funding_txid
+        asyncio.run(JsonFileRecordSink(swap_record_path(keys, terms.hashlock))(rec))
+        assert self._mod()._funding_txid_from_record(keys, terms.hashlock) == rec.pending_btc_funding_txid
 
     def test_a_completed_fund(self, tmp_path, monkeypatch):
         terms = self._terms(tmp_path, monkeypatch)
@@ -162,9 +166,94 @@ class TestDustResumeReadsTheTxidFromTheRecord:
             ),
             state=SwapState.BTC_LOCKED,
         )
-        asyncio.run(JsonFileRecordSink(keys + ".swaprec.json")(rec))
-        assert self._mod()._funding_txid_from_record(keys) == "aa" * 32
+        asyncio.run(JsonFileRecordSink(swap_record_path(keys, terms.hashlock))(rec))
+        assert self._mod()._funding_txid_from_record(keys, terms.hashlock) == "aa" * 32
 
     def test_no_record_is_refused_not_guessed(self, tmp_path):
         with pytest.raises(SystemExit, match="no swap record"):
-            self._mod()._funding_txid_from_record(str(tmp_path / "keys.json"))
+            self._mod()._funding_txid_from_record(str(tmp_path / "keys.json"), b"\x5a" * 32)
+
+
+class TestAChangedEnvelopeAtTakerFund:
+    """``envelope.json`` is the counterparty's file, and the record is looked up by its H."""
+
+    def _harness(self, tmp_path, monkeypatch):
+        btc_mod = H._load("btc_swap_two_host")
+        args, terms, called = _taker_fund_harness(btc_mod, tmp_path, monkeypatch)
+        return btc_mod, args, terms, called
+
+    def _write_record(self, args, terms, state):
+        record = SwapRecord(state=SwapState.NEGOTIATED, terms=terms)
+        if state is not SwapState.NEGOTIATED:
+            htlc = bt.build_htlc(
+                hashlock=terms.hashlock,
+                claim_pubkey_xonly=terms.btc_claim_pubkey_xonly,
+                refund_pubkey_xonly=terms.btc_refund_pubkey_xonly,
+                timeout=terms.t_btc,
+                network="bcrt",
+            )
+            locked = htlc.with_funding(bt.BtcOutpoint("aa" * 32, 0), terms.btc_sats)
+            record = dataclasses.replace(record.with_counter_lock(locked), state=state)
+        asyncio.run(swap_record_sink(args.local_out, terms.hashlock)(record))
+
+    def _replace_the_envelope(self, btc_mod, monkeypatch, args, terms):
+        """A self-consistent envelope for another H: its own terms and the covenant they derive."""
+        path = Path(args.io) / "envelope.json"
+        env = json.loads(path.read_text())
+        local = json.loads(Path(args.local_out).read_text())
+        other, cov = btc_mod._terms_from_public(
+            hashlock=hashlib.sha256(os.urandom(32)).digest(),
+            btc_sats=terms.btc_sats,
+            t_rxd_blocks=terms.t_rxd.value,
+            t_btc_blocks=terms.t_btc.value,
+            taker_pkh=bytes.fromhex(local["taker_pkh_hex"]),
+            maker_pkh=bytes.fromhex(local["maker_pkh_hex"]),
+            btc_claim_xonly=terms.btc_claim_pubkey_xonly,
+            btc_refund_xonly=terms.btc_refund_pubkey_xonly,
+        )
+        assert other.hashlock != terms.hashlock
+        env["terms"], env["covenant_spk_hex"] = other.to_dict(), cov.funded_spk.hex()
+        path.write_text(json.dumps(env))
+        htlc = bt.build_htlc(
+            hashlock=other.hashlock,
+            claim_pubkey_xonly=other.btc_claim_pubkey_xonly,
+            refund_pubkey_xonly=other.btc_refund_pubkey_xonly,
+            timeout=other.t_btc,
+            network="bcrt",
+        )
+        locked = htlc.with_funding(bt.BtcOutpoint("aa" * 32, 0), other.btc_sats)
+        funded: list[bytes] = []
+
+        async def _forward(self, terms, *, now_unix_s=None):
+            funded.append(terms.hashlock)
+            return self.record.with_counter_lock(locked).with_state(SwapState.BTC_LOCKED)
+
+        monkeypatch.setattr(btc_mod.SwapCoordinator, "taker_funds_btc", _forward)
+        return other, funded
+
+    def test_an_unfinished_record_for_the_first_h_refuses_and_nothing_is_funded(self, tmp_path, monkeypatch):
+        btc_mod, args, terms, called = self._harness(tmp_path, monkeypatch)
+        self._write_record(args, terms, SwapState.BTC_LOCKED)
+        _other, funded = self._replace_the_envelope(btc_mod, monkeypatch, args, terms)
+        with pytest.raises(SystemExit, match="different swap run from this --local-out"):
+            asyncio.run(btc_mod.taker_phase_fund(args))
+        assert funded == [] and called == []
+
+    def test_a_finished_first_swap_does_not_stop_the_next_one(self, tmp_path, monkeypatch):
+        btc_mod, args, terms, _called = self._harness(tmp_path, monkeypatch)
+        self._write_record(args, terms, SwapState.COMPLETED)
+        other, funded = self._replace_the_envelope(btc_mod, monkeypatch, args, terms)
+        asyncio.run(btc_mod.taker_phase_fund(args))
+        assert funded == [other.hashlock]
+
+    def test_a_local_out_with_no_record_is_not_refused(self, tmp_path, monkeypatch):
+        btc_mod, args, terms, _called = self._harness(tmp_path, monkeypatch)
+        other, funded = self._replace_the_envelope(btc_mod, monkeypatch, args, terms)
+        asyncio.run(btc_mod.taker_phase_fund(args))
+        assert funded == [other.hashlock]
+
+    def test_this_swaps_own_negotiated_record_is_not_refused(self, tmp_path, monkeypatch):
+        btc_mod, args, terms, called = self._harness(tmp_path, monkeypatch)
+        self._write_record(args, terms, SwapState.NEGOTIATED)
+        asyncio.run(btc_mod.taker_phase_fund(args))
+        assert called == ["taker_funds_btc"]
