@@ -362,7 +362,8 @@ def _btc_claim(net: _FakeNet) -> tuple[bytes, Any, Any]:
         btc_sats=100_000,
         radiant_amount=_AMOUNT,
         t_btc=t.Timelock(72, t.TimeUnit.BLOCKS),
-        t_rxd=t.Timelock(_REFUND_CSV, t.TimeUnit.BLOCKS),
+        # _REFUND_CSV as a literal, so test_opt_in_fixtures_satisfy_production_guards can compare it.
+        t_rxd=t.Timelock(144, t.TimeUnit.BLOCKS),
         asset_variant="rxd",
         genesis_ref=b"",
         taker_dest_hash=b"\x00" * 32,  # filled from the covenant by the caller

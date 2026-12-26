@@ -133,6 +133,7 @@ def _fallback_order(
         if charged + value <= cap:
             charged += value
     owners = [sorted(own) for own in single if own]
+    # floor-is-deliberate: the shares must not add up to more than the cap that is left.
     share = (cap - charged) // len(owners) if owners else 0
     within: list[list[tuple[int, str, int]]] = []
     beyond: list[tuple[int, str, int]] = []
@@ -307,6 +308,7 @@ async def load_claim_fee_pool(
     if later:
         # A gate for each operator, so one that never serves its outputs holds up no other's.
         listed_by = {confirmed_by[c[1:]][0] for c in later}
+        # floor-is-deliberate: the gates together admit no more fetches than _FETCH_CONCURRENCY.
         width = max(1, _FETCH_CONCURRENCY // len(listed_by))
         gates = {operator: asyncio.Semaphore(width) for operator in listed_by}
         tasks = [
