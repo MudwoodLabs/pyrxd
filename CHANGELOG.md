@@ -90,14 +90,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lock. A second run of the same swap from the same name is refused at that write when the record
   already shows the first run's fund (a pending deploy or signed BTC funding transaction, or a later
   state): the record is kept, and the swap is continued from it. When the record already holds
-  exactly what would be written, nothing is written.
+  exactly what would be written, it is not rewritten; the directory must still take a new file.
 
   **One hashlock is not funded from two names in one directory.** Unless it is resuming an
   interrupted fund, `--phase fund` refuses when the directory holds a record of the same `H` under
   another `--local-out` name, in any state (a maker's record passes: a one-host dry run keeps both
   roles' files together), a moved-record marker naming `H` whose record is missing, or a damaged
-  `<other>.swaprec.json` that contains `H` in hex. A damaged file there that does not show `H` is
-  not seen. So after copying `--local-out` to a new name in the same directory for a second swap,
+  `<other>.swaprec.json` that contains `H` in hex, or a `<other>.swaprec.json` file that cannot be
+  opened. A damaged file there that opens and does not show `H` is not seen. So after copying
+  `--local-out` to a new name in the same directory for a second swap,
   that swap cannot be funded again from the old name while the new name's record is there. A copy in
   another directory or on another host is not seen.
 

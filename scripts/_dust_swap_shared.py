@@ -540,7 +540,7 @@ async def _records_lock(directory: Path) -> Any:
             except OSError as exc:
                 raise NetworkError(
                     f"could not lock {path}: {exc}. Nothing was sent. The swap records need a filesystem with "
-                    "file locks: move the --local-out file and its records to one."
+                    "file locks: move the --local-out file, its records and its .seen.sqlite files to one."
                 ) from exc
             else:
                 if _is_the_file_at(fd, path):
@@ -605,8 +605,8 @@ class _TwoHostRecordSink(JsonFileRecordSink):
             or own.get("pending_btc_funding_tx")
         ):
             raise ValidationError(
-                f"another run of this swap recorded its fund first: {self.found_at} (state {own.get('state')}). "
-                "That record is kept and this run sent nothing. Continue the swap from the record."
+                f"the record of this swap already shows more than an intent to fund: {self.found_at} (state "
+                f"{own.get('state')}). That record is kept and this run sent nothing. Continue the swap from the record."
             )
         return own
 
@@ -617,7 +617,17 @@ class _TwoHostRecordSink(JsonFileRecordSink):
             return False
         landing = record.to_dict()
         self._keep_the_persisted_role(own, landing)
-        return landing == own
+        return bool(landing == own)
+
+    def _refuse_a_directory_that_takes_no_new_file(self) -> None:
+        """What a skipped write would have shown: a new file can be made beside the record. Without it
+        the coordinator goes on to reserve H and fails at the next write, and a retry is refused as reuse."""
+        try:
+            fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".swaprec-", suffix=".tmp")
+            os.close(fd)
+            os.unlink(tmp)
+        except OSError as exc:
+            raise NetworkError(f"could not persist the swap record to {self.path}: {exc}") from exc
 
     async def __call__(self, record: Any) -> None:
         if not self._is_a_fund_intent(record):
@@ -642,12 +652,15 @@ class _TwoHostRecordSink(JsonFileRecordSink):
                 )
             if own is None or not self._is_already_written(record, own):
                 await super().__call__(record)
+            else:
+                self._refuse_a_directory_that_takes_no_new_file()
 
     def recorded_under_another_name(self) -> str | None:
         """Why this hashlock may not be FUNDED from this ``--local-out``: the directory holds a record
         of it under another name, whose role is not the maker's (a one-host dry run keeps both roles'
         files in one directory), a marker saying such a record moved to a file that is missing, or a file
-        at another name's old path that does not load and has this H in hex in it.
+        at another name's old path that does not load and has this H in hex in it, or is a regular file
+        that cannot be opened.
         ``None`` when there is none of these. Any state refuses, a finished one too: funding a second leg
         under a used H is unsafe. A copy in another directory or on another host is not seen. For
         funding only; claim, abort and refund never ask."""
@@ -683,9 +696,16 @@ class _TwoHostRecordSink(JsonFileRecordSink):
                             f"{path} says a record of this swap moved to {moved_to.name}, and there is no file "
                             "there. Nothing was sent. Restore that file: that swap may already be funded."
                         )
-                    data = b""
-                    with contextlib.suppress(OSError):
+                    try:
                         data = path.read_bytes()
+                    except OSError as unopened:
+                        if not os.path.isfile(path):  # a directory, or a link to nothing
+                            continue
+                        return (
+                            f"{path} may be a record of this swap under another --local-out and could not be opened "
+                            f"({unopened}). Nothing was sent. Make it readable and retry: that swap may already be "
+                            "funded."
+                        )
                     if hexed.encode() not in data.lower():
                         continue
                 return (
@@ -722,7 +742,7 @@ class _TwoHostRecordSink(JsonFileRecordSink):
             return (
                 f"{found}. Nothing was sent. Run this swap with --local-out {base.parent / other}, "
                 "the one that file is beside: funding it from two names could lock two counter legs. If "
-                f"{base.parent / other} was renamed to {base.name}, rename this file back."
+                f"{base.parent / other} was renamed to {base}, rename that --local-out file back."
             )
         return None
 

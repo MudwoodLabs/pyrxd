@@ -26,6 +26,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -1493,7 +1494,7 @@ def test_a_lock_that_cannot_be_taken_at_all_refuses(tmp_path: Path, monkeypatch,
             raise OSError(errno.ENOLCK, "no locks available")
 
         monkeypatch.setattr(fcntl, "flock", fails)
-        says = "move the --local-out file and its records"
+        says = "move the --local-out file, its records and its .seen.sqlite files"
     else:
         says = "fix this and retry"
         real_open = os.open
@@ -1788,7 +1789,7 @@ def test_a_bare_write_over_a_record_past_its_intent_is_refused_without_the_lock(
     monkeypatch.setattr(mod, "_RECORDS_LOCK_WAIT_S", 0.1)
     with (
         _someone_else_holds_the_lock(tmp_path),
-        pytest.raises(ValidationError, match="recorded its fund first.*this run sent nothing"),
+        pytest.raises(ValidationError, match="already shows more than an intent to fund.*this run sent nothing"),
     ):
         asyncio.run(sink(again))
     assert sink.path.read_bytes() == before
@@ -1807,7 +1808,7 @@ def test_a_fund_recorded_while_a_second_run_waits_for_the_lock_is_kept(tmp_path:
             await asyncio.sleep(0.2)
             assert not task.done()
             await swap_record_sink(beside, H_C)(funded)
-        with pytest.raises(ValidationError, match="recorded its fund first"):
+        with pytest.raises(ValidationError, match="already shows more than an intent to fund"):
             await asyncio.wait_for(task, 5)
 
     asyncio.run(run())
@@ -1912,7 +1913,7 @@ def test_a_second_fund_run_does_not_overwrite_what_the_first_recorded_and_sent(t
             await sink_b(record)
 
     second._persist = _TheFirstRunGoesFirst()
-    with pytest.raises(ValidationError, match="recorded its fund first"):
+    with pytest.raises(ValidationError, match="already shows more than an intent to fund"):
         asyncio.run(second.taker_funds_btc(terms))
     assert len(btc_a.broadcasts) + len(btc_b.broadcasts) == 1
     assert sink_b.load() == recorded[0]
@@ -1988,7 +1989,7 @@ def test_a_record_that_cannot_be_read_is_judged_again_under_the_lock(tmp_path: P
         return real_load()
 
     monkeypatch.setattr(sink, "load", load)
-    with pytest.raises(ValidationError, match="recorded its fund first"):
+    with pytest.raises(ValidationError, match="already shows more than an intent to fund"):
         asyncio.run(sink(_with_role(_bare(H_C), "taker")))
     assert len(looks) > 1 and _lock_file(tmp_path).exists() and sink.path.read_bytes() == before
 
@@ -2191,7 +2192,10 @@ def test_a_copied_local_out_funds_the_next_swap_and_the_old_name_then_cannot(tmp
     with pytest.raises(SystemExit, match="under another --local-out") as raised:
         mod.prior_fund_record(original, terms=_bare(H_B).terms)
     assert f"--local-out {tmp_path / 'copy.json'}," in str(raised.value.code)
-    assert f"If {tmp_path / 'copy.json'} was renamed to local.json, rename this file back" in str(raised.value.code)
+    assert (
+        f"If {tmp_path / 'copy.json'} was renamed to {tmp_path / 'local.json'}, rename that --local-out file back"
+        in str(raised.value.code)
+    )
 
 
 def _taker_fund_run(script: str, tmp_path: Path, monkeypatch):
@@ -2410,3 +2414,59 @@ def test_with_hard_links_the_note_is_copied_and_nothing_is_warned(
         asyncio.run(sink(_rec(H_A, nonce=56)))
     assert sink.abort_note_path.read_bytes() == b"old note"
     assert not [r for r in caplog.records if r.levelname == "WARNING"], caplog.text
+
+
+def test_a_skipped_intent_write_still_needs_a_directory_that_takes_a_new_file(tmp_path: Path, monkeypatch) -> None:
+    sink = _guard(tmp_path / "local.json", H_A)
+    asyncio.run(sink(_bare(H_A)))
+    before = sink.path.read_bytes()
+    asyncio.run(sink(_bare(H_A)))  # the honest rerun: the probe leaves nothing behind
+    assert not list(tmp_path.glob(".swaprec-*"))
+
+    def read_only(*a, **k):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(tempfile, "mkstemp", read_only)
+    with pytest.raises(NetworkError, match="could not persist"):
+        asyncio.run(sink(_bare(H_A)))
+    assert sink.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "dangling-link"])
+def test_an_old_path_file_of_another_name_that_cannot_be_opened(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """A regular file refuses; a directory or a link to nothing of that name is not a record."""
+    other = _legacy(tmp_path / "other.json")
+    if kind == "file":
+        other.write_text("{}")
+        real_read = Path.read_bytes
+
+        def denied(self):
+            if self == other:
+                raise PermissionError(errno.EACCES, "denied")
+            return real_read(self)
+
+        monkeypatch.setattr(Path, "read_bytes", denied)
+    elif kind == "directory":
+        other.mkdir()
+    else:
+        other.symlink_to(tmp_path / "nothing")
+    refusal = _guard(tmp_path / "local.json", H_A).recorded_under_another_name()
+    if kind == "file":
+        assert refusal is not None and str(other) in refusal and "could not be opened" in refusal
+    else:
+        assert refusal is None
+
+
+def test_without_fcntl_a_fund_intent_refuses_and_writes_nothing(tmp_path: Path, monkeypatch) -> None:
+    sink = _guard(tmp_path / "local.json", H_A)
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    with pytest.raises(NetworkError, match="file locks are not available"):
+        asyncio.run(sink(_bare(H_A)))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_file_named_for_the_hashlock_refuses_whatever_its_contents_name(tmp_path: Path) -> None:
+    named = swap_record_path(tmp_path / "other.json", H_A)
+    asyncio.run(JsonFileRecordSink(named)(_with_role(_bare(H_B), "taker")))
+    refusal = _guard(tmp_path / "local.json", H_A).recorded_under_another_name()
+    assert refusal is not None and str(named) in refusal

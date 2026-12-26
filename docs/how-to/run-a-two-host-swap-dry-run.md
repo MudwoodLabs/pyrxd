@@ -292,8 +292,8 @@ Use a fresh `--local-out` for each swap. For a swap already past `intro` or `env
 copying the `--local-out` file to a new name in the same directory and using only that name:
 `--phase fund` then refuses the old name while the new name's record of that hashlock is there. If
 both names already hold a record of it, the refusal names both files. A copy in another directory or
-on another host is not seen. If a second `--phase fund` of the same swap says another run recorded
-its fund first, it sent nothing: continue from the record.
+on another host is not seen. If a second `--phase fund` of the same swap says the record already
+shows more than an intent to fund, it sent nothing: continue from the record.
 
 Each phase still drives the
 FSM state it always did, so a retry can rewind in memory (a claim retry after the reveal was
