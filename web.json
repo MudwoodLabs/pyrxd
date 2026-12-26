@@ -277,8 +277,15 @@
       "/verify": 1
     },
     "2026-12-25": {
+      "/pyrxd/_modules/pyrxd/spv/proof.html": 1,
+      "/pyrxd/brainstorms/gravity-ref-spike/DEADLINE_RACE_PANEL_2026-05-24.html": 1,
       "/pyrxd/how-to/build-a-cross-chain-swap.html": 1,
       "/pyrxd/how-to/verify-an-spv-proof.html": 1
+    },
+    "2026-12-26": {
+      "/pyrxd/how-to/run-a-two-host-swap-dry-run.html": 1,
+      "/pyrxd/runbooks/watchtower-operations.html": 1,
+      "/pyrxd/solutions/logic-errors/radiant-covenant-amount-pin-must-match-funded-carrier.html": 1
     }
   },
   "visits": {
@@ -559,8 +566,15 @@
       "/verify": 1
     },
     "2026-12-25": {
+      "/pyrxd/_modules/pyrxd/spv/proof.html": 1,
+      "/pyrxd/brainstorms/gravity-ref-spike/DEADLINE_RACE_PANEL_2026-05-24.html": 1,
       "/pyrxd/how-to/build-a-cross-chain-swap.html": 1,
       "/pyrxd/how-to/verify-an-spv-proof.html": 1
+    },
+    "2026-12-26": {
+      "/pyrxd/how-to/run-a-two-host-swap-dry-run.html": 1,
+      "/pyrxd/runbooks/watchtower-operations.html": 1,
+      "/pyrxd/solutions/logic-errors/radiant-covenant-amount-pin-must-match-funded-carrier.html": 1
     }
   }
 }
