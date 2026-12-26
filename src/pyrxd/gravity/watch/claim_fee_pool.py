@@ -2,6 +2,11 @@
 
 A covenant spend has one output, so a fee input is paid to the miner in full. The pool therefore
 takes only inputs whose value was read out of the transaction that created them, within a size band.
+
+An output is **vouched for** when two operators list it confirmed with the same value and that value
+is in the band (with one client, its own listing is enough). Every other confirmed, in-band listing
+is a **claim** of the operator that made it. The vouched outputs and each operator's claims are proven
+as separate queues, so that what fails in one queue takes nothing from another.
 """
 
 from __future__ import annotations
@@ -9,7 +14,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from collections import Counter, deque
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from itertools import zip_longest
 from typing import Any
 
@@ -31,13 +38,14 @@ logger = logging.getLogger(__name__)
 #: signature varies by a few bytes; tests/test_claim_fee_pool.py builds claims and compares.
 RXD_CLAIM_TX_BYTES = 267
 
-#: At most this many outputs have their transaction fetched for one pool.
+#: Each queue stops once this many of its outputs are proven. An output that fails does not count.
 MAX_FETCHED_CANDIDATES = 64
 _FETCH_CONCURRENCY = 8
-#: How long the outputs only one operator lists have to be proven. What is proven by then is kept.
-_FALLBACK_TIMEOUT_S = 10.0
+#: How long the queues have to be proven, all at once. What is proven by then is kept.
+_PROVE_TIMEOUT_S = 10.0
 #: At most this many skipped outputs are named in one message.
 _NAMED_SKIPS = 5
+_COINBASE = "a coinbase output cannot be spent until it is mature, and this tool does not track that"
 
 _COMPRESSED_PUBKEY_BYTES = 33
 _READ_TIMEOUT_S = 15.0
@@ -71,6 +79,11 @@ async def _served(client: Any, txid: str) -> bytes | None:
         return None
 
 
+def _is_coinbase(tx: Transaction) -> bool:
+    spent = [(i.source_txid, i.source_output_index) for i in tx.inputs]
+    return spent == [("00" * 32, 0xFFFFFFFF)]
+
+
 async def _proven_output(clients: Sequence[Any], txid: str, vout: int, spk: bytes) -> tuple[int | None, str]:
     """``(value, "")`` read from the bytes of ``txid``, or ``(None, why not)``.
 
@@ -90,6 +103,8 @@ async def _proven_output(clients: Sequence[Any], txid: str, vout: int, spk: byte
             tx = Transaction.from_hex(raw)
             if tx is None:
                 return None, "the raw transaction does not parse"
+            if _is_coinbase(tx):
+                return None, _COINBASE
             if vout >= len(tx.outputs):
                 return None, "the transaction has no such output"
             if tx.outputs[vout].locking_script.serialize() != spk:
@@ -99,6 +114,174 @@ async def _proven_output(clients: Sequence[Any], txid: str, vout: int, spk: byte
     finally:
         for task in asked:
             task.cancel()
+
+
+_Outpoint = tuple[str, int]
+
+
+@dataclass
+class _Listed:
+    """What the listings say, before anything is fetched."""
+
+    #: The greatest value any operator gives the output.
+    value: dict[_Outpoint, int] = field(default_factory=dict)
+    #: The in-band values each operator lists the output confirmed at.
+    in_band: dict[_Outpoint, dict[int, set[int]]] = field(default_factory=dict)
+    #: The outputs some operator lists at an in-band value, confirmed or not.
+    ever_in_band: set[_Outpoint] = field(default_factory=set)
+
+
+def _read_listings(listings: Sequence[list[Any] | None], low: int, high: int) -> _Listed:
+    listed = _Listed()
+    for operator, records in enumerate(listings):
+        for record in records or ():
+            outpoint = (str(record.tx_hash).lower(), int(record.tx_pos))
+            said = int(record.value)
+            listed.value[outpoint] = max(listed.value.get(outpoint, 0), said)
+            if not low <= said <= high:
+                continue
+            listed.ever_in_band.add(outpoint)
+            if int(record.height) > 0:
+                listed.in_band.setdefault(outpoint, {}).setdefault(operator, set()).add(said)
+    return listed
+
+
+def _vouched_value(by_operator: dict[int, set[int]], quorum: int) -> int | None:
+    """The smallest value that at least *quorum* operators list the output at, if any."""
+    counts = Counter(value for values in by_operator.values() for value in values)
+    return min((value for value, operators in counts.items() if operators >= quorum), default=None)
+
+
+@dataclass
+class _Queue:
+    """Outputs to prove with the bytes of *clients*, smallest listed value first."""
+
+    clients: tuple[Any, ...]
+    waiting: deque[tuple[int, str, int]] = field(default_factory=deque)
+    asking: set[tuple[int, str, int]] = field(default_factory=set)
+    #: ``(value in the bytes, value listed, outpoint)``
+    proven: list[tuple[int, int, _Outpoint]] = field(default_factory=list)
+    failed: list[tuple[_Outpoint, str]] = field(default_factory=list)
+
+
+def _queues(listed: _Listed, clients: tuple[Any, ...]) -> tuple[_Queue, list[_Queue]]:
+    """``(vouched, claims)``: the vouched outputs, and one queue of claims for each operator."""
+    quorum = min(2, len(clients))
+    vouched = _Queue(clients)
+    claims = [_Queue((client,)) for client in clients]
+    for outpoint, by_operator in listed.in_band.items():
+        value = _vouched_value(by_operator, quorum)
+        if value is not None:
+            vouched.waiting.append((value, *outpoint))
+            continue
+        for operator, values in by_operator.items():
+            claims[operator].waiting.append((min(values), *outpoint))
+    for queue in (vouched, *claims):
+        queue.waiting = deque(sorted(queue.waiting))
+    return vouched, claims
+
+
+async def _work(queue: _Queue, spk: bytes, low: int, high: int) -> None:
+    while queue.waiting and len(queue.proven) < MAX_FETCHED_CANDIDATES:
+        item = queue.waiting.popleft()
+        said, txid, vout = item
+        queue.asking.add(item)
+        value, why = await _proven_output(queue.clients, txid, vout, spk)
+        queue.asking.discard(item)
+        if value is None:
+            queue.failed.append(((txid, vout), why))
+        elif value > high:
+            why = f"{value} photons is above max_input_photons={high} and would all be paid as fee"
+            queue.failed.append(((txid, vout), f"{why}; split it into smaller outputs"))
+        elif value < low:
+            queue.failed.append(((txid, vout), f"{value} photons is below min_input_photons={low}"))
+        else:
+            queue.proven.append((value, said, (txid, vout)))
+
+
+async def _prove(queues: Sequence[_Queue], spk: bytes, low: int, high: int) -> None:
+    """Prove every queue at once, for at most :data:`_PROVE_TIMEOUT_S`."""
+    busy = [queue for queue in queues if queue.waiting]
+    if not busy:
+        return
+    # floor-is-deliberate: the queues together admit no more fetches than _FETCH_CONCURRENCY.
+    width = max(1, _FETCH_CONCURRENCY // len(busy))
+    tasks = [asyncio.ensure_future(_work(queue, spk, low, high)) for queue in busy for _ in range(width)]
+    try:
+        done, _ = await asyncio.wait(tasks, timeout=_PROVE_TIMEOUT_S)
+    finally:
+        for task in tasks:
+            task.cancel()
+    for task in done:
+        task.result()
+    for queue in busy:
+        late = f"not proven within {_PROVE_TIMEOUT_S:g} s"
+        queue.failed += [((txid, vout), late) for _, txid, vout in sorted(queue.asking)]
+
+
+def _by_operator(claims: Sequence[_Queue]) -> list[list[tuple[int, str, int]]]:
+    """Each operator's proven claims, an outpoint counted once.
+
+    An outpoint several operators claim goes to one whose listed value is the value in the bytes.
+    """
+    owner: dict[_Outpoint, tuple[bool, int, int]] = {}  # (listed wrongly, operator, value)
+    for operator, queue in enumerate(claims):
+        for value, said, outpoint in queue.proven:
+            claim = (value != said, operator, value)
+            owner[outpoint] = min(owner.get(outpoint, claim), claim)
+    single: list[list[tuple[int, str, int]]] = [[] for _ in claims]
+    for (txid, vout), (_, operator, value) in owner.items():
+        single[operator].append((value, txid, vout))
+    return single
+
+
+def _warn_outside(listed: _Listed, outside: list[_Outpoint], low: int, high: int) -> str | None:
+    """One warning for the outputs that are in no queue; returns its text for the error message."""
+    if not outside:
+        return None
+    never = [o for o in outside if o not in listed.ever_in_band]
+    above = sum(listed.value[o] > high for o in never)
+    below = len(never) - above
+    unconfirmed = len(outside) - len(never)
+    reasons = []
+    if above:
+        reasons.append(
+            f"{above} above max_input_photons={high}, which would all be paid as fee; split it into smaller outputs"
+        )
+    if below:
+        reasons.append(f"{below} below min_input_photons={low}")
+    if unconfirmed:
+        reasons.append(f"{unconfirmed} that no operator lists confirmed at a value in the band")
+    named = ", ".join(f"{txid}:{vout}" for txid, vout in outside[:_NAMED_SKIPS])
+    if len(outside) > _NAMED_SKIPS:
+        named += f" and {len(outside) - _NAMED_SKIPS} more"
+    logger.warning("claim fee pool: not using %s: %s", named, "; ".join(reasons))
+    return f"{named} ({'; '.join(reasons)})"
+
+
+def _warn_failed(queues: Sequence[_Queue], used: set[_Outpoint]) -> list[str]:
+    """Warn about the outputs that failed their proof, and those never asked about."""
+    failed = {outpoint: why for queue in queues for outpoint, why in queue.failed if outpoint not in used}
+    skipped: list[str] = []
+    coinbase = [f"{txid}:{vout}" for (txid, vout), why in failed.items() if why == _COINBASE]
+    if coinbase:
+        text = f"{len(coinbase)} coinbase output(s), {', '.join(coinbase[:_NAMED_SKIPS])}: {_COINBASE}"
+        logger.warning("claim fee pool: not using %s", text)
+        skipped.append(text)
+    others = [(outpoint, why) for outpoint, why in failed.items() if why != _COINBASE]
+    for (txid, vout), why in others[:_NAMED_SKIPS]:
+        logger.warning("claim fee pool: not using %s:%d: %s", txid, vout, why)
+    skipped += [f"{txid}:{vout} ({why})" for (txid, vout), why in others]
+    unasked = {(txid, vout) for queue in queues for _, txid, vout in queue.waiting} - used - set(failed)
+    if unasked:
+        logger.warning(
+            "claim fee pool: %d more listed output(s) were not asked about: a queue stops at %d proven outputs "
+            "or after %g s",
+            len(unasked),
+            MAX_FETCHED_CANDIDATES,
+            _PROVE_TIMEOUT_S,
+        )
+    return skipped
 
 
 def _dispense_order(ranked: list[tuple[int, str, int]], cap: int) -> list[tuple[int, str, int]]:
@@ -124,7 +307,7 @@ def _fallback_order(
 ) -> list[tuple[int, str, int]]:
     """The inputs in the order to hand to :func:`_dispense_order`.
 
-    *agreed* (listed by two or more operators) first, smallest first. The cap they leave is split equally between the operators
+    *agreed* (vouched for) first, smallest first. The cap they leave is split equally between the operators
     that have inputs in *single*; the inputs within an operator's share follow, one from each operator
     in turn, and the inputs beyond a share come last, smallest first.
     """
@@ -167,31 +350,37 @@ async def load_claim_fee_pool(
 ) -> CappedFeeWalletSource:
     """A :class:`~pyrxd.gravity.capped_fee_source.CappedFeeWalletSource` over the fee wallet of ``wif``.
 
-    ``clients`` are ElectrumX-like clients of distinct operators. An output is used only if at least
-    one of them lists it confirmed and its raw transaction shows it pays the wallet's P2PKH script;
-    its value comes from those bytes. With ONE client nothing corroborates that it is unspent.
+    ``clients`` are ElectrumX-like clients of distinct operators. An output is used only if a
+    confirmed, in-band listing names it and its raw transaction shows that it pays the wallet's P2PKH
+    script and is not a coinbase; its value comes from those bytes. With ONE client nothing
+    corroborates that it is unspent. The default minimum is the relay floor of a native RXD claim; an
+    FT or NFT claim is larger.
 
-    Outputs that no listing puts between ``min_input_photons`` and ``max_input_photons``, or that
-    none lists confirmed, are left out before anything is fetched, with one warning for all of them.
-    At most :data:`MAX_FETCHED_CANDIDATES` outputs are fetched: those two or more operators list
-    confirmed first, then one from each operator in turn. The default minimum is the relay floor of a
-    native RXD claim; an FT or NFT claim is larger.
+    An output is vouched for when two operators (the only one, with one client) list it confirmed with
+    the same in-band value. Any other confirmed, in-band listing is that operator's claim, proven with
+    that operator's bytes alone. The vouched outputs and each operator's claims are proven at once,
+    smallest first, for at most :data:`_PROVE_TIMEOUT_S`; each of those queues stops at
+    :data:`MAX_FETCHED_CANDIDATES` proven outputs.
 
-    The outputs two or more operators list are proven first. The others are then proven for at most
-    :data:`_FALLBACK_TIMEOUT_S`, each operator's apart from the rest, and those proven by then are used.
-
-    Outputs that two or more operators list confirmed are dispensed first, smallest first. With two
-    or more clients, outputs that only ONE lists confirmed follow as a fallback, and one WARNING says
-    how many there are. The cap the corroborated inputs leave is split equally between the operators
-    that have a fallback input (an operator that is down has none). Within its share, each operator
+    Vouched outputs are dispensed first, smallest first. Claims follow as a fallback, and one WARNING
+    says how many there are. The cap the vouched inputs leave is split equally between the operators
+    that have a proven claim (an operator that is down has none). Within its share, each operator
     gives one input in turn (client order, smallest first). Inputs beyond a share come after all of
     those, smallest first. An input that would not fit under the cap at its turn is moved to the end.
 
-    One operator can still list outputs that do not exist or are already spent: the raw transaction
-    does not show that an output was mined or is unspent. Each one dispensed costs a refused claim
-    and its value against the cap. An operator whose share is smaller than one of its inputs gets no
-    turn for it before the others, so another operator's inputs can use up the cap first: let the cap
-    hold at least one input per operator. A WARNING says when a share is too small.
+    What remains:
+
+    * One operator can claim outputs that do not exist or are already spent: the raw transaction does
+      not show that an output was mined or is unspent. Each one dispensed costs a refused claim and
+      its value against the cap. An operator whose share is smaller than one of its inputs gets no
+      turn for it before the others, so another operator's inputs can use up the cap first: let the
+      cap hold at least one input per operator. A WARNING says when a share is too small.
+    * Anyone can send the wallet real outputs in the band. They are spendable fee inputs, and small
+      ones sort first: :data:`MAX_FETCHED_CANDIDATES` of them leave larger outputs out of the pool.
+      Where a claim needs more than such an input holds, the claim refuses one input per attempt.
+    * Outputs that fail their proof are passed over only as far as the time limit reaches. A wallet
+      sent more coinbase outputs than can be fetched in that time can leave the pool without a good one.
+    * The length of a listing is not limited here.
 
     Raises:
         NetworkError: when no operator answered the listing.
@@ -221,126 +410,20 @@ async def load_claim_fee_pool(
     answered = sum(records is not None for records in listings)
     if not answered:
         raise NetworkError(f"claim fee pool: none of {len(clients)} operators answered the UTXO listing")
-    confirmed_by: dict[tuple[str, int], list[int]] = {}
-    listed_value: dict[tuple[str, int], int] = {}
-    in_band: dict[tuple[str, int], int] = {}  # the smallest listed value inside the size band
-    for operator, records in enumerate(listings):
-        confirmed: set[tuple[str, int]] = set()
-        for record in records or ():
-            outpoint = (str(record.tx_hash).lower(), int(record.tx_pos))
-            said = int(record.value)
-            listed_value[outpoint] = max(listed_value.get(outpoint, 0), said)
-            if min_input_photons <= said <= max_input_photons:
-                in_band[outpoint] = min(in_band.get(outpoint, said), said)
-            if int(record.height) > 0:
-                confirmed.add(outpoint)
-        for outpoint in confirmed:
-            confirmed_by.setdefault(outpoint, []).append(operator)
-
-    quorum = min(2, len(clients))
-    corroborated: list[tuple[int, str, int]] = []
-    single: list[list[tuple[int, str, int]]] = [[] for _ in clients]  # by the one operator listing it
-    skipped: list[str] = []
-    balance_of = dict(listed_value)
-
-    def skip(txid: str, vout: int, reason: str) -> None:
-        if len(skipped) < _NAMED_SKIPS:
-            logger.warning("claim fee pool: not using %s:%d: %s", txid, vout, reason)
-        skipped.append(f"{txid}:{vout} ({reason})")
-
+    listed = _read_listings(listings, min_input_photons, max_input_photons)
+    vouched, claims = _queues(listed, clients)
+    queues = (vouched, *claims)
     # Sorted out from the listings alone, before anything is fetched.
-    outside: list[tuple[str, int]] = []
-    above = below = unconfirmed = 0
-    agreed: list[tuple[int, str, int]] = []  # (listed value, txid, vout)
-    lone: list[list[tuple[int, str, int]]] = [[] for _ in clients]
-    for outpoint in sorted(listed_value):
-        txid, vout = outpoint
-        listers = confirmed_by.get(outpoint, [])
-        if outpoint not in in_band:
-            outside.append(outpoint)
-            if listed_value[outpoint] > max_input_photons:
-                above += 1
-            else:
-                below += 1
-        elif not listers:
-            outside.append(outpoint)
-            unconfirmed += 1
-        elif len(listers) >= quorum:
-            agreed.append((in_band[outpoint], txid, vout))
-        else:
-            lone[listers[0]].append((in_band[outpoint], txid, vout))
+    outside = sorted(set(listed.value) - set(listed.in_band))
+    outside_text = _warn_outside(listed, outside, min_input_photons, max_input_photons)
+    await _prove(queues, spk, min_input_photons, max_input_photons)
 
-    turns = zip_longest(*(sorted(own) for own in lone))
-    candidates = sorted(agreed) + [item for turn in turns for item in turn if item is not None]
-    unfetched = candidates[MAX_FETCHED_CANDIDATES:]
-    candidates = candidates[:MAX_FETCHED_CANDIDATES]
-    if outside:
-        reasons = []
-        if above:
-            reasons.append(
-                f"{above} above max_input_photons={max_input_photons}, which would all be paid as fee; "
-                "split it into smaller outputs"
-            )
-        if below:
-            reasons.append(f"{below} below min_input_photons={min_input_photons}")
-        if unconfirmed:
-            reasons.append(f"{unconfirmed} that no operator lists it confirmed")
-        named = ", ".join(f"{txid}:{vout}" for txid, vout in outside[:_NAMED_SKIPS])
-        if len(outside) > _NAMED_SKIPS:
-            named += f" and {len(outside) - _NAMED_SKIPS} more"
-        logger.warning("claim fee pool: not using %s: %s", named, "; ".join(reasons))
-        skipped.append(f"{named} ({'; '.join(reasons)})")
-    if unfetched:
-        logger.warning(
-            "claim fee pool: %d more output(s) listed than the %d that are fetched; the rest are left out",
-            len(unfetched),
-            MAX_FETCHED_CANDIDATES,
-        )
-
-    async def prove(gate: asyncio.Semaphore, txid: str, vout: int) -> tuple[int | None, str]:
-        async with gate:
-            return await _proven_output(clients, txid, vout, spk)
-
-    first = [c for c in candidates if len(confirmed_by[c[1:]]) >= quorum]
-    later = [c for c in candidates if len(confirmed_by[c[1:]]) < quorum]
-    gate = asyncio.Semaphore(_FETCH_CONCURRENCY)
-    proofs = await asyncio.gather(*(prove(gate, txid, vout) for _, txid, vout in first))
-    if later:
-        # A gate for each operator, so one that never serves its outputs holds up no other's.
-        listed_by = {confirmed_by[c[1:]][0] for c in later}
-        # floor-is-deliberate: the gates together admit no more fetches than _FETCH_CONCURRENCY.
-        width = max(1, _FETCH_CONCURRENCY // len(listed_by))
-        gates = {operator: asyncio.Semaphore(width) for operator in listed_by}
-        tasks = [
-            asyncio.ensure_future(prove(gates[confirmed_by[(txid, vout)][0]], txid, vout)) for _, txid, vout in later
-        ]
-        try:
-            done, _ = await asyncio.wait(tasks, timeout=_FALLBACK_TIMEOUT_S)
-        finally:
-            for task in tasks:
-                task.cancel()
-        unproven = (None, f"not proven within {_FALLBACK_TIMEOUT_S:g} s")
-        proofs += [task.result() if task in done else unproven for task in tasks]
-    candidates = first + later
-    for (_, txid, vout), (value, why) in zip(candidates, proofs, strict=True):
-        listers = confirmed_by[(txid, vout)]
-        if value is None:
-            skip(txid, vout, why)
-            continue
-        balance_of[(txid, vout)] = value
-        if value > max_input_photons:
-            skip(
-                txid,
-                vout,
-                f"{value} photons is above max_input_photons={max_input_photons} and would all be paid as "
-                "fee; split it into smaller outputs",
-            )
-        elif value < min_input_photons:
-            skip(txid, vout, f"{value} photons is below min_input_photons={min_input_photons}")
-        elif len(listers) >= quorum:
-            corroborated.append((value, txid, vout))
-        else:
-            single[listers[0]].append((value, txid, vout))
+    corroborated = sorted((value, *outpoint) for value, _, outpoint in vouched.proven)[:MAX_FETCHED_CANDIDATES]
+    single = _by_operator(claims)
+    proven = {outpoint: value for queue in queues for value, _, outpoint in queue.proven}
+    skipped = [outside_text] if outside_text else []
+    skipped += _warn_failed(queues, set(proven))
+    balance_of = {**listed.value, **proven}
 
     balance = sum(balance_of.values())
     if balance > total_cap_photons:
@@ -354,13 +437,14 @@ async def load_claim_fee_pool(
     usable = _fallback_order(corroborated, single, total_cap_photons)
     if fallback:
         logger.warning(
-            "claim fee pool: %d input(s) are listed confirmed by only one operator; they are dispensed as a fallback",
+            "claim fee pool: %d input(s) are listed confirmed, at that value, by only one operator; "
+            "they are dispensed as a fallback",
             fallback,
         )
     if not usable:
         raise ValidationError(
             f"no usable claim fee input: {answered} of {len(clients)} operators answered, "
-            f"{len(listed_value)} output(s) listed, none usable"
+            f"{len(listed.value)} output(s) listed, none usable"
             + (f": {'; '.join(skipped[:_NAMED_SKIPS])}" if skipped else "")
             + f". Send confirmed outputs of {min_input_photons} to {max_input_photons} photons to the fee wallet."
         )

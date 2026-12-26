@@ -681,9 +681,9 @@ class ClaimExecutor:
         try:
             txid = await leg.claim_asset(record, bytes(p))
         except asyncio.CancelledError as exc:
-            # The tick was cancelled while the second opinions were asked, after the broadcast client
-            # answered with another txid, took the claim or (corroborate_acceptance) gave no usable
-            # reply (RadiantChainIO.broadcast chains the mismatch, or _Uncorroborated, as the cause):
+            # The tick was cancelled during the broadcast client's send (corroborate_acceptance), or while
+            # the second opinions were asked after it answered with another txid, took the claim or gave
+            # no usable reply (RadiantChainIO.broadcast chains the mismatch, or _Uncorroborated, as the cause):
             # the bytes may have gone out, so they are held, not lost (Mythos pass on #986, F3.1).
             if isinstance(exc.__cause__, (RadiantEchoMismatch, _Uncorroborated)):
                 self._held[outpoint] = (exc.__cause__.raw, self._resend_ticks)

@@ -503,6 +503,11 @@ class RadiantChainIO:
             if reply != local:  # a custom client that does not check its own echo
                 raise BroadcastEchoMismatch(local, reply)
             word = "accepted"
+        except asyncio.CancelledError as cancelled:
+            if not self._corroborate_acceptance:
+                raise
+            # ``client`` may have had the bytes: a caller can hold them, as for a cancel in the rounds below.
+            raise cancelled from _Uncorroborated(bytes(raw_tx))
         except BroadcastEchoMismatch as exc:
             # Raised as a mismatch, not a NetworkError (#789): the bytes went out and may have
             # relayed, so the caller must not read this as "the server could not be reached".

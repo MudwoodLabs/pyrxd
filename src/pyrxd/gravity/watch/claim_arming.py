@@ -21,7 +21,7 @@ from typing import Any
 from pyrxd.constants import GENESIS_BLOCK_HASHES, genesis_hash_for
 from pyrxd.gravity.swap_coordinator import _UNVERIFIABLE_COVENANT_PIN, MarginPolicy
 from pyrxd.gravity.swap_state import RecordRole, SwapRecord, is_terminal
-from pyrxd.gravity.watch.adapters import LEGACY_MARKER_SUFFIX
+from pyrxd.gravity.watch.adapters import LEGACY_CHECKS_PER_TICK, LEGACY_MARKER_SUFFIX, is_legacy_candidate
 from pyrxd.gravity.watch.claim_client import ClaimRxdClient
 from pyrxd.gravity.watch.claim_executor import ClaimExecutor, sidecar_leg_resolver
 from pyrxd.gravity.watch.claim_fee_pool import load_claim_fee_pool
@@ -34,6 +34,7 @@ __all__ = [
     "ARM_TIMEOUT_S",
     "CLAIM_CLIENT_TIMEOUT_S",
     "CLAIM_TICK_WORST_CASE_S",
+    "ENDED_RECORD_WORST_CASE_S",
     "ArmedClaimExecutor",
     "ChainProvenClient",
     "TickBudgetWarning",
@@ -56,6 +57,8 @@ _PROOF_TIMEOUT_S = 10.0
 #: swaps all due it measures that much per swap. It does not cover two servers hanging at once, or an
 #: arming attempt made inside the same tick.
 CLAIM_TICK_WORST_CASE_S = 10 * CLAIM_CLIENT_TIMEOUT_S
+#: What one ended record adds to that tick: two waits, measured with one Esplora hanging. A tick reads at most :data:`~pyrxd.gravity.watch.adapters.LEGACY_CHECKS_PER_TICK` of them.
+ENDED_RECORD_WORST_CASE_S = 2 * CLAIM_CLIENT_TIMEOUT_S
 
 
 class WrongChainError(ValidationError):
@@ -268,47 +271,57 @@ class ArmedClaimExecutor:
 _SIDECARS = (".refund.json", ".claim.json", LEGACY_MARKER_SUFFIX)
 
 
-def _active_swaps(records_dir: str | Path) -> int:
-    """The readable record files in *records_dir* whose swap is not in a terminal state."""
-    active = 0
+def _tick_reads(records_dir: str | Path) -> tuple[int, int]:
+    """``(active swaps, ended records a tick reads)`` among the readable record files.
+
+    An ended record is read while it is a legacy candidate with no marker beside it, at most
+    :data:`~pyrxd.gravity.watch.adapters.LEGACY_CHECKS_PER_TICK` of them in one tick.
+    """
+    active = ended = 0
     for path in Path(records_dir).glob("*.json"):
         if path.name.endswith(_SIDECARS):
             continue
         try:
             record = SwapRecord.from_dict(json.loads(path.read_text()))
-            active += not is_terminal(record.state)
+            if not is_terminal(record.state):
+                active += 1
+            elif is_legacy_candidate(record) and not path.with_name(path.stem + LEGACY_MARKER_SUFFIX).exists():
+                ended += 1
         except Exception:
             logger.debug("tick budget: a record was not counted", exc_info=True)
-    return active
+    return active, min(ended, LEGACY_CHECKS_PER_TICK)
 
 
 class TickBudgetWarning:
-    """Warns when the tick budget is below :data:`CLAIM_TICK_WORST_CASE_S` for each active swap
-    (at least one), once for each change of that number."""
+    """Warns when the tick budget is below :data:`CLAIM_TICK_WORST_CASE_S` for each active swap (at
+    least one) plus :data:`ENDED_RECORD_WORST_CASE_S` for each ended record a tick reads, once for
+    each change of those numbers."""
 
     def __init__(self, records_dir: str | Path, budget_s: float) -> None:
         self._records_dir = records_dir
         self._budget_s = budget_s
-        self._counted: int | None = None
+        self._counted: tuple[int, int] | None = None
 
     def check(self) -> None:
-        """Count the active swaps again. Never raises."""
+        """Count the records again. Never raises."""
         try:
-            swaps = max(1, _active_swaps(self._records_dir))
+            active, ended = _tick_reads(self._records_dir)
         except Exception:
             logger.exception("tick budget: could not list the records")
             return
-        if swaps == self._counted:
+        swaps = max(1, active)
+        if (swaps, ended) == self._counted:
             return
-        self._counted = swaps
-        needed = swaps * CLAIM_TICK_WORST_CASE_S
+        self._counted = (swaps, ended)
+        needed = swaps * CLAIM_TICK_WORST_CASE_S + ended * ENDED_RECORD_WORST_CASE_S
         if self._budget_s < needed:
             logger.warning(
                 "tick budget %.0f s is below the %.0f s an armed claim tick can take with %d active swap(s) "
-                "all due and one server hanging; raise --tick-timeout-s",
+                "all due, %d ended record(s) still read and one server hanging; raise --tick-timeout-s",
                 self._budget_s,
                 needed,
                 swaps,
+                ended,
             )
 
 

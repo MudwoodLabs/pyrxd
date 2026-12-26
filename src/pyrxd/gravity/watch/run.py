@@ -611,6 +611,11 @@ def _esplora_urls(args: argparse.Namespace) -> list[str]:
     return list(dict.fromkeys(esploras))
 
 
+def _is_remote_plaintext(url: str, scheme: str) -> bool:
+    url = url.strip()
+    return url.lower().startswith(scheme) and not _is_loopback_url(url)
+
+
 def _check_claim_args(args: argparse.Namespace, policy: MarginPolicy) -> str | None:
     """Refuse a bad autonomous-claim configuration before any network I/O; return the fee wallet WIF
     (``None`` when the claim is not armed).
@@ -671,8 +676,10 @@ def _check_claim_args(args: argparse.Namespace, policy: MarginPolicy) -> str | N
             raise ValidationError(f"{on} needs Esplora servers of two operators: add an --esplora-url of another one")
         # --allow-insecure does not lift this: whoever sits on the path of a plaintext connection can
         # answer as that operator.
-        if any(u.strip().startswith("ws://") and not _is_loopback_url(u.strip()) for u in urls):
+        if any(_is_remote_plaintext(u, "ws://") for u in urls):
             raise ValidationError(f"{on} refuses a ws:// server that is not on this machine: use wss://")
+        if any(_is_remote_plaintext(u, "http://") for u in _esplora_urls(args)):
+            raise ValidationError(f"{on} refuses an http:// Esplora that is not on this machine: use https://")
     wif = read_secret_file(args.claim_fee_wif_file, label="--claim-fee-wif-file").strip()
     try:
         PrivateKey(wif)

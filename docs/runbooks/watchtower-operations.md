@@ -237,7 +237,8 @@ included. A token swap's `<swap_id>.claim.json` can be written, and
 On mainnet the tower also requires `--network bc`, `--measured` with a reorg cost, `--quorum` and
 `--rxd-quorum` of 2 or more, ElectrumX servers of two operators (the node reached over ssh
 cannot broadcast and does not count), Esplora servers of two operators, and no `ws://` ElectrumX URL
-except one on this machine (`localhost`, `127.0.0.0/8` or `::1`), even with `--allow-insecure`.
+or `http://` Esplora URL except one on this machine (`localhost`, `127.0.0.0/8` or `::1`), even with
+`--allow-insecure`.
 Testnet has the same rules except `--network bc`.
 `--accept-single-source` and `--auto-refund-on-single-source` relax none of them.
 
@@ -248,12 +249,16 @@ a claim is due; the claim page carries the reason. Once armed it stays armed for
 process: the fee pool is read once, so **refilling the wallet needs a restart**, and so does raising
 the cap. An exhausted pool's page says so.
 Outputs that confirm after arming are ignored until then, so fund the wallet in **one transaction**
-with several outputs. After a claim is mined the record still reads as open, so the tower keeps paging
-that the covenant is spent until you ACK the page or update the record.
+with several outputs. Outputs of a coinbase transaction are skipped with a warning: they cannot be
+spent until mature, and the tower does not track that, so do not mine straight to the fee wallet.
+After a claim is mined the record still reads as open, so the tower keeps paging that the covenant is
+spent. An ACK holds that page for at most the safety window (`--safety-window-blocks` times
+`--rxd-block-interval-fast-s`; 216 s for 6 blocks of 36 s), then it pages again, until you update the
+record.
 
-**Fee inputs only one server lists.** Outputs two or more operators list are used first. The cap they
-leave is split equally between the operators that list an output no other does (an operator that is
-down lists none). What is beyond an operator's share is used after everyone's share. An operator's
+**Fee inputs only one server vouches for.** Outputs that two or more operators list confirmed with the
+same value are used first. The cap they leave is split equally between the operators that list an
+output no other confirms at that value (an operator that is down lists none). What is beyond an operator's share is used after everyone's share. An operator's
 share smaller than one real output can still block: the others' outputs can use up the cap first. So
 **let the cap hold at least one input per operator** (two operators and 5,000,000-photon outputs: a
 cap of at least 10,000,000, more when corroborated outputs take part of it). The tower warns when it
@@ -271,6 +276,8 @@ arms if a share is too small.
   instead of claiming.
 - One that lists spent or invented fee outputs can use up fee inputs and part of the cap: up to its
   share first, and more only after the other operators' shares have had their turn.
+- Anyone can send the fee wallet real outputs. Small ones are used first, and 64 of them leave larger
+  outputs out of the pool; if a claim then needs a larger fee, it refuses one input per attempt.
 - One lying Esplora of three neither causes nor stops a claim.
 
 **Tick budget.** An armed tower gives each ElectrumX and Esplora request 10 s. Swaps are read one
@@ -283,10 +290,12 @@ no claim and no page. Measured with fakes, one server hanging on every call:
 | 2 | 200 s | 120 s |
 | 3 | 300 s | 140 s |
 
-The figures are for the first Esplora hanging, the slowest case measured. **Set `--tick-timeout-s` above 100 s for each
-active swap**; the default, 4 x `--poll-interval-s` = 120 s, covers one. The tower counts the record
-files whose swap is not finished, at start and at each tick, and warns when the budget is below that
-figure. Two servers hanging at once, or arming inside a tick, can exceed it.
+The figures are for the first Esplora hanging, the slowest case measured. A tick also reads ended
+records that still wait for their one-time check (swaps an older pyrxd ended), at most 5 a tick; each
+added 20 s (one active swap and 5 of them: 200 s). **Set `--tick-timeout-s` above 100 s for each
+active swap plus 20 s for each such record, counting at most 5**; the default,
+4 x `--poll-interval-s` = 120 s, covers one swap with no such record. The tower counts both, at start and
+at each tick, and warns when the budget is below that figure. Two servers hanging at once, or arming inside a tick, can exceed it.
 
 **With `--refund-spk` as well.** The two act on different swaps and different decisions: the refund
 sends your pre-signed BTC refund, the claim sends the Radiant covenant claim. Each keeps its own

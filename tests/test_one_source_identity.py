@@ -1041,7 +1041,48 @@ async def _plant_walker(a: str, b: str, _mp, operators=None) -> int:
     return 1
 
 
+async def _plant_fee_pool_vouching(a: str, b: str, mp) -> int:
+    """Two servers list one fee output: how many operators the REAL pool loader counts behind it."""
+    from pyrxd.gravity.watch import claim_fee_pool
+    from pyrxd.keys import PrivateKey
+    from pyrxd.network.electrumx import UtxoRecord
+
+    class _Lister:
+        def __init__(self, url: str) -> None:
+            self.source_key = source_key(url)
+
+        async def get_utxos(self, _script_hash):
+            return [UtxoRecord(tx_hash="ab" * 32, tx_pos=0, value=5_000_000, height=1)]
+
+        async def get_transaction(self, _txid):
+            raise NetworkError("not served")
+
+    counted: list[int] = []
+    real = claim_fee_pool._vouched_value
+
+    def spy(by_operator, quorum):
+        counted.append(len(by_operator))
+        return real(by_operator, quorum)
+
+    mp.setattr(claim_fee_pool, "_vouched_value", spy)
+    try:
+        await claim_fee_pool.load_claim_fee_pool(
+            wif=PrivateKey(os.urandom(32)).wif(),
+            clients=[_Lister(a), _Lister(b)],
+            total_cap_photons=10_000_000,
+            max_input_photons=10_000_000,
+        )
+    except ValidationError as exc:
+        if "same source" in str(exc):
+            return 1
+        if "no usable claim fee input" not in str(exc):
+            raise
+    (count,) = counted
+    return count
+
+
 PLANTERS: dict[str, Callable] = {
+    "pyrxd.gravity.watch.claim_fee_pool:_vouched_value": _plant_fee_pool_vouching,
     "pyrxd.gravity.radiant_leg:RadiantChainIO.__init__": _plant_chain_io,
     "pyrxd.gravity.radiant_leg:RadiantChainIO.with_second_opinion": _plant_with_second_opinion,
     "pyrxd.gravity.watch.claim_executor:make_radiant_claim_leg": _plant_claim_leg,

@@ -155,7 +155,8 @@ async def test_an_output_only_one_operator_lists_comes_last(at: int, caplog: pyt
     assert [i.txid for i in _drain(await _load(ops, key))] == [real, false]
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert warnings == [
-        "claim fee pool: 1 input(s) are listed confirmed by only one operator; they are dispensed as a fallback"
+        "claim fee pool: 1 input(s) are listed confirmed, at that value, by only one operator; "
+        "they are dispensed as a fallback"
     ]
 
 

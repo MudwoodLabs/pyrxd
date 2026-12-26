@@ -26,6 +26,7 @@ from pyrxd.gravity.htlc_covenant import (
     build_htlc_covenant_nft,
     build_htlc_covenant_rxd,
 )
+from pyrxd.gravity.radiant_leg import RadiantChainIO
 from pyrxd.gravity.swap_coordinator import MarginPolicy
 from pyrxd.gravity.swap_state import NegotiatedTerms, RecordRole, SwapRecord, SwapState
 from pyrxd.gravity.watch import CallbackAlertChannel, Decision, ExecOutcome, Intent, adapters, claim_arming
@@ -1008,9 +1009,8 @@ def test_a_flood_of_listed_outputs_is_bounded(caplog, at) -> None:
     liar.listing += out_of_band + [_listed(_FEE_INPUT) for _ in range(2000)]
     pool = _warp(_load_pool(wif, ops))
     assert pool.next_fee_input().txid == txid
-    fetched = {t_ for op in ops for t_ in op.fetched}
-    assert len(fetched) == MAX_FETCHED_CANDIDATES and txid in fetched
-    assert not fetched & {u.tx_hash for u in out_of_band}
+    assert all(set(op.fetched) == {txid} for op in ops if op is not liar)
+    assert not set(liar.fetched) & {u.tx_hash for u in out_of_band}
     assert max(op.most_busy for op in ops) <= 8
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert sum("above max_input_photons" in m for m in warnings) == 1
@@ -1330,3 +1330,260 @@ def test_the_tick_budget_warning_follows_the_number_of_active_swaps(world, monke
     assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
     (said,) = _budget_warnings(caplog)
     assert "200 s" in said and "2 active swap(s)" in said, said
+
+
+# --------------------------------------------------------------------------- outputs that fail their proof
+
+
+_DUST_LISTED_AS = 2_670_000
+
+
+@pytest.mark.parametrize("operators", [2, 3])
+@_AT
+def test_a_liar_listing_the_wallets_dust_as_usable_does_not_stop_the_claim(
+    tmp_path, monkeypatch, at, operators
+) -> None:
+    world = _World(tmp_path, monkeypatch, operators=operators)
+    world.swap()
+    world.fund_fee_wallet()
+    for _ in range(MAX_FETCHED_CANDIDATES + 6):
+        world.fund_fee_wallet(1_000)
+    liar = world.rxd.ops[at]
+    liar.fee_view = [
+        replace(u, value=_DUST_LISTED_AS) if u.value == 1_000 else u for u in world.rxd.utxos[world.rxd.fee_script_hash]
+    ]
+    _ticks(monkeypatch, 1)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    world.assert_one_claim()
+
+
+def _coinbase(world: _World, values: list[int]) -> None:
+    """One coinbase transaction paying the fee wallet *values*, listed confirmed by every server."""
+    tx = Transaction(
+        tx_inputs=[
+            TransactionInput(
+                source_txid="00" * 32, source_output_index=0xFFFFFFFF, unlocking_script=Script(b"\x01\x01")
+            )
+        ],
+        tx_outputs=[TransactionOutput(Script(world.fee_spk), value) for value in values],
+    )
+    raw = tx.serialize()
+    txid = hash256(raw)[::-1].hex()
+    world.rxd.raws[txid] = raw
+    world.rxd.confs[txid] = 3
+    world.rxd.utxos.setdefault(world.rxd.fee_script_hash, []).extend(
+        UtxoRecord(tx_hash=txid, tx_pos=n, value=value, height=_TIP - 2) for n, value in enumerate(values)
+    )
+
+
+@pytest.mark.parametrize("count", [6, MAX_FETCHED_CANDIDATES + 16], ids=["fill-the-cap", "fill-the-fetch-limit"])
+def test_coinbase_outputs_are_not_used(world, monkeypatch, caplog, count) -> None:
+    world.swap()
+    world.fund_fee_wallet()
+    _coinbase(world, [_DUST_LISTED_AS] * count)
+    _ticks(monkeypatch, 1)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    world.assert_one_claim()
+    said = [r.getMessage() for r in caplog.records if "coinbase" in r.getMessage()]
+    assert said and "mature" in said[0], said
+
+
+@_AT
+def test_a_liars_decoys_are_asked_only_of_the_liar(at) -> None:
+    wif, _spk, ops, txid = _fee_wallet()
+    liar = ops[at]
+    decoys = [_listed(_FEE_INPUT) for _ in range(MAX_FETCHED_CANDIDATES + 6)]
+    liar.listing += decoys
+    pool = _warp(_load_pool(wif, ops))
+    assert pool.next_fee_input().txid == txid
+    for op in ops:
+        if op is not liar:
+            assert set(op.fetched) == {txid}
+
+
+def test_real_floor_outputs_fill_the_pool_and_still_claim(world, monkeypatch) -> None:
+    """Anyone can send the fee wallet real outputs. They sort first and are spendable fee inputs."""
+    world.swap()
+    world.fund_fee_wallet()
+    for _ in range(MAX_FETCHED_CANDIDATES + 6):
+        world.fund_fee_wallet(_DUST_LISTED_AS)
+    _ticks(monkeypatch, 1)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    world.assert_one_claim()
+
+
+# --------------------------------------------------------------------------- a tick cancelled in the first broadcast
+
+
+def test_ticks_cancelled_in_the_first_broadcast_use_one_fee_input(world, monkeypatch) -> None:
+    world.swap()
+    world.fund_fee_wallet()
+    world.rxd.ops[0].lies.add("hang-broadcast")
+
+    def before(n: int) -> None:
+        if n == 5:
+            world.rxd.ops[0].lies.clear()
+
+    _ticks(monkeypatch, 6, before)
+    assert _warp(w._amain(world.argv("--tick-timeout-s", "5", drop=("--once",)))) == 0
+    world.assert_one_claim()
+
+
+# --------------------------------------------------------------------------- plaintext Esploras
+
+
+@pytest.mark.parametrize("network", ["mainnet", "testnet"])
+@pytest.mark.parametrize("url", ["http://esplora.one.example", "HTTP://192.0.2.5:3000", "Http://0.0.0.0:1"])
+async def test_a_remote_http_esplora_is_refused_on_a_value_bearing_network(world, network, url) -> None:
+    for op in world.rxd.ops:
+        op.genesis = GENESIS_BLOCK_HASHES[network]
+    argv = world.argv("--rxd-network", network, "--allow-insecure", "--esplora-url", url)
+    with pytest.raises(ValidationError, match="http://"):
+        await w._amain(argv)
+    assert not world.rxd.opened
+
+
+@pytest.mark.parametrize("url", ["WS://electrum.alpha.example:50010", "Ws://192.0.2.5:50010"])
+async def test_a_remote_ws_server_is_refused_whatever_the_case_of_its_scheme(world, url) -> None:
+    world.rxd.ops[0].url = url
+    with pytest.raises(ValidationError, match="ws://"):
+        await w._amain(world.argv("--allow-insecure"))
+    assert not world.rxd.opened
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:3000", "http://localhost:3000", "http://[::1]:3000"])
+async def test_a_loopback_http_esplora_is_allowed(world, url) -> None:
+    args = w._parse_args(world.argv("--esplora-url", url))
+    assert w._check_claim_args(args, w._policy_from_args(args)) is not None
+
+
+# --------------------------------------------------------------------------- the budget check at startup
+
+
+async def test_the_tick_budget_is_checked_before_the_first_tick(world, monkeypatch, caplog) -> None:
+    async def no_ticks(_reconciler: Any, **_kw: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(w, "run_loop", no_ticks)
+    world.swap()
+    await w._amain(world.argv("--tick-timeout-s", "99"))
+    assert _budget_warnings(caplog)
+
+
+# --------------------------------------------------------------------------- ended records the tick also reads
+
+
+def _legacy(world: _World, swap_id: str) -> None:
+    """An ended record from before dispositions were recorded: the tower reads it until it is checked."""
+    record = world.swap(swap_id, claimed=False, state=SwapState.ABORTED, sidecar=False)
+    assert adapters.is_legacy_candidate(record)
+
+
+@pytest.mark.parametrize(("legacy", "due"), [(0, 1), (1, 1), (5, 1), (8, 1), (5, 2)])
+@pytest.mark.parametrize("which", [0, 2], ids=["first", "last"])
+def test_the_budget_rule_covers_ended_records_the_tick_reads(three, monkeypatch, caplog, legacy, due, which) -> None:
+    for n in range(due):
+        three.swap(f"swap-{n}")
+        three.fund_fee_wallet()
+    for n in range(legacy):
+        _legacy(three, f"old-{n}")
+    three.hanging_esplora = which
+
+    async def hang(*_a: Any, **_kw: Any) -> Any:
+        await asyncio.sleep(claim_arming.CLAIM_CLIENT_TIMEOUT_S)
+        raise NetworkError("timed out")
+
+    for source in three.esplora_sources[which]:
+        for name in ("outpoint_spender", "confirmations", "tx_block"):
+            setattr(source, name, hang)
+    seconds = _ticks(monkeypatch, 1)
+    assert _warp(w._amain(three.argv("--tick-timeout-s", "99", drop=("--once",)))) == 0
+    (said,) = _budget_warnings(caplog)
+    needed = float(said.split(" is below the ")[1].split(" s ")[0])
+    seconds.clear()
+    three.pages.clear()
+    assert _warp(w._amain(three.argv("--tick-timeout-s", str(needed + 1), drop=("--once",)))) == 0
+    assert len(seconds) == 1 and seconds[0] < needed + 1, (seconds, needed)
+    print(f"claim tick, hanging Esplora ({which}), {due} due, {legacy} ended: {seconds[0]:.0f} s of {needed:.0f}")
+
+
+@_AT
+def test_a_liar_giving_real_outputs_other_values_does_not_move_them_to_its_share(at) -> None:
+    wif, spk, ops, _first = _fee_wallet()
+    two = ops[:2]
+    liar = two[at]
+    honest = two[-1 - at]
+    for op in two:
+        op.listing = []
+    real = set()
+    for _ in range(2):
+        txid, raw = _funding(spk, _FEE_INPUT)
+        real.add(txid)
+        for op in two:
+            op.txs[txid] = raw
+        honest.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_FEE_INPUT, height=5))
+        liar.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_DUST_LISTED_AS, height=5))
+    for _ in range(8):
+        txid, raw = _funding(spk, _DUST_LISTED_AS)
+        liar.txs[txid] = raw
+        liar.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_DUST_LISTED_AS, height=5))
+    pool = _warp(load_claim_fee_pool(wif=wif, clients=two, total_cap_photons=20_000_000, max_input_photons=50_000_000))
+    first_four = [pool.next_fee_input().txid for _ in range(4)]
+    assert real <= set(first_four), first_four
+
+
+def test_floor_outputs_past_the_fetch_limit_leave_larger_ones_out() -> None:
+    """What the docstring says remains."""
+    wif, spk, ops, _large = _fee_wallet()
+    for _ in range(MAX_FETCHED_CANDIDATES):
+        txid, raw = _funding(spk, _DUST_LISTED_AS)
+        for op in ops:
+            op.txs[txid] = raw
+            op.listing.append(UtxoRecord(tx_hash=txid, tx_pos=0, value=_DUST_LISTED_AS, height=5))
+    pool = _warp(_load_pool(wif, ops))
+    assert pool.funded_photons == MAX_FETCHED_CANDIDATES * _DUST_LISTED_AS
+    assert pool.remaining_inputs == MAX_FETCHED_CANDIDATES
+
+
+@pytest.mark.parametrize("corroborate", [False, True])
+async def test_a_cancel_in_the_first_send_carries_the_bytes_only_with_corroboration(world, corroborate) -> None:
+    op = world.rxd.ops[0]
+    op.lies.add("hang-broadcast")
+    client = world.rxd.client([op.url])
+    other = (world.rxd.client([world.rxd.ops[1].url]),) if corroborate else ()
+    chain_io = RadiantChainIO(client, second_opinion=other, corroborate_acceptance=corroborate)
+    send = asyncio.ensure_future(chain_io.broadcast(b"claim"))
+    await asyncio.sleep(0)
+    send.cancel()
+    with pytest.raises(asyncio.CancelledError) as info:
+        await send
+    seen, error = [], info.value
+    while error is not None:
+        seen.append(getattr(error, "raw", None))
+        error = error.__cause__
+    assert (b"claim" in seen) is corroborate, seen
+
+
+@_AT
+def test_one_server_cannot_get_an_output_vouched_for(at) -> None:
+    """Real dust the honest servers list below the band and the liar lists inside it."""
+    wif, spk, ops, txid = _fee_wallet()
+    liar = ops[at]
+    txid_dust, raw = _funding(spk, 1_000)
+    for op in ops:
+        op.txs[txid_dust] = raw
+        said = _DUST_LISTED_AS if op is liar else 1_000
+        op.listing.append(UtxoRecord(tx_hash=txid_dust, tx_pos=0, value=said, height=5))
+    pool = _warp(_load_pool(wif, ops))
+    assert pool.next_fee_input().txid == txid
+    assert pool.remaining_inputs == 0
+    assert all(set(op.fetched) == {txid} for op in ops if op is not liar)
+
+
+def test_two_operators_giving_different_values_do_not_vouch(caplog) -> None:
+    wif, _spk, ops, txid = _fee_wallet()
+    two = ops[:2]
+    two[1].listing = [UtxoRecord(tx_hash=txid, tx_pos=0, value=_DUST_LISTED_AS, height=5)]
+    pool = _warp(load_claim_fee_pool(wif=wif, clients=two, total_cap_photons=20_000_000, max_input_photons=50_000_000))
+    assert pool.next_fee_input().value == _FEE_INPUT
+    assert any("by only one operator" in r.getMessage() for r in caplog.records)
