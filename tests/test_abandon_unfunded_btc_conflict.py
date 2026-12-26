@@ -684,3 +684,88 @@ async def test_a_quorum_outside_the_sources_is_refused(quorum):
     _t, htlc, funding, chain, _kp, _u = _world()
     with pytest.raises(ValidationError, match="quorum must be an int in 1..3"):
         await _read([_Source(chain) for _ in range(3)], funding, htlc, quorum=quorum)
+
+
+class _NoBlockRead(_Source):
+    """Answers depths; its block read fails."""
+
+    async def tx_block(self, txid: str):
+        raise NetworkError("tx block: 503")
+
+
+@pytest.mark.parametrize("failing", [0, 2])
+async def test_sources_that_disagree_on_the_block_are_refused_without_a_retry(tmp_path, failing):
+    """Every source that places the conflict in a block must place it in the same one. Two that already
+    disagree cannot be reconciled by the third's failed block read, so this is a refusal and not "retry
+    once the sources answer"."""
+    terms, _h, funding, chain, _kp, _u = _world()
+    sources = [_Source(chain), _OtherBlock(chain)]
+    sources.insert(failing, _NoBlockRead(chain))
+    coord, sink = await _coord(tmp_path, terms, funding, sources)
+    with pytest.raises(Exception) as caught:
+        await coord.abandon_unfunded()
+    assert type(caught.value) is ValidationError, repr(caught.value)
+    assert "in no block" in str(caught.value)
+    assert sink.load_record().state is SwapState.NEGOTIATED
+
+
+async def test_HONEST_one_failed_block_read_beside_two_that_agree_still_proves_it(tmp_path):
+    terms, _h, funding, chain, _kp, _u = _world()
+    sources = [_NoBlockRead(chain), _Source(chain), _Source(chain)]
+    coord, _sink = await _coord(tmp_path, terms, funding, sources)
+    assert (await coord.abandon_unfunded()).state is SwapState.ABORTED
+
+
+class _NoDepthRead(_Source):
+    """Fails the depth read of the conflicting spender only; places it in its block."""
+
+    def __init__(self, chain: _Chain, funding_txid: str) -> None:
+        super().__init__(chain)
+        self.funding_txid = funding_txid
+
+    async def confirmations(self, txid: str) -> int:
+        if txid != self.funding_txid:
+            raise NetworkError("tx status: 503")
+        return await super().confirmations(txid)
+
+
+async def test_a_failed_depth_read_is_reported_as_unread_never_as_depth_0():
+    _t, htlc, funding, chain, _kp, _u = _world()
+    txid = t.btc_txid_from_raw(funding)
+    sources = [_Source(chain), _NoDepthRead(chain, txid), _NoDepthRead(chain, txid)]
+    got = await _read(sources, funding, htlc)
+    assert not got.proven and got.retryable, got.reason
+    assert "depth unread" in got.reason and "depth 0 of" not in got.reason, got.reason
+
+
+@pytest.mark.parametrize("leg", [_BtcLeg(None), type("_NoReaderLeg", (), {"network": "bc"})()], ids=["none", "absent"])
+async def test_a_leg_with_no_reader_is_refused_up_front_and_not_as_a_retry(tmp_path, leg):
+    """A leg that names its network but has no funding reader can never answer, so retrying cannot help."""
+    terms, _h, funding, chain, _kp, _u = _world()
+    coord, sink = await _coord(tmp_path, terms, funding, [_Source(chain) for _ in range(3)])
+    coord.counter_leg = leg
+    before = coord.record
+    with pytest.raises(Exception) as caught:
+        await coord.abandon_unfunded()
+    assert type(caught.value) is ValidationError, repr(caught.value)
+    assert "cannot read its inputs" in str(caught.value)
+    assert coord.record == before and sink.load_record().state is SwapState.NEGOTIATED
+
+
+@pytest.mark.parametrize("order", ["ab", "ba"])
+async def test_the_success_warning_names_the_first_input_that_proved_it(tmp_path, caplog, order):
+    """Later inputs are read only for the refusals, so one that would also prove the conflict does not
+    replace the proof."""
+    terms = _terms()
+    htlc = htlc_for_terms(terms, network="bcrt")
+    ins = {k: t.BtcOutpoint(txid=os.urandom(32).hex(), vout=0) for k in "ab"}
+    funding = _raw_tx([ins[k].prevout_bytes() for k in order], [(terms.btc_sats, htlc.scriptpubkey)])
+    chain = _Chain()
+    for k in "ab":
+        chain.add(_raw_tx([ins[k].prevout_bytes()], [(5_000, b"\x00\x14" + b"\x66" * 20)]), height=HEAD - 20)
+    coord, _sink = await _coord(tmp_path, terms, funding, [_Source(chain) for _ in range(3)])
+    with caplog.at_level("WARNING", logger="pyrxd.gravity.swap_coordinator"):
+        assert (await coord.abandon_unfunded()).state is SwapState.ABORTED
+    (said,) = [r.getMessage() for r in caplog.records if "can never confirm" in r.getMessage()]
+    first, later = (f"funding input {ins[k].txid}:0" for k in order)
+    assert first in said and later not in said, said

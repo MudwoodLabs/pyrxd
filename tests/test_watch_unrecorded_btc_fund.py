@@ -1317,3 +1317,113 @@ def test_a_reorg_depth_in_seconds_is_converted_to_blocks_rounding_up():
     )
     policy = dataclasses.replace(_policy(), btc_claim_reorg_depth=t.Timelock(3601, t.TimeUnit.SECONDS))
     _first_page_is_at(terms, policy, left=39, needed=40)
+
+
+@pytest.mark.parametrize("liars", [(0, 1), (2, 3)], ids=["liars-first", "liars-last"])
+async def test_a_minority_of_four_rxd_sources_cannot_set_the_quorum_depth(liars):
+    """Two of four sources reach quorum 2, but the depth needs ``max(quorum, n // 2 + 1)`` = 3."""
+    from pyrxd.gravity.watch.adapters import MultiSourceRxdChainSource
+
+    deep = [T_RXD if i in liars else COV_CONFS for i in range(4)]
+    rxd = MultiSourceRxdChainSource([_RxdOne(d) for d in deep], quorum=2)
+    assert await rxd.covenant_confirmations_by_quorum(_COVENANT) == COV_CONFS
+    only = [T_RXD if i in liars else None for i in range(4)]
+    rxd = MultiSourceRxdChainSource([_RxdOne(d) for d in only], quorum=2)
+    assert await rxd.covenant_confirmations_by_quorum(_COVENANT) is None
+
+
+@pytest.mark.parametrize("liars", [(0, 1, 2), (1, 2, 3)], ids=["low-last", "low-first"])
+async def test_HONEST_three_of_four_rxd_sources_that_agree_are_read(liars):
+    from pyrxd.gravity.watch.adapters import MultiSourceRxdChainSource
+
+    deep = [T_RXD if i in liars else COV_CONFS for i in range(4)]
+    rxd = MultiSourceRxdChainSource([_RxdOne(d) for d in deep], quorum=2)
+    assert await rxd.covenant_confirmations_by_quorum(_COVENANT) == T_RXD
+
+
+@pytest.mark.parametrize("answering,read", [(2, False), (3, True)])
+async def test_a_quorum_of_all_three_rxd_sources_is_not_met_by_a_majority(answering, read):
+    """``max(quorum, n // 2 + 1)`` is the quorum itself when it is above the majority."""
+    from pyrxd.gravity.watch.adapters import MultiSourceRxdChainSource
+
+    rxd = MultiSourceRxdChainSource([_RxdOne(COV_CONFS if i < answering else None) for i in range(3)], quorum=3)
+    got = await rxd.covenant_confirmations_by_quorum(_COVENANT)
+    assert got == (COV_CONFS if read else None), got
+
+
+class _RawQuorumRxd(_QuorumRxd):
+    """A quorum read that answers with whatever it is given, unvalidated."""
+
+    async def covenant_confirmations_by_quorum(self, outpoint: str):
+        self.vouched_reads += 1
+        return self.vouched
+
+
+@pytest.mark.parametrize("bad", [0, True, str(T_RXD)], ids=["zero", "bool", "str"])
+async def test_the_observer_drops_a_quorum_depth_that_is_not_a_positive_int(tmp_path, bad):
+    """The read is optional and can raise a page, never an error: an invalid answer reads as unread."""
+    w = _Tower(tmp_path, depth=0)
+    w.rxd = _RawQuorumRxd()
+    w.rxd.vouched = bad
+    w.build_observer()
+    (res,) = await w.reconciler().tick()
+    assert res.error is None, res.error
+    assert res.decision.intent is Intent.WATCH and w.channel.sent == [], res.decision.reason
+    assert (await w.observe()).btc_unrecorded_fund_covenant_confs is None
+    w.rxd.vouched = T_RXD  # the honest twin: a positive int is taken
+    assert (await w.observe()).btc_unrecorded_fund_covenant_confs == T_RXD
+
+
+def test_the_quorum_covenant_depth_is_a_positive_int_of_an_unrecorded_fund():
+    base = {"maker_has_claimed_btc": False, "now_rxd_height": ChainHeight(TIP)}
+    fund = {"btc_unrecorded_fund": True, "btc_unrecorded_fund_grace_blocks": G}
+    with pytest.raises(ValidationError, match="needs btc_unrecorded_fund"):
+        Observations(**base, btc_unrecorded_fund_covenant_confs=Confirmations(1))
+    with pytest.raises(ValidationError, match="covenant_confs must be a positive int"):
+        Observations(**base, **fund, btc_unrecorded_fund_covenant_confs=Confirmations(0))
+    ok = Observations(**base, **fund, btc_unrecorded_fund_covenant_confs=Confirmations(1))
+    assert ok.btc_unrecorded_fund_covenant_confs == 1
+
+
+@pytest.mark.parametrize(
+    "rxd_low,btc_single,low",
+    [(False, False, False), (True, False, True), (False, True, True)],
+    ids=["corroborated", "one-rxd-source", "one-btc-source"],
+)
+async def test_the_too_late_page_is_low_corroboration_exactly_when_the_read_is(tmp_path, rxd_low, btc_single, low):
+    w = _quorum_tower(tmp_path, depth=0)
+    _age_to(w, _first_paging_depth(0))
+    obs = dataclasses.replace(await w.observe(), low_corroboration=rxd_low, btc_single_source=btc_single)
+    d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
+    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert d.low_corroboration is low
+
+
+async def test_a_refund_page_already_urgent_does_not_gain_the_too_late_sentence(tmp_path):
+    """The lock rules mark the refund urgent on their own near t_rxd; the sentence is for the page they
+    would have left at WARN (``test_a_refund_page_that_falls_due_too_late_is_urgent``)."""
+    w = _quorum_tower(tmp_path, depth=w_depth_past_t_btc())
+    _age_to(w, T_RXD - 2)
+    obs = await w.observe()
+    inner = decide(record=unrecorded_lock_view(w.record()), observations=obs, policy=_policy(), safety_window_blocks=6)
+    assert inner.intent is Intent.PAGE_REFUND and inner.urgent is True, inner.reason  # the premise
+    d = decide(record=w.record(), observations=obs, policy=_policy(), safety_window_blocks=6)
+    assert d.intent is Intent.PAGE_REFUND and d.urgent is True, d.reason
+    assert "Urgent: the refund can no longer be buried" not in d.reason, d.reason
+
+
+@pytest.mark.parametrize(
+    "past,said",
+    [
+        (-1, "t_rxd opens in 1 RXD block(s)"),
+        (0, "t_rxd opened 0 RXD block(s) ago"),
+        (1, "t_rxd opened 1 RXD block(s) ago"),
+    ],
+)
+async def test_the_too_late_page_says_opened_from_0_blocks_left(tmp_path, past, said):
+    """Blocks left is ``t_rxd - covenant_confirmations + 1``."""
+    w = _quorum_tower(tmp_path, depth=0)
+    _age_to(w, T_RXD + 1 + past)
+    d = await w.decide()
+    assert d.situation == SITUATION_UNRECORDED_FUND_TOO_LATE, d.reason
+    assert said in d.reason, d.reason
