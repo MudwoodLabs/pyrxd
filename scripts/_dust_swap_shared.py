@@ -495,12 +495,14 @@ _RECORDS_LOCK_WAIT_S = 10.0
 def _open_records_lock(path: Path) -> int:
     try:
         try:
-            return os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
-        except PermissionError:  # another user's file in a shared sticky directory: flock needs no write access
+            return os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        except PermissionError:  # another user's file, if they made it readable: flock needs no write access
             return os.open(path, os.O_RDONLY | os.O_CLOEXEC)
     except OSError as exc:
         raise NetworkError(
-            f"could not open the swap records lock {path}: {exc}. Nothing was sent; fix this and retry."
+            f"could not open the swap records lock {path}: {exc}. Nothing was sent; fix this and retry. If it is "
+            "another user's, move your --local-out file, its records and its .seen.sqlite files to a directory of "
+            "your own."
         ) from exc
 
 

@@ -1377,7 +1377,7 @@ def test_processes_funding_different_swaps_from_one_local_out_leave_one_record(t
 def _someone_else_holds_the_lock(directory: Path):
     import fcntl
 
-    fd = os.open(_lock_file(directory), os.O_RDWR | os.O_CREAT, 0o644)
+    fd = os.open(_lock_file(directory), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
@@ -2120,7 +2120,7 @@ def test_a_waiter_moves_on_from_a_lock_file_that_went_away(tmp_path: Path, new_f
             _lock_file(tmp_path).unlink()
             newer = None
             if new_file != "none":
-                newer = os.open(_lock_file(tmp_path), os.O_RDWR | os.O_CREAT, 0o644)
+                newer = os.open(_lock_file(tmp_path), os.O_RDWR | os.O_CREAT, 0o600)
             if new_file == "held":
                 fcntl.flock(newer, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
