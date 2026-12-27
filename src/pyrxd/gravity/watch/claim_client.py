@@ -12,6 +12,7 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
+from pyrxd.hash import hash256
 from pyrxd.network._guards import finite_int
 from pyrxd.network.electrumx import UtxoRecord, verified_broadcast_txid
 from pyrxd.network.source_identity import require_distinct_sources
@@ -34,7 +35,8 @@ class ClaimRxdClient:
     * :meth:`broadcast` uses the first client only, under the same timeout as the reads: past it,
       a ``NetworkError`` is raised, so the chain IO asks the second opinions. Its other errors are
       unchanged, and a reply naming another txid raises ``BroadcastEchoMismatch``.
-    * :meth:`get_transaction` returns the first client's answer that does not fail, in order.
+    * :meth:`get_transaction` asks every operator at once and returns the first bytes that hash to
+      the txid. A failed read or any other answer is passed over.
     * :meth:`get_utxos` returns the union of every operator's list. An empty union with a failed
       client raises instead of returning ``[]``.
     * :meth:`get_transaction_verbose` returns the reply reporting the greatest depth.
@@ -80,13 +82,38 @@ class ClaimRxdClient:
             raise NetworkError(f"the broadcast client did not answer within {self._read_timeout_s:g} s") from None
 
     async def get_transaction(self, txid: Any) -> Any:
-        failures: list[str] = []
-        for client in self._clients:
+        """The first bytes any operator serves that hash to ``txid``.
+
+        Every client is asked at once, so one that hangs delays nothing another can serve. No size
+        limit is applied here: the recorded covenant output has no other transaction to be read from.
+        """
+        wanted = str(txid).lower()
+
+        async def one(client: Any) -> tuple[Any, str]:
             try:
-                return await asyncio.wait_for(client.get_transaction(txid), self._read_timeout_s)
+                raw = await asyncio.wait_for(client.get_transaction(txid), self._read_timeout_s)
+                if hash256(raw)[::-1].hex() != wanted:
+                    return None, "wrong bytes"
             except Exception as exc:
-                failures.append(type(exc).__name__)
-        raise NetworkError(f"no operator served the transaction ({', '.join(failures)})")
+                return None, type(exc).__name__
+            return raw, ""
+
+        failures: list[str] = []
+        asked = [asyncio.ensure_future(one(c)) for c in self._clients]
+        try:
+            for next_answer in asyncio.as_completed(asked):
+                raw, failure = await next_answer
+                if not failure:
+                    return raw
+                failures.append(failure)
+        finally:
+            for task in asked:
+                task.cancel()
+            await asyncio.wait(asked)
+        raise NetworkError(
+            f"no operator served the transaction: {len(failures)} of {len(self._clients)} failed "
+            f"({', '.join(failures)})"
+        )
 
     async def get_utxos(self, script_hash: Any) -> list[UtxoRecord]:
         answers, failures = await self._ask_all("get_utxos", script_hash)

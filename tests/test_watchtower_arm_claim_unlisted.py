@@ -7,6 +7,7 @@ claim client.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -34,7 +35,8 @@ _REFUSALS = {
 
 
 class _Server(_FakeElectrumX):
-    """The fake server, which can refuse covenant listings, lie about its tip and keep every send."""
+    """The fake server, which can refuse covenant listings, lie about its tip, serve other bytes for a
+    transaction and keep every send. It does not check what it serves against the txid."""
 
     world: _Unlisted
 
@@ -46,6 +48,16 @@ class _Server(_FakeElectrumX):
     async def get_tip_height(self) -> int:
         await self.op._enter(self.timeout)
         return self.world.tip_lies.get(self.op.url, self.world.tip)
+
+    async def get_transaction(self, txid: Any) -> bytes:
+        raw = await super().get_transaction(txid)
+        if self.op.url not in self.world.wrong_bytes:
+            if self.world.wrong_bytes:
+                await asyncio.sleep(0.02)  # the server with other bytes answers first
+            return raw
+        tx = Transaction.from_hex(raw)
+        tx.locktime += 1
+        return tx.serialize()
 
     async def broadcast(self, raw: bytes) -> str:
         self.world.attempts.append(bytes(raw))
@@ -59,6 +71,8 @@ class _Unlisted:
         self.tip = _TIP
         self.tip_lies: dict[str, int] = {}
         self.attempts: list[bytes] = []
+        #: The URLs of the servers that answer ``get_transaction`` with another transaction.
+        self.wrong_bytes: set[str] = set()
 
         def client(urls: list[str], **kw: Any) -> _Server:
             (op,) = [o for o in world.rxd.ops if o.url == urls[0]]
@@ -99,6 +113,17 @@ async def test_one_server_lying_about_the_tip_does_not_stop_the_claim(
     u.world.swap()
     u.world.fund_fee_wallet()
     u.tip_lies[u.world.rxd.ops[at].url] = lie
+    assert await w._amain(u.world.argv()) == 0
+    u.world.assert_one_claim()
+
+
+@pytest.mark.parametrize("operators", [2, 3])
+@pytest.mark.parametrize("at", [0, -1], ids=["first", "last"])
+async def test_one_server_serving_wrong_bytes_does_not_stop_the_claim(tmp_path, monkeypatch, at, operators) -> None:
+    u = _unlisted(tmp_path, monkeypatch, operators)
+    u.world.swap()
+    u.world.fund_fee_wallet()
+    u.wrong_bytes.add(u.world.rxd.ops[at].url)
     assert await w._amain(u.world.argv()) == 0
     u.world.assert_one_claim()
 

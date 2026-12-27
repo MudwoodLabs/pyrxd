@@ -18,7 +18,11 @@ from pyrxd.gravity.watch.claim_client import ClaimRxdClient
 from pyrxd.hash import hash256
 from pyrxd.network.electrumx import UtxoRecord
 from pyrxd.network.source_identity import source_key
+from pyrxd.script.script import Script
 from pyrxd.security.errors import BroadcastEchoMismatch, NetworkError, PolicyRejection, ValidationError
+from pyrxd.transaction.transaction import Transaction
+from pyrxd.transaction.transaction_input import TransactionInput
+from pyrxd.transaction.transaction_output import TransactionOutput
 
 _SPK = b"\x51" * 40
 _LIAR_AT = pytest.mark.parametrize("at", [0, 2], ids=["liar-first", "liar-last"])
@@ -63,6 +67,13 @@ class _Op:
     async def get_utxos(self, script_hash: bytes) -> list[UtxoRecord]:
         await self._gate()
         return list(self.utxos)
+
+
+def _tx() -> tuple[str, bytes]:
+    """``(txid, raw)`` of a new one-input, one-output transaction."""
+    spent = TransactionInput(source_txid=os.urandom(32).hex(), source_output_index=0, unlocking_script=Script(b""))
+    raw = Transaction([spent], [TransactionOutput(Script(_SPK), 1_000)]).serialize()
+    return hash256(raw)[::-1].hex(), raw
 
 
 def _ops() -> list[_Op]:
@@ -142,10 +153,10 @@ async def test_a_reply_naming_another_txid_is_refused() -> None:
         await _client(ops).broadcast(b"\x01")
 
 
-async def test_get_transaction_takes_the_first_client_that_serves_it() -> None:
-    ops = _ops()
-    ops[1].raw, ops[2].raw = b"second", b"third"
-    assert await _client(ops).get_transaction("aa") == b"second"
+async def test_get_transaction_takes_a_client_that_serves_it() -> None:
+    ops, (txid, raw) = _ops(), _tx()
+    ops[1].raw = ops[2].raw = raw
+    assert await _client(ops).get_transaction(txid) == raw
 
 
 async def test_get_transaction_nobody_serves_is_a_network_error() -> None:
@@ -153,10 +164,49 @@ async def test_get_transaction_nobody_serves_is_a_network_error() -> None:
         await _client(_ops()).get_transaction("aa")
 
 
-async def test_a_hanging_client_does_not_hold_get_transaction() -> None:
-    ops = _ops()
-    ops[0].hang, ops[1].raw = True, b"second"
-    assert await asyncio.wait_for(_client(ops, read_timeout_s=0.01).get_transaction("aa"), 5) == b"second"
+class _Slow(_Op):
+    """Answers ``get_transaction`` a moment after the others."""
+
+    async def get_transaction(self, txid: str) -> bytes:
+        await asyncio.sleep(0.02)
+        return await super().get_transaction(txid)
+
+
+@_LIAR_AT
+@pytest.mark.parametrize("wrong", ["another-transaction", "not-bytes"])
+async def test_wrong_bytes_from_one_operator_are_not_served(at: int, wrong: str) -> None:
+    """The liar answers before the honest operators do."""
+    txid, raw = _tx()
+    ops = [_Op(n) if i == at else _Slow(n) for i, n in enumerate(("alpha", "beta", "gamma"))]
+    for i, op in enumerate(ops):
+        op.raw = raw if i != at else _tx()[1] if wrong == "another-transaction" else "00"  # type: ignore[assignment]
+    assert await _client(ops).get_transaction(txid) == raw
+
+
+async def test_wrong_bytes_from_every_operator_are_a_network_error_naming_the_count() -> None:
+    ops, (txid, _) = _ops(), _tx()
+    served = [_tx()[1] for _ in ops]
+    for op, other in zip(ops, served, strict=True):
+        op.raw = other
+    with pytest.raises(NetworkError, match="3 of 3 failed") as info:
+        await _client(ops).get_transaction(txid)
+    assert not any(other.hex() in str(info.value) or repr(other) in str(info.value) for other in served)
+
+
+@_LIAR_AT
+async def test_a_hanging_client_does_not_hold_get_transaction(at: int) -> None:
+    """The read timeout is far longer than the wait here, so the answer cannot have waited for it."""
+    ops, (txid, raw) = _ops(), _tx()
+    for i, op in enumerate(ops):
+        op.hang, op.raw = i == at, raw
+    assert await asyncio.wait_for(_client(ops, read_timeout_s=60).get_transaction(txid), 5) == raw
+
+
+async def test_a_hanging_client_is_timed_out_when_no_other_serves_it() -> None:
+    ops, (txid, _) = _ops(), _tx()
+    ops[0].hang = True
+    with pytest.raises(NetworkError, match="TimeoutError"):
+        await asyncio.wait_for(_client(ops, read_timeout_s=0.01).get_transaction(txid), 5)
 
 
 # --------------------------------------------------------------------------- get_utxos
