@@ -88,6 +88,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _dust_swap_shared import (
     MAKER_ABORT_CONFIRM,
+    CovenantOutpointRefused,
     add_eth_key_arguments,
     atomic_write_mode_600,
     confirm,
@@ -97,11 +98,13 @@ from _dust_swap_shared import (
     maker_abort_rebuild_state,
     merge_with_persisted_record,
     prior_fund_record,
+    recovery_covenant_outpoint,
     refuse_by_persisted_state,
     refuse_maker_abort_with_a_counter_leg,
     resolve_asset_locked_at_height,
     resolve_eth_key_file,
     two_host_record_sink,
+    unlisted_covenant_note,
     wait_for_covenant_via_leg,
     with_checked_covenant_outpoint,
 )
@@ -1046,7 +1049,9 @@ class _CapturingEthLeg:
 #                    by tests/test_two_host_recovery_phases.py, so it fails if the library grows one.
 
 
-async def _covenant_state(rxd_leg, *, cov, expected_photons: int) -> tuple[str, int, int]:
+async def _covenant_state(
+    rxd_leg, *, cov, expected_photons: int, pin_outpoint: str | None = None
+) -> tuple[str, int, int]:
     """Read the covenant's live funding: ``(outpoint, on-chain photons, confirmations)``.
 
     RAISES on anything that is not a clean read. "Not funded" and "the Radiant node cannot answer"
@@ -1054,10 +1059,15 @@ async def _covenant_state(rxd_leg, *, cov, expected_photons: int) -> tuple[str, 
     this deliberately does not return a "not funded" sentinel a caller could mistake for a fact —
     each caller decides whether an unreadable covenant is fatal (a gate) or merely unknown (a
     disclosure).
+
+    With ``pin_outpoint`` that output is selected, and is still found when the listing fails; the
+    returned outpoint is then an ``UnlistedOutpoint``, not shown to be unspent.
     """
-    outpoint, value, _height = await rxd_leg.find_covenant_utxo(cov.funded_spk, expected_value=int(expected_photons))
-    confs = int(await rxd_leg.chain_io.confirmations(str(outpoint).split(":")[0]))
-    return str(outpoint), int(value), confs
+    outpoint, value, _height = await rxd_leg.chain_io.find_covenant_utxo(
+        cov.funded_spk, expected_value=int(expected_photons), pin_outpoint=pin_outpoint
+    )
+    confs = int(await rxd_leg.chain_io.confirmations(outpoint.split(":")[0]))
+    return outpoint, int(value), confs
 
 
 async def taker_phase_abort(args: argparse.Namespace) -> None:
@@ -1105,11 +1115,23 @@ async def taker_phase_abort(args: argparse.Namespace) -> None:
         # recovery — which is exactly why nothing on this path depends on the read.
         cov = _rederive_covenant(args, terms=terms, taker_pkh=taker_pkh, maker_pkh=maker_pkh)
         try:
-            outpoint, value, confs = await _covenant_state(rxd_leg, cov=cov, expected_photons=terms.radiant_amount)
+            pin = await recovery_covenant_outpoint(
+                _record_sink(args.local_out, terms.hashlock),
+                getattr(args, "covenant_outpoint", ""),
+                rxd_leg=rxd_leg,
+                covenant_spk=cov.funded_spk,
+                expected_photons=terms.radiant_amount,
+            )
+            outpoint, value, confs = await _covenant_state(
+                rxd_leg, cov=cov, expected_photons=terms.radiant_amount, pin_outpoint=pin
+            )
             print(
-                f"  maker's covenant: funded at {outpoint} ({value} photons, {confs} conf) — it CSV-refunds "
+                f"  maker's covenant: funded at {outpoint} ({value} photons, {confs} conf)"
+                f"{unlisted_covenant_note(outpoint)} — it CSV-refunds "
                 f"to the MAKER at {terms.t_rxd.value} confirmations. That is the maker's to take."
             )
+        except CovenantOutpointRefused as exc:
+            print(f"  maker's covenant: not read — {exc.why} Not needed for this refund.")
         except Exception as exc:  # unfunded, spent, or an unreachable Radiant node — all non-fatal here
             print(f"  maker's covenant: could not be read ({str(exc)[:120]}) — not needed for this refund.")
 
@@ -1443,7 +1465,9 @@ async def taker_phase_refund(args: argparse.Namespace) -> None:
 
     Before anything else it reads the HTLC's disposition and refuses when a claim is proven
     (``_refuse_if_the_counter_leg_was_claimed``). The covenant is read next so the record pins its
-    outpoint; the ETH timeout is checked before anything broadcasts. ``--phase abort`` does the same
+    outpoint: at ``--covenant-outpoint``, else at the outpoint in this host's record, which are still
+    found when the listing fails; with neither, a failed listing ends the phase with nothing sent.
+    The ETH timeout is checked before anything broadcasts. ``--phase abort`` does the same
     counter-leg refund without reading the covenant, for when the maker never locked it or the
     Radiant node cannot answer.
     """
@@ -1471,17 +1495,27 @@ async def taker_phase_refund(args: argparse.Namespace) -> None:
         # FIRST, before the covenant read and the timeout check: a claim changes what the taker
         # should do next, and must not wait behind a refusal that says "nothing is recoverable yet".
         await _refuse_if_the_counter_leg_was_claimed(args, eth_leg, loc, terms)
+        pin = await recovery_covenant_outpoint(
+            _record_sink(args.local_out, terms.hashlock),
+            getattr(args, "covenant_outpoint", ""),
+            rxd_leg=rxd_leg,
+            covenant_spk=cov.funded_spk,
+            expected_photons=terms.radiant_amount,
+        )
         try:
-            outpoint, value, confs = await _covenant_state(rxd_leg, cov=cov, expected_photons=terms.radiant_amount)
+            outpoint, value, confs = await _covenant_state(
+                rxd_leg, cov=cov, expected_photons=terms.radiant_amount, pin_outpoint=pin
+            )
         except Exception as exc:
             raise SystemExit(
                 "REFUSING to build a BOTH_LOCKED record for a covenant that cannot be verified: it is "
                 f"not readable at the agreed SPK/amount ({str(exc)[:160]}). Either the maker never funded "
-                "it, or this Radiant node cannot answer right now — this phase cannot tell those apart and "
+                "it, it has been spent, or this Radiant node cannot answer right now — this phase cannot tell those apart and "
                 "will not guess. Use --phase abort to recover YOUR OWN ETH leg; it needs no Radiant read."
             ) from None
         print(
-            f"  maker's covenant: funded at {outpoint} ({value} photons), {confs} conf(s) — it CSV-refunds "
+            f"  maker's covenant: funded at {outpoint} ({value} photons), {confs} conf(s)"
+            f"{unlisted_covenant_note(outpoint)} — it CSV-refunds "
             f"to the MAKER at {terms.t_rxd.value} confirmations. That is the maker's to send, not this phase's."
         )
         now_ts = int(await rpc.latest_block_timestamp_min())
@@ -1496,7 +1530,7 @@ async def taker_phase_refund(args: argparse.Namespace) -> None:
         record = (
             SwapRecord(state=SwapState.NEGOTIATED, terms=terms)
             .with_counter_lock(loc)
-            .with_radiant_lock(outpoint, cov.funded_spk.hex())
+            .with_radiant_lock(str(outpoint), cov.funded_spk.hex())
             .with_state(SwapState.BOTH_LOCKED)
         )
         coord = _coordinator(
@@ -2008,7 +2042,9 @@ def _args() -> argparse.Namespace:
     ap.add_argument(
         "--covenant-outpoint",
         default="",
-        help="(claim, refund) the covenant's funding outpoint TXID:VOUT, if this host's record lacks it",
+        help="(claim, refund; taker abort) the covenant's funding outpoint TXID:VOUT, read from the chain before use. "
+        "Without it the outpoint in this host's record is used, if it has one. A taker's abort only prints what "
+        "it reads; a maker's abort ignores this.",
     )
     # the operator's OWN regtest fee UTXO (party-local; WIF never serialised into an exchange file)
     ap.add_argument("--fee-txid", default="")

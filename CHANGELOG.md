@@ -78,9 +78,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (or already has) a claim. An attempt that builds no claim (an exhausted pool, a fee input below
   the relay floor, a failed covenant read) is not counted. The page says the covenant was not shown
   unspent and may already be spent. The count is in memory, so a restart starts it again.
-- **A covenant claim sent but not confirmed is re-sent when the covenant cannot be read**, with the
-  same bytes, while the process holds them. This includes sources that disagree and a script history
-  too long to read; a node refuses a second spend. An unread covenant is no longer reported as "no
+- **A covenant claim answered with another txid is re-sent when the covenant cannot be read.** The
+  coordinator keeps the claim bytes only when the server answered the broadcast with another txid,
+  and re-sends those same bytes, while the process holds them. After a timeout or a lost reply it
+  keeps nothing, and a retry builds a new claim. The watchtower's claim executor has its own rule
+  (the entry above). The unread covenant includes sources that disagree and a script history too
+  long to read; a node refuses a second spend. An unread covenant is no longer reported as "no
   longer reads unspent"; for a recorded refund the error names `swap build-refund
   --covenant-outpoint`.
 - **`swap status --check-chain` no longer stops when a covenant's listing or history cannot be read
@@ -88,9 +91,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   outpoint's transaction, and reports `COVENANT_SPEND_UNKNOWN`: that read does not show whether the
   output is still unspent.
 - **The two-host swap scripts read the covenant by its recorded outpoint** in the claim and refund
-  phases, and accept `--covenant-outpoint` where their record lacks it. A given value must be
-  `TXID:VOUT` and is read from the chain before anything is recorded; if it is not found there the
-  phase exits.
+  phases and the taker's abort, and accept `--covenant-outpoint` where their record lacks it. A given
+  value must be `TXID:VOUT` and is read from the chain before it is used; if it is not found there
+  the phase exits, except the taker's abort, which prints why and still sends the refund. A taker's
+  refund or abort that read the output after a failed listing says it was not shown to be unspent.
+- **The two-host maker's wait and taker's refund now use the lookup the covenant leg has.** Before,
+  they called a method the leg does not have: the taker's `--phase refund` always exited, the
+  maker's wait for the covenant never ended, and the taker's abort could not print the covenant.
+  The wait now retries a network or validation error and raises any other.
 - **`swap build-claim` and `build-refund` work from named outputs when a listing cannot be read.**
   If the covenant's listing fails and its outpoint is named (`--covenant-outpoint`) or recorded, or
   the fee address's listing fails and `--fee-utxo` is given, that output is read from its
