@@ -948,7 +948,7 @@ def test_one_operator_hanging_on_every_call_fits_the_tick_budget(three, monkeypa
     seconds = _ticks(monkeypatch, 1)
     assert _warp(w._amain(three.argv(drop=("--once",)))) == 0
     three.assert_one_claim()
-    assert len(seconds) == 1 and seconds[0] < claim_arming.CLAIM_TICK_WORST_CASE_S + 1 < 120, seconds
+    assert len(seconds) == 1 and seconds[0] < claim_arming.CLAIM_TICK_WORST_CASE_S + 1, seconds
     print(f"claim tick with one hanging operator ({at}): {seconds[0]:.0f} s")
 
 
@@ -1336,7 +1336,7 @@ def test_the_tick_budget_warning_follows_the_number_of_active_swaps(world, monke
     _ticks(monkeypatch, 5, before)
     assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
     (said,) = _budget_warnings(caplog)
-    assert "200 s" in said and "2 active swap(s)" in said, said
+    assert "240 s" in said and "2 active swap(s)" in said, said
 
 
 # --------------------------------------------------------------------------- outputs that fail their proof

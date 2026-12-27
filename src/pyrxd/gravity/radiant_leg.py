@@ -216,7 +216,7 @@ DEPTH_SOURCE_TIMEOUT_S = 20.0
 #: it runs out the round ends as if none had taken the transaction. Without it a hanging client held
 #: the round for its own timeouts (30 s per request for an ``ElectrumXClient``), and the reconciler
 #: cancels a tick that outruns its budget (``tick_timeout_s``; ``pyrxd gravity watch`` defaults it
-#: to max(4 x poll interval, 30 s)) mid-broadcast. A tick that re-sends or builds several claims can
+#: to max(4 x poll interval, 30 s), at least 160 s with the claim armed) mid-broadcast. A tick that re-sends or builds several claims can
 #: spend this once per claim, so a ``tick_timeout_s`` set by hand should leave room for that.
 SECOND_OPINION_TIMEOUT_S = 10.0
 
@@ -352,8 +352,36 @@ def _checked_second_opinion(client: Any, second_opinion: tuple[Any, ...]) -> tup
 
 
 class UnlistedOutpoint(str):
-    """A covenant outpoint read from its transaction because the script's listing failed
-    (:meth:`RadiantChainIO.find_covenant_utxo`): it was not shown to be unspent."""
+    """A covenant outpoint that was not shown to be unspent
+    (:meth:`RadiantChainIO.find_covenant_utxo`): its listing failed, or too few operators list it.
+
+    ``listed`` is how many operators list it and ``without`` how many answered without it, both 0
+    when the client does not say."""
+
+    listed: int
+    without: int
+
+    def __new__(cls, outpoint: str, *, listed: int = 0, without: int = 0) -> UnlistedOutpoint:
+        self = super().__new__(cls, outpoint)
+        self.listed = listed
+        self.without = without
+        return self
+
+    @property
+    def no_new_input(self) -> bool:
+        """Whether two or more operators answered without it and fewer than two list it."""
+        return self.without >= 2 and self.listed < 2
+
+    @property
+    def note(self) -> str:
+        """What a page or log adds: why the output was not shown unspent. No server text."""
+        if self.listed and self.without:
+            why = f"listed by one server only while {self.without} other(s) answer without it"
+        elif self.without:
+            why = f"a listing failed and {self.without} server(s) answer without it"
+        else:
+            why = "its listing failed"
+        return f"; the covenant was not shown unspent ({why}) and may already be spent: check it on chain"
 
 
 class RadiantChainIO:
@@ -794,6 +822,12 @@ class RadiantChainIO:
         and ``get_tip_height``, or a read that fails, raises the listing's error. A listing that
         ANSWERS without the pin is refused. The outpoint returned from that read is an
         :class:`UnlistedOutpoint`.
+
+        A CLIENT OVER SEVERAL OPERATORS may return a listing that says how many of them failed
+        (``failed``), how many there are (``clients``), and per entry how many list it
+        (``listed_by``) and answered without it (``answered_without``). Then a pin that no matching
+        entry carries, with at least one operator failed, is read from its transaction as above; and
+        a pin listed by fewer than ``min(2, clients)`` operators is an :class:`UnlistedOutpoint`.
         """
         import hashlib
 
@@ -813,7 +847,27 @@ class RadiantChainIO:
         except NetworkError as exc:
             if pin_outpoint is None:
                 raise
-            return await self._read_pinned_output(bytes(spk), pin_outpoint, expected_value, exc)
+            return await self._read_pinned_output(
+                bytes(spk), pin_outpoint, expected_value, exc, without=getattr(exc, "answered_empty", 0)
+            )
+        listing: Any = utxos
+        failed = getattr(listing, "failed", None)
+        if (
+            failed
+            and pin_outpoint is not None
+            and not any(
+                f"{u.tx_hash}:{u.tx_pos}" == pin_outpoint
+                and (expected_value is None or int(u.value) == int(expected_value))
+                for u in listing
+            )
+        ):
+            # The others' entries do not show the pin, and a failed operator's might: not absence.
+            missing = NetworkError(
+                f"{failed} of {listing.clients} operators failed to list and the recorded outpoint is not "
+                "in what the others listed"
+            )
+            without = listing.clients - failed
+            return await self._read_pinned_output(bytes(spk), pin_outpoint, expected_value, missing, without=without)
         if not utxos:
             raise NetworkError("no UTXO found for the covenant scriptPubKey (not yet funded / wrong SPK)")
         if expected_value is not None:
@@ -865,10 +919,23 @@ class RadiantChainIO:
                 utxos[0].height,
             )
         u = utxos[0]
-        return f"{u.tx_hash}:{u.tx_pos}", PhotonValue(int(u.value)), ChainHeight(int(u.height))
+        outpoint = f"{u.tx_hash}:{u.tx_pos}"
+        if failed is not None and pin_outpoint is not None:
+            listed = listing.listed_by(outpoint, int(u.value))
+            if listed < min(2, listing.clients):
+                outpoint = UnlistedOutpoint(
+                    outpoint, listed=listed, without=listing.answered_without(outpoint, int(u.value))
+                )
+        return outpoint, PhotonValue(int(u.value)), ChainHeight(int(u.height))
 
     async def _read_pinned_output(
-        self, spk: bytes, pin_outpoint: str, expected_value: PhotonValue | None, listing_error: NetworkError
+        self,
+        spk: bytes,
+        pin_outpoint: str,
+        expected_value: PhotonValue | None,
+        listing_error: NetworkError,
+        *,
+        without: int,
     ) -> tuple[str, PhotonValue, ChainHeight]:
         """:meth:`find_covenant_utxo`'s answer from the pinned transaction, after its listing failed."""
         txid, vout = _split_outpoint(pin_outpoint)
@@ -889,7 +956,7 @@ class RadiantChainIO:
             listing_error,
             pin_outpoint,
         )
-        return UnlistedOutpoint(pin_outpoint), PhotonValue(value), ChainHeight(height)
+        return UnlistedOutpoint(pin_outpoint, without=without), PhotonValue(value), ChainHeight(height)
 
     async def funding_evidence(
         self, outpoint: str, height: int, *, header_ranges: tuple[tuple[int, int], ...]
@@ -1944,7 +2011,8 @@ class RadiantCovenantLeg:
         cannot meet that requirement — there is no post-broadcast remedy on Radiant.
 
         Whatever the broadcast raises, a cancellation included, carries ``unlisted_claim``: the
-        claim's bytes if it was built while the covenant's listing failed, else None.
+        claim's bytes if it was built while the covenant was not shown unspent
+        (:class:`UnlistedOutpoint`), else None; then also ``unlisted_note``, that outpoint's note.
         """
         if not isinstance(record, SwapRecord):
             raise ValidationError("record must be a SwapRecord")
@@ -1969,6 +2037,8 @@ class RadiantCovenantLeg:
         except BaseException as exc:
             unlisted = isinstance(outpoint, UnlistedOutpoint)
             exc.unlisted_claim = tx.serialize() if unlisted else None  # type: ignore[attr-defined]
+            if isinstance(outpoint, UnlistedOutpoint):
+                exc.unlisted_note = outpoint.note  # type: ignore[attr-defined]
             raise
 
     async def rebroadcast_claim_if_evicted(self, record: SwapRecord, preimage: bytes) -> str | None:

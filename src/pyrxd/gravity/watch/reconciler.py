@@ -468,7 +468,7 @@ class Reconciler:
         lasted once it has lasted one (#988).
 
         The executor's outcome and kind are its whole situation, so one outcome that never changes kept
-        one ACK key: an ACK of "claim already broadcast (awaiting confirmation)" for a claim the server
+        one ACK key: an ACK of "claim already broadcast (not checked since)" for a claim the server
         dropped silenced the swap until ``PAGE_SQUEEZED``, 122 blocks later on regtest. Each further bound
         of the same outcome is a new situation, so an ACK holds for at most one safety window, as for a
         reconcile error (F-1). The first bound keeps the bare key, so a page's ACK key is unchanged until

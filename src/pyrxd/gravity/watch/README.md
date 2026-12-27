@@ -2,10 +2,11 @@
 
 The **brain** of the watchtower. A persistent reconciliation loop watches the chain
 (BTC **and** ETH counter-legs) for in-flight swaps and, when a time-critical action is
-due, **pages the operator** with the exact one-shot step + deadline. The watch core
-holds no key and never touches the preimage `p`. By default nothing is broadcast. Two
+due, **pages the operator** with the exact one-shot step + deadline. By default the tower
+holds no key, never touches the preimage `p` and broadcasts nothing. Two
 autonomous actions are off unless turned on: the **keyless BTC refund** (`--refund-spk`,
-v2 below) and the **covenant claim** (`--arm-claim`, which holds a hot fee key).
+v2 below) and the **covenant claim** (`--arm-claim`, which holds a hot fee key and takes `p`
+from the maker's BTC claim to build the claim).
 Everything else is alert-only. It is a driver, not a second finality brain.
 
 Plan: `docs/plans/2026-06-03-feat-htlc-swap-watchtower-plan.md` ·

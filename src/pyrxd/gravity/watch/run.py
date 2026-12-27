@@ -55,6 +55,7 @@ import aiohttp
 
 from pyrxd.btc_wallet.htlc_leg import AUDIT_CLEARED_NETWORKS
 from pyrxd.btc_wallet.taproot import Timelock, TimeUnit
+from pyrxd.constants import Network
 
 # The EVM chain registry, not web3: `pyrxd.eth_wallet.chains` imports only dataclasses and the
 # error type, so this stays importable without the optional `eth` extra (the web3-backed `EthRpc`
@@ -93,6 +94,7 @@ from pyrxd.gravity.watch.adapters import MempoolClaimBytesSource
 from pyrxd.gravity.watch.claim_arming import (
     ARM_TIMEOUT_S,
     CLAIM_CLIENT_TIMEOUT_S,
+    CLAIM_TICK_DEFAULT_S,
     ArmedClaimExecutor,
     TickBudgetWarning,
     build_claim_executor,
@@ -689,10 +691,12 @@ def _check_claim_args(args: argparse.Namespace, policy: MarginPolicy) -> str | N
             raise ValidationError(f"{on} refuses an http:// Esplora that is not on this machine: use https://")
     wif = read_secret_file(args.claim_fee_wif_file, label="--claim-fee-wif-file").strip()
     try:
-        PrivateKey(wif)
+        key_network = PrivateKey(wif).network
     except Exception:
         # No cause and no context: neither may carry the key into a traceback.
         raise ValidationError("--claim-fee-wif-file does not hold a valid WIF") from None
+    if network == "mainnet" and key_network is not Network.MAINNET:
+        raise ValidationError("--claim-fee-wif-file holds a testnet WIF; --rxd-network mainnet needs a mainnet one")
     return wif
 
 
@@ -986,7 +990,8 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="per-tick watchdog budget; a tick exceeding it is cut short and writes no heartbeat, so a "
-        "persistently slow source shows up as staleness (defaults to 4x poll interval). Keep it plus "
+        "persistently slow source shows up as staleness (defaults to 4x poll interval, at least 30 s, or "
+        f"{CLAIM_TICK_DEFAULT_S:g} s with --arm-claim). Keep it plus "
         "--poll-interval-s under --deadman-max-silence-s, or one slow tick false-pages the tower DOWN",
     )
     p.add_argument("--poll-interval-s", type=float, default=30.0)
@@ -1361,8 +1366,9 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
 
     # Boot-time timing-safety preflight (config-only, no chain reads). Fail fast on a footgun config
     # rather than false-paging (or paging too late) in production — see docs/runbooks/watchtower-operations.md.
+    least_tick_s = CLAIM_TICK_DEFAULT_S if args.arm_claim else 30.0
     effective_tick_timeout = (
-        args.tick_timeout_s if args.tick_timeout_s is not None else max(4.0 * args.poll_interval_s, 30.0)
+        args.tick_timeout_s if args.tick_timeout_s is not None else max(4.0 * args.poll_interval_s, least_tick_s)
     )
     timing_problems = preflight_timing(
         poll_interval_s=args.poll_interval_s,

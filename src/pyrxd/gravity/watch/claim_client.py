@@ -26,6 +26,26 @@ __all__ = ["READ_TIMEOUT_S", "ClaimRxdClient"]
 READ_TIMEOUT_S = 15.0
 
 
+class _Listing(list[UtxoRecord]):
+    """A merged ``listunspent``: a list of records that also says how the operators answered."""
+
+    def __init__(self, records: Sequence[UtxoRecord], *, views: Sequence[set[tuple[str, int]]], failed: int) -> None:
+        super().__init__(records)
+        #: Operators whose listing failed.
+        self.failed = failed
+        #: Operators asked.
+        self.clients = len(views) + failed
+        self._views = tuple(views)
+
+    def listed_by(self, outpoint: str, value: int) -> int:
+        """How many operators list ``outpoint`` (``txid:vout``) with ``value``."""
+        return sum((outpoint.lower(), int(value)) in view for view in self._views)
+
+    def answered_without(self, outpoint: str, value: int) -> int:
+        """How many operators answered without listing ``outpoint`` with ``value``."""
+        return len(self._views) - self.listed_by(outpoint, value)
+
+
 class ClaimRxdClient:
     """The ``client`` of the claim leg's :class:`~pyrxd.gravity.radiant_leg.RadiantChainIO`.
 
@@ -37,8 +57,9 @@ class ClaimRxdClient:
       unchanged, and a reply naming another txid raises ``BroadcastEchoMismatch``.
     * :meth:`get_transaction` asks every operator at once and returns the first bytes that hash to
       the txid. A failed read or any other answer is passed over.
-    * :meth:`get_utxos` returns the union of every operator's list. An empty union with a failed
-      client raises instead of returning ``[]``.
+    * :meth:`get_utxos` returns the union of every operator's list, with how many operators
+      failed, list each entry and answered without it. An empty union with a failed client raises
+      instead of returning ``[]``; the error carries how many answered.
     * :meth:`get_transaction_verbose` returns the reply reporting the greatest depth.
     * :meth:`get_tip_height` returns the highest height any operator reports.
 
@@ -47,12 +68,12 @@ class ClaimRxdClient:
     * over-report depth, so the finality gate reads the claim window as closing and the tower pages
       instead of claiming;
     * list a spent (or never created) covenant output as unspent, so the tower builds a claim the
-      honest operator refuses, which uses up inputs of the capped fee pool;
+      honest operator refuses, which uses up inputs of the capped fee pool (limited for a recorded
+      outpoint only one operator lists);
     * report a lower height for an extra output, which wins the earliest-confirmed choice when no
       covenant outpoint is recorded yet;
-    * fail its reads, so that a covenant the others report spent raises here instead of reading as
-      spent. The claim leg then reads the recorded outpoint from its transaction, which does not show
-      it unspent.
+    * fail its reads, so that a covenant the others report spent is not concluded spent. The claim
+      leg then reads the recorded outpoint from its transaction, which does not show it unspent.
     """
 
     def __init__(self, clients: Sequence[Any], *, read_timeout_s: float = READ_TIMEOUT_S) -> None:
@@ -135,11 +156,14 @@ class ClaimRxdClient:
         if not merged and failures:
             # The text is fixed apart from exception type names: a caller reads the phrase for an
             # absent covenant out of this message, and a server's error text could carry it.
-            raise NetworkError(
+            error = NetworkError(
                 f"{len(failures)} of {len(self._clients)} operators failed to list the UTXOs and the rest "
                 f"listed none; absence is not established ({', '.join(failures)})"
             )
-        return list(merged.values())
+            error.answered_empty = len(answers)  # type: ignore[attr-defined]
+            raise error
+        views = [{(f"{r.tx_hash}:{r.tx_pos}".lower(), int(r.value)) for r in records} for records in answers]
+        return _Listing(list(merged.values()), views=views, failed=len(failures))
 
     async def get_transaction_verbose(self, txid: Any) -> dict[str, Any]:
         answers, failures = await self._ask_all("get_transaction_verbose", txid)

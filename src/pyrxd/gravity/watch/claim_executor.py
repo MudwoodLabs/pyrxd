@@ -107,20 +107,17 @@ MAINNET_DUST_CEILING_PHOTONS = 10_000
 #: claim is also rebuilt once per new block (``ClaimExecutor._near_deadline``).
 SECOND_OPINION_RESEND_TICKS = 10
 
-#: For a covenant whose listing failed: the claims built and not taken by the broadcast client,
+#: For a covenant not shown unspent (``UnlistedOutpoint``): the claims built and not taken by the broadcast client,
 #: whatever the reason (a refusal, a transport failure, another txid, a TLS pin mismatch, a
 #: cancelled tick, or only a second-opinion server taking it), after which a new fee input is taken
 #: for it only near the deadline: once per new block, or after ``second_opinion_resend_ticks`` ticks
-#: of re-sending since the last build. Every other tick re-sends the bytes already built. The count
-#: ends when the broadcast client takes (or already has) a claim, or when a listing answers. An
-#: attempt that builds no claim is not counted. Two, because the first claim may have gone untaken
-#: because of its fee input.
+#: of re-sending since the last build. Every other tick re-sends the bytes already built. When two
+#: or more servers answer without the output and fewer than two list it, no new fee input is taken
+#: past this count, near the deadline or not. The count ends when the broadcast client takes (or
+#: already has) a claim, or when a listing shows the output from enough operators. An attempt that
+#: builds no claim is not counted. Two, because the first claim may have gone untaken because of
+#: its fee input.
 UNLISTED_UNTAKEN_LIMIT = 2
-
-#: Added to a refusal's outcome and page text when the covenant's listing failed.
-_NOT_SHOWN_UNSPENT = (
-    "; the covenant was not shown unspent (its listing failed) and may already be spent: check it on chain"
-)
 
 # Test/regtest networks (no real value) == the audit-cleared set. Aliased so the executor's value-bearing
 # seam is named for its own intent, not the (now-advisory) audit gate (security panel #244): editing the
@@ -438,7 +435,7 @@ class ClaimExecutor:
         # one small entry per covenant this process has claimed, and a tower restart clears them.
         self._built_at: dict[str, tuple[int, int]] = {}
         self._near_logged: set[str] = set()
-        # By covenant outpoint, while its listing fails: how many claims were built that the
+        # By covenant outpoint, while it is not shown unspent: how many claims were built that the
         # broadcast client has not taken, and the last one's bytes (UNLISTED_UNTAKEN_LIMIT). And the
         # ticks that only re-sent since the last build. In memory only, like the holds.
         self._untaken: dict[str, tuple[int, bytes]] = {}
@@ -603,7 +600,7 @@ class ClaimExecutor:
         from pyrxd.gravity.radiant_leg import UnlistedOutpoint
 
         unlisted = isinstance(outpoint, UnlistedOutpoint)
-        unchecked = _NOT_SHOWN_UNSPENT if unlisted else ""
+        unchecked = outpoint.note if unlisted else ""
         if not unlisted:
             self._end_untaken(outpoint)
         # MEMPOOL-AWARE idempotency (review HIGH, the stronger guard alongside the SeenStore below):
@@ -638,7 +635,8 @@ class ClaimExecutor:
             if await _maybe_await(self._seen.has_seen, seen_key):
                 return ExecOutcome.DECLINED, _why(
                     "awaiting_confirmation",
-                    "claim already broadcast for this covenant (awaiting confirmation) — idempotent no-op",
+                    "claim already broadcast for this covenant: it was accepted earlier and has not been checked "
+                    "since — idempotent no-op",
                 )
         try:
             single_node_confs = await leg.chain_io.confirmations(outpoint.split(":")[0])
@@ -699,11 +697,12 @@ class ClaimExecutor:
         # reported too deep gives no new block); otherwise the bytes already built are re-sent.
         if self._at_untaken_limit(outpoint):
             ticks = self._ticks_since_build.get(outpoint, 0)
-            if not (near and (new_block or ticks >= self._resend_ticks)):
+            stop = unlisted and outpoint.no_new_input
+            if stop or not (near and (new_block or ticks >= self._resend_ticks)):
                 self._ticks_since_build[outpoint] = ticks + 1
                 sent, kind, said = await self._send_unlisted(swap_id, outpoint, leg)
                 if sent is not ExecOutcome.BROADCAST:
-                    said += _NOT_SHOWN_UNSPENT
+                    said += unchecked
                 return sent, _why(kind, said)
         # A hold whose re-sends ran out (0 left) keeps its bytes but is due a rebuild.
         elif held is not None and held[1] > 0 and (not near or not new_block):
@@ -721,14 +720,14 @@ class ClaimExecutor:
                 txid = await leg.claim_asset(record, bytes(p))
             except BaseException as exc:
                 # The leg sets ``unlisted_claim`` on whatever the broadcast raised: the claim's
-                # bytes, or None when the listing answered for the build. Without it, no claim
-                # was built.
+                # bytes, or None when its listing showed the covenant unspent for the build.
+                # Without it, no claim was built.
                 if hasattr(exc, "unlisted_claim"):
                     if exc.unlisted_claim is None:
                         self._end_untaken(outpoint)
                     else:
                         self._count_untaken(outpoint, exc.unlisted_claim)
-                        unchecked = _NOT_SHOWN_UNSPENT
+                        unchecked = getattr(exc, "unlisted_note", unchecked)
                 raise
         except asyncio.CancelledError as exc:
             # The tick was cancelled during the broadcast client's send (corroborate_acceptance), or while
@@ -1022,12 +1021,13 @@ class ClaimExecutor:
         )
 
     def _at_untaken_limit(self, outpoint: str) -> bool:
-        """Whether :data:`UNLISTED_UNTAKEN_LIMIT` claims built for *outpoint*, while its listing
-        failed, have not been taken by the broadcast client."""
+        """Whether :data:`UNLISTED_UNTAKEN_LIMIT` claims built for *outpoint*, while it was not
+        shown unspent, have not been taken by the broadcast client."""
         return self._untaken.get(outpoint, (0,))[0] >= UNLISTED_UNTAKEN_LIMIT
 
     def _count_untaken(self, outpoint: str, raw: bytes) -> None:
-        """Count a claim built, while the listing failed, that the broadcast client did not take."""
+        """Count a claim built, while the covenant was not shown unspent, that the broadcast client
+        did not take."""
         self._untaken[outpoint] = (self._untaken.get(outpoint, (0,))[0] + 1, raw)
         self._ticks_since_build.pop(outpoint, None)
 
@@ -1044,8 +1044,8 @@ class ClaimExecutor:
         self._held[outpoint] = (raw, self._resend_ticks)
 
     async def _send_unlisted(self, swap_id: str, outpoint: str, leg: Any) -> tuple[ExecOutcome, str, str]:
-        """Re-send the held claim, then the last one built if it differs, for a covenant whose
-        listing failed. Takes no fee input. Stops only when the broadcast client takes one; one that
+        """Re-send the held claim, then the last one built if it differs, for a covenant not shown
+        unspent. Takes no fee input. Stops only when the broadcast client takes one; one that
         only a second-opinion server takes is held and the next is still sent. Returns the outcome,
         the reason's kind and its text; the kind is ``broadcast_failed`` when a send failed with
         anything but a refusal or another txid, a TLS pin mismatch included."""
@@ -1354,5 +1354,5 @@ def _is_missing_utxo(exc: Exception) -> bool:
     """True ONLY if a NetworkError signals an ABSENT covenant UTXO (the SPK has no live UTXO = spent/
     settled or not-yet-funded), vs a transient read fault OR a fail-closed anomaly (a value mismatch, which
     must NOT read as benign settlement; several matches are selected, never raised). Matches the exact 'no
-    UTXO found' message radiant_leg raises at find_covenant_utxo (radiant_leg.py:818), not the mismatch."""
+    UTXO found' message radiant_leg raises at find_covenant_utxo (radiant_leg.py:872), not the mismatch."""
     return "no utxo found" in str(exc).lower()

@@ -570,7 +570,7 @@ def test_1_armed_one_claim_lands_pays_the_taker_and_spends_one_fee_input(stack, 
     declines = [line for line in said.splitlines() if "autonomous claim DECLINED for swap-1:" in line]
     assert len(declines) >= 8, said
     for line in declines:
-        assert "awaiting confirmation" in line or "already spent" in line, line
+        assert "not been checked since" in line or "already spent" in line, line
     assert net.unknown == [] and any(path.endswith("/hex") for path in net.hits), net.unknown
     _assert_the_claim(swap, txid)
     assert int(stack.node.cli("getrawtransaction", txid, "true")["confirmations"]) >= 1  # type: ignore[index]

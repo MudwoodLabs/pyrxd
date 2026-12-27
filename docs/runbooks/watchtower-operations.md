@@ -295,29 +295,50 @@ record.
   given below: a budget that runs out during every send does stop the claim.
 - One lying Esplora of three neither causes nor stops a claim.
 
-**When the covenant cannot be listed** (no server lists it and at least one listing fails), the
-tower reads the recorded outpoint from its transaction and can still claim, but it cannot tell whether
-the output is already spent. Once it has built two claims that the first server has not taken, it
-takes a new fee input only near the deadline (once per new block, or after ten ticks of re-sending)
-and otherwise re-sends the claims it has. The page says to check the covenant on chain.
+**When the covenant is not shown unspent.** That is when fewer than two operators list the recorded
+outpoint: no listing shows it and at least one listing fails (the tower then reads it from its
+transaction), or only one server lists it. The tower can still claim, but it cannot tell whether the
+output is already spent. Once it has built two claims that the first server has not taken, it takes a
+new fee input only near the deadline (once per new block, or after ten ticks of re-sending) and
+otherwise re-sends the claims it has. When two or more servers answer without the output, it takes
+no further fee input for it, near the deadline or not; the claims it has are still re-sent. The page
+says which case it is and to check the covenant on chain.
+
+What this still costs: a settled swap (record still open) whose covenant one server still lists can
+use **two fee inputs per run of the process**, when two other operators answer without it. With only
+one other answering (two operators, or a third that fails), it can use a fee input per block near the
+deadline, up to the cap.
+
+**A claim that was accepted and then lost.** Once every check says a claim was accepted, the running
+tower marks it and does not send it again, even if it later leaves every mempool. The page then says
+the claim "was accepted earlier and has not been checked since". **Check on chain** that the claim is
+mined or still in a mempool. If it is not and the covenant is still unspent, **restart the tower**:
+it forgets the mark and sends a claim again (with a new fee input).
 
 **Tick budget.** An armed tower gives each ElectrumX and Esplora request 10 s. Swaps are read one
 after another, and a tick over the budget is cancelled: no heartbeat, and swaps not yet reached get
-no claim and no page. Measured with fakes, one server hanging on every call:
+no claim and no page. Measured with fakes, one server hanging on every call, the slowest case of the
+first ElectrumX server or the first Esplora:
 
-| Active swaps | All due | Only the last due |
-|---|---|---|
-| 1 | 100 s | 100 s |
-| 2 | 200 s | 120 s |
-| 3 | 300 s | 140 s |
+| Active swaps | All due, listed | All due, no server lists it | Only the last due, listed | Only the last due, no server lists it |
+|---|---|---|---|---|
+| 1 | 100 s | 120 s | 100 s | 120 s |
+| 2 | 200 s | 240 s | 120 s | 140 s |
+| 3 | 300 s | 360 s | 140 s | 160 s |
 
-The figures are for the first Esplora hanging, the slowest case measured. A tick also reads ended
-records that still wait for their one-time check (swaps an older pyrxd ended), at most 5 a tick; each
-added 20 s (one active swap and 5 of them: 200 s). **Set `--tick-timeout-s` above 100 s for each
-active swap plus 20 s for each such record, counting at most 5**; the default,
-4 x `--poll-interval-s` = 120 s, covers one swap with no such record. The tower counts both, at start and
-at each tick, and warns when the budget is below that figure. Two servers hanging at once, or arming inside a tick, can exceed it.
-The figures were measured with the covenant listing answering.
+A tick also reads ended records that still wait for their one-time check (swaps an older pyrxd
+ended), at most 5 a tick; each added 20 s with an Esplora hanging and the covenant listed (one active
+swap and 5 of them: 200 s). **Set `--tick-timeout-s` to at least 120 s for each active swap plus
+20 s for each such record, counting at most 5.** The armed default is 4 x `--poll-interval-s` or
+160 s, whichever is greater, which covers one swap with at most two such records by that rule. The
+tower counts both, at start and at each tick, and warns when the budget is below that figure. Two
+servers hanging at once, or arming inside a tick, can exceed it.
+
+**Heartbeat age.** A tick's heartbeat comes when it ends, so two beats can be a tick budget plus a
+poll interval apart: 190 s at the armed defaults, over the 180 s used in the commands below. For an
+armed tower run the dead-man's-switch and the escalation monitor with `--max-silence-s 240`, and give
+the tower `--deadman-max-silence-s 240`; with a larger `--tick-timeout-s`, keep all three above it
+plus the poll interval. Otherwise the tower warns at start, and one slow tick can page it down.
 
 **With `--refund-spk` as well.** The two act on different swaps and different decisions: the refund
 sends your pre-signed BTC refund, the claim sends the Radiant covenant claim. Each keeps its own
@@ -371,7 +392,7 @@ a window (the safety window in blocks, at the shorter of the policy's block inte
 count, `claim_race:declined:awaiting_confirmation:1`, then `claim_race:declined:awaiting_confirmation:2`
 and so on, and pages again. Each outcome counts from the first tick it appeared on for that swap, and a
 tower restart starts the counts over (ACKs are not kept across a restart either, so it pages again). `claim_race:declined:awaiting_confirmation` means the tower already broadcast a
-claim for this covenant and it has not confirmed. A server can accept the claim, answer with its
+claim for this covenant; it has not checked it since. A server can accept the claim, answer with its
 txid and drop it, and the tower does not re-send a claim it marked as broadcast, so check that the
 claim txid is known to a node you trust.
 
@@ -419,8 +440,8 @@ first two at startup; honor the third when sizing swaps.
    poll interval is at or beyond the dead-man's-switch window, the heartbeat is stale by the time the
    watchdog looks and it **false-pages CRITICAL every cycle** — alert fatigue that hides a real outage.
    Keep a wide margin (e.g. poll 30s, max-silence 180s).
-2. **A tick must fit inside the safety window.** `tick_timeout_s` (defaults to `4 × poll-interval-s`)
-   must be well under `--safety-window-blocks × --rxd-block-interval-s`; otherwise a single slow tick
+2. **A tick must fit inside the safety window.** `tick_timeout_s` (defaults to `4 × poll-interval-s`,
+   and to at least 160 s with `--arm-claim`; see "Tick budget") must be well under `--safety-window-blocks × --rxd-block-interval-s`; otherwise a single slow tick
    can page *after* the window it was meant to protect.
 3. **`--max-silence-s` < the tightest in-flight `(deadline − safety_window)`.** A tower that is silent
    for longer than a swap's remaining slack is, for that swap, indistinguishable from down — size your

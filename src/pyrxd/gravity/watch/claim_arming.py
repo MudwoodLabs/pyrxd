@@ -33,6 +33,7 @@ from pyrxd.security.errors import NetworkError, ValidationError
 __all__ = [
     "ARM_TIMEOUT_S",
     "CLAIM_CLIENT_TIMEOUT_S",
+    "CLAIM_TICK_DEFAULT_S",
     "CLAIM_TICK_WORST_CASE_S",
     "ENDED_RECORD_WORST_CASE_S",
     "ArmedClaimExecutor",
@@ -51,12 +52,14 @@ ARM_TIMEOUT_S = 45.0
 CLAIM_CLIENT_TIMEOUT_S = 10.0
 #: How long one chain proof waits for one server.
 _PROOF_TIMEOUT_S = 10.0
-#: An armed claim tick over ONE swap with one server hanging on every call: ten waits of
-#: :data:`CLAIM_CLIENT_TIMEOUT_S`, the longest such tick ``tests/test_watchtower_arm_claim.py``
-#: measures (the first Esplora hanging; a hanging Radiant operator costs less). With two and three
-#: swaps all due it measures that much per swap. It does not cover two servers hanging at once, or an
-#: arming attempt made inside the same tick.
-CLAIM_TICK_WORST_CASE_S = 10 * CLAIM_CLIENT_TIMEOUT_S
+#: An armed claim tick over ONE swap with one server hanging on every call: twelve waits of
+#: :data:`CLAIM_CLIENT_TIMEOUT_S`, the longest such tick the armed-claim tests measure (no server
+#: lists the covenant and the first ElectrumX server hangs; with the covenant listed, ten waits,
+#: the first Esplora hanging). With two and three swaps all due it measures that much per swap. It
+#: does not cover two servers hanging at once, or an arming attempt made inside the same tick.
+CLAIM_TICK_WORST_CASE_S = 12 * CLAIM_CLIENT_TIMEOUT_S
+#: The least default tick budget of an armed tower (``--tick-timeout-s`` not given).
+CLAIM_TICK_DEFAULT_S = 160.0
 #: What one ended record adds to that tick: two waits, measured with one Esplora hanging. A tick reads at most :data:`~pyrxd.gravity.watch.adapters.LEGACY_CHECKS_PER_TICK` of them.
 ENDED_RECORD_WORST_CASE_S = 2 * CLAIM_CLIENT_TIMEOUT_S
 
