@@ -347,14 +347,13 @@ async def test_a_reply_that_cannot_be_handled_fails_the_call_and_leaves_no_socke
 
     async with websockets.serve(handle, "127.0.0.1", 0) as server:
         url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
-        client = ElectrumXClient([url], allow_insecure=True, timeout=5)
-        loop = asyncio.get_running_loop()
+        # A call left waiting fails with "timed out", so the message tells the two apart without a clock.
+        client = ElectrumXClient([url], allow_insecure=True, timeout=20)
         for _ in range(20):
-            started = loop.time()
             with pytest.raises(NetworkError) as failed:
                 await client.get_tip_height()
             said = "could not be handled" if reply == "unhashable error code" else "to parse"
-            assert said in str(failed.value) and loop.time() - started < 2, failed.value
+            assert said in str(failed.value), failed.value
         assert await settled(1), len(opened)
         await client.close()
         assert await settled(0), len(opened)
