@@ -96,6 +96,7 @@ from pyrxd.gravity.watch.claim_arming import (
     CLAIM_CLIENT_TIMEOUT_S,
     CLAIM_TICK_DEFAULT_S,
     ArmedClaimExecutor,
+    BoundedElectrumXClient,
     TickBudgetWarning,
     build_claim_executor,
     warn_missing_contexts,
@@ -381,6 +382,8 @@ async def _build_rxd_source(
         client = await stack.enter_async_context(
             ElectrumXClient(group_urls, allow_insecure=args.allow_insecure, **timeout)
         )
+        if args.arm_claim:
+            client = BoundedElectrumXClient(client, CLAIM_CLIENT_TIMEOUT_S)
         if electrumx_clients is not None:
             electrumx_clients.append(client)
         sources.append(ElectrumRxdChainSource(client))

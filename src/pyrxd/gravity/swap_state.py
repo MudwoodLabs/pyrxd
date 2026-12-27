@@ -1136,6 +1136,9 @@ class SwapRecord:
                 raise ValidationError("push_signer must be a lower-case 0x-prefixed 20-byte hex address")
         if self.radiant_covenant_outpoint is not None and not isinstance(self.radiant_covenant_outpoint, str):
             raise ValidationError("radiant_covenant_outpoint must be a str or None")
+        if self.radiant_covenant_outpoint is not None:
+            # A txid reads the same in either case; every reader compares it in lower case.
+            object.__setattr__(self, "radiant_covenant_outpoint", self.radiant_covenant_outpoint.lower())
         if self.radiant_covenant_spk_hex is not None:
             if not isinstance(self.radiant_covenant_spk_hex, str):
                 raise ValidationError("radiant_covenant_spk_hex must be a str or None")

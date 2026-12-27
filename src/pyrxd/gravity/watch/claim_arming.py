@@ -12,6 +12,7 @@ outpoint. Every other due claim is declined with a reason the page carries.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from collections.abc import Awaitable, Callable, Sequence
@@ -28,7 +29,7 @@ from pyrxd.gravity.watch.claim_fee_pool import load_claim_fee_pool
 from pyrxd.gravity.watch.decide import Decision
 from pyrxd.gravity.watch.executor import ExecOutcome, ExecReason, take_exec_reason
 from pyrxd.network.electrumx import verified_broadcast_txid
-from pyrxd.security.errors import NetworkError, ValidationError
+from pyrxd.security.errors import NetworkError, TransportError, ValidationError
 
 __all__ = [
     "ARM_TIMEOUT_S",
@@ -37,6 +38,7 @@ __all__ = [
     "CLAIM_TICK_WORST_CASE_S",
     "ENDED_RECORD_WORST_CASE_S",
     "ArmedClaimExecutor",
+    "BoundedElectrumXClient",
     "ChainProvenClient",
     "TickBudgetWarning",
     "WrongChainError",
@@ -48,24 +50,52 @@ logger = logging.getLogger(__name__)
 
 #: How long one arming attempt (the chain proof and the fee pool load) may take.
 ARM_TIMEOUT_S = 45.0
-#: The per-request timeout of the tower's ElectrumX and Esplora reads when the claim is armed.
+#: The limit on each ElectrumX call and Esplora request of the tower when the claim is armed.
 CLAIM_CLIENT_TIMEOUT_S = 10.0
 #: How long one chain proof waits for one server.
 _PROOF_TIMEOUT_S = 10.0
-#: An armed claim tick over ONE swap with one server hanging on every call: twelve waits of
-#: :data:`CLAIM_CLIENT_TIMEOUT_S`, the longest such tick the armed-claim tests measure (no server
-#: lists the covenant and the first ElectrumX server hangs; with the covenant listed, ten waits,
-#: the first Esplora hanging). With two and three swaps all due it measures that much per swap. It
-#: does not cover two servers hanging at once, or an arming attempt made inside the same tick.
-CLAIM_TICK_WORST_CASE_S = 12 * CLAIM_CLIENT_TIMEOUT_S
+#: An armed claim tick over ONE swap with one server slow or hanging on every call: sixteen waits of
+#: :data:`CLAIM_CLIENT_TIMEOUT_S`. The longest such tick measured with fakes is fifteen (no server
+#: lists the covenant and the first ElectrumX server takes just under the limit over each call), so
+#: one wait is margin; with the covenant listed it is ten. With two and three swaps all due it
+#: measured fifteen per swap. It does not cover two servers slow at once, or an arming attempt made
+#: inside the same tick.
+CLAIM_TICK_WORST_CASE_S = 16 * CLAIM_CLIENT_TIMEOUT_S
 #: The least default tick budget of an armed tower (``--tick-timeout-s`` not given).
 CLAIM_TICK_DEFAULT_S = 160.0
-#: What one ended record adds to that tick: two waits, measured with one Esplora hanging. A tick reads at most :data:`~pyrxd.gravity.watch.adapters.LEGACY_CHECKS_PER_TICK` of them.
-ENDED_RECORD_WORST_CASE_S = 2 * CLAIM_CLIENT_TIMEOUT_S
+#: What one ended record adds to that tick: three waits, measured with the first ElectrumX server
+#: slow. A tick reads at most :data:`~pyrxd.gravity.watch.adapters.LEGACY_CHECKS_PER_TICK` of them.
+ENDED_RECORD_WORST_CASE_S = 3 * CLAIM_CLIENT_TIMEOUT_S
 
 
 class WrongChainError(ValidationError):
     """A server is not on the chain the tower declares."""
+
+
+class BoundedElectrumXClient:
+    """*client* with one limit of *timeout_s* on each call, connecting included.
+
+    Past it the call raises ``TransportError``, as the client's own timeout does. The client's own
+    ``timeout`` applies separately to connecting, sending and waiting for the reply.
+    """
+
+    def __init__(self, client: Any, timeout_s: float) -> None:
+        self._client = client
+        self._timeout_s = timeout_s
+
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self._client, name)
+        if not inspect.iscoroutinefunction(value):
+            return value
+
+        async def bounded(*args: Any, **kwargs: Any) -> Any:
+            try:
+                async with asyncio.timeout(self._timeout_s):
+                    return await value(*args, **kwargs)
+            except TimeoutError:
+                raise TransportError("ElectrumX request timed out") from None
+
+        return bounded
 
 
 class ChainProvenClient:
@@ -325,7 +355,7 @@ class TickBudgetWarning:
         if self._budget_s < needed:
             logger.warning(
                 "tick budget %.0f s is below the %.0f s an armed claim tick can take with %d active swap(s) "
-                "all due, %d ended record(s) still read and one server hanging; raise --tick-timeout-s",
+                "all due, %d ended record(s) still read and one server slow; raise --tick-timeout-s",
                 self._budget_s,
                 needed,
                 swaps,

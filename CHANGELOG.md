@@ -17,7 +17,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   except one on the same machine. `pyrxd-claim-context` writes the per-swap context it reads.
   If no listing shows the recorded covenant outpoint and at least one fails, it claims from the
   outpoint's transaction. It refuses a testnet-encoded fee WIF on mainnet. With `--arm-claim` and no
-  `--tick-timeout-s`, the tick budget is 4 x the poll interval or 160 s, whichever is greater; run
+  `--tick-timeout-s`, the tick budget is 4 x the poll interval or 160 s, whichever is greater. Each
+  ElectrumX call, connecting included, ends within 10 s, and txids are compared without regard to
+  case. Run
   the dead-man's-switch with a longer `--max-silence-s` to match (the runbook says 240).
   The swap stack has had no external audit, and this path has not been shown to work on mainnet. See
   `docs/runbooks/watchtower-operations.md`, "Arming the autonomous claim".
@@ -56,6 +58,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   them a claim the broadcast client gave no usable reply about (unreachable or timed out); if one
   takes it, the claim is held and re-sent, not marked seen. It needs a broadcast client run by one
   operator.
+- **`ElectrumXClient` returns txids in lower case** from `get_utxos`, `get_history` and
+  `get_transaction_verbose`, whatever case the server used, and `SwapRecord` stores
+  `radiant_covenant_outpoint` in lower case.
 - **A covenant with a large UTXO listing is still found.** `ElectrumXClient` accepts replies up to
   its own 10 MB limit (the websocket library's 1 MiB default applied before), counts that limit in
   bytes, and refuses a larger reply with "exceeds maximum allowed size". When the listing for a
@@ -78,7 +83,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ends when a listing shows the outpoint from two operators or the broadcast client accepts (or
   already has) a claim. An attempt that builds no claim (an exhausted pool, a fee input below
   the relay floor, a failed covenant read) is not counted. A settled swap whose covenant one server
-  still lists can still use two fee inputs per run.
+  still lists can still use two fee inputs, so size the fee cap for two per settled swap whose record
+  is still open; a swap claimed during the run can use three, counting the real claim. Two operators
+  wrong at once about a live covenant can stop new fee inputs for it after two untaken claims.
   The page says the covenant was not shown
   unspent and may already be spent. The count is in memory, so a restart starts it again.
 - **A covenant claim sent but not confirmed is re-sent when the covenant cannot be read**, with the

@@ -531,6 +531,8 @@ async def mempool_space_outspend_status(
     # `/`, `?` or `#` is a path-injection primitive.
     if not (isinstance(spender, str) and len(spender) == 64 and _is_hex64(spender)):
         spender = None
+    else:
+        spender = spender.lower()  # compared with txids computed here, which are lower case
     status = data.get("status") if spent else None
     confirmed = isinstance(status, dict) and status.get("confirmed") is True
     return spent, spender, confirmed

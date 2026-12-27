@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 from pyrxd.hash import hash256
@@ -57,8 +58,8 @@ class ClaimRxdClient:
       unchanged, and a reply naming another txid raises ``BroadcastEchoMismatch``.
     * :meth:`get_transaction` asks every operator at once and returns the first bytes that hash to
       the txid. A failed read or any other answer is passed over.
-    * :meth:`get_utxos` returns the union of every operator's list, with how many operators
-      failed, list each entry and answered without it. An empty union with a failed client raises
+    * :meth:`get_utxos` returns the union of every operator's list, txids in lower case, with how
+      many operators failed, list each entry and answered without it. An empty union with a failed client raises
       instead of returning ``[]``; the error carries how many answered.
     * :meth:`get_transaction_verbose` returns the reply reporting the greatest depth.
     * :meth:`get_tip_height` returns the highest height any operator reports.
@@ -141,10 +142,11 @@ class ClaimRxdClient:
         merged: dict[tuple[str, int, int], UtxoRecord] = {}
         for records in answers:
             for record in records:
-                key = (str(record.tx_hash).lower(), int(record.tx_pos), int(record.value))
+                txid = str(record.tx_hash).lower()
+                key = (txid, int(record.tx_pos), int(record.value))
                 seen = merged.get(key)
                 if seen is None:
-                    merged[key] = record
+                    merged[key] = replace(record, tx_hash=txid)
                     continue
                 heights = [int(h) for h in (seen.height, record.height) if int(h) > 0]
                 merged[key] = UtxoRecord(

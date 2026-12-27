@@ -715,6 +715,8 @@ class ElectrumXClient:
                 f"verbose transaction response does not identify the requested txid {str(txid)[:16]}… "
                 "(missing or mismatched 'txid'); fail-closed"
             )
+        if echoed != str(txid):
+            result = {**result, "txid": str(txid)}
         return result
 
     async def get_transaction_merkle_branch(self, txid: Txid, height: BlockHeight) -> TxMerkleBranch:
@@ -851,7 +853,8 @@ class ElectrumXClient:
         """Return the list of UTXOs for *script_hash*.
 
         Accepts ``Hex32``, raw ``bytes`` (length 32), or a hex ``str``
-        (length 64). Each UTXO is returned as a typed :class:`UtxoRecord`.
+        (length 64). Each UTXO is returned as a typed :class:`UtxoRecord`, its ``tx_hash`` in
+        lower case.
         """
         script_hash = _coerce_hex32(script_hash)
         result = await self._call("blockchain.scripthash.listunspent", [script_hash.hex()])
@@ -872,7 +875,7 @@ class ElectrumXClient:
             # another for returning the truth. See ``pyrxd.security.types``.
             return [
                 UtxoRecord(
-                    tx_hash=hex_str(item["tx_hash"], nbytes=32),
+                    tx_hash=hex_str(item["tx_hash"], nbytes=32).lower(),
                     tx_pos=nonneg_int(item["tx_pos"]),
                     # `Photons` range-checks against Radiant MAX_MONEY; `PhotonValue` tags the
                     # UNIT so a token count cannot be stored here. The tag is free — see
@@ -902,7 +905,7 @@ class ElectrumXClient:
             # reports 0 / -1 for an unconfirmed tx), so only non-numeric and non-finite shapes
             # are refused here.
             return [
-                {"tx_hash": hex_str(item["tx_hash"], nbytes=32), "height": finite_int(item["height"])}
+                {"tx_hash": hex_str(item["tx_hash"], nbytes=32).lower(), "height": finite_int(item["height"])}
                 for item in result
             ]
         except (KeyError, TypeError, ValueError):

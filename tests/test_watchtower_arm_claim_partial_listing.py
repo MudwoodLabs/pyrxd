@@ -237,7 +237,7 @@ def test_a_covenant_two_servers_list_gets_a_new_fee_input_each_tick(tmp_path, mo
 @pytest.mark.parametrize(
     ("listing", "why"),
     [
-        (["", "fails", "fails"], "its listing failed"),
+        (["", "fails", "fails"], "one server lists it and 2 could not list"),
         (["", "hides", "fails"], "listed by one server only while 1 other(s) answer without it"),
     ],
 )

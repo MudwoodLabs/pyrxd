@@ -1292,7 +1292,7 @@ def _budget_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.getMessage().startswith("tick budget")]
 
 
-@pytest.mark.parametrize(("budget", "warns"), [("99", True), ("120", False)])
+@pytest.mark.parametrize(("budget", "warns"), [("159", True), ("160", False)])
 async def test_a_tick_budget_too_small_for_one_swap_is_warned_about(world, caplog, budget, warns) -> None:
     world.swap()
     assert await w._amain(world.argv("--tick-timeout-s", budget)) == 0
@@ -1336,7 +1336,7 @@ def test_the_tick_budget_warning_follows_the_number_of_active_swaps(world, monke
     _ticks(monkeypatch, 5, before)
     assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
     (said,) = _budget_warnings(caplog)
-    assert "240 s" in said and "2 active swap(s)" in said, said
+    assert "320 s" in said and "2 active swap(s)" in said, said
 
 
 # --------------------------------------------------------------------------- outputs that fail their proof

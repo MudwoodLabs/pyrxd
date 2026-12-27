@@ -270,8 +270,11 @@ first in each group. The check of the creating transaction does not show that an
 unspent. **At the next restart, remove outputs the tower has spent from the command line.** A spent
 one that gets used costs one refused claim attempt and its value against the cap in that run. When
 fewer than two operators list the good outputs while the tower arms (one is down or hides them, or the
-wallet's listing is too long to read), spent outputs can come first, so **let the cap cover every named
-output that may already be spent, plus one good one.**
+wallet's listing is too long to read), spent outputs can come first. A settled swap whose record is
+still open can also use two fee inputs in this run (see below). So **let the cap cover every named output
+that may already be spent, plus one good one, plus two for each settled swap whose record is still
+open.** For example, with one such swap whose covenant one server still lists, two named inputs both go
+to it and the next swap is not claimed; with three the next swap is claimed.
 
 After a claim is mined the record still reads as open, so the tower keeps paging that the covenant is
 spent. An ACK holds that page for at most the safety window (`--safety-window-blocks` times
@@ -283,7 +286,7 @@ record.
 - It cannot redirect the asset, and it cannot make the tower claim when no BTC claim of the HTLC
   carries the preimage.
 - With three or more Radiant operators, one that hides, invents, under-reports, refuses, drops or
-  hangs does not stop the claim (with the fee cap sized as above). **With exactly two (the shipped default), one that gives no answer
+  hangs does not stop the claim (with the fee cap sized as above and the tick budget given below). **With exactly two (the shipped default), one that gives no answer
   stops it**, because the tower's RXD quorum is two: the swap pages a reconcile error. Add a third
   operator, or your own node with `--rxd-include-node`, to have one to spare.
 - One that over-reports the covenant's depth makes the window read as closing, so the tower pages
@@ -305,34 +308,38 @@ no further fee input for it, near the deadline or not; the claims it has are sti
 says which case it is and to check the covenant on chain.
 
 What this still costs: a settled swap (record still open) whose covenant one server still lists can
-use **two fee inputs per run of the process**, when two other operators answer without it. With only
-one other answering (two operators, or a third that fails), it can use a fee input per block near the
-deadline, up to the cap.
+use **two fee inputs**, when two other operators answer without it; a swap the tower claimed during
+the run can use three, counting the input of the real claim. With only one other answering (two
+operators, or a third that fails), it can use a fee input per block near the deadline, up to the cap.
+
+**Known limit: two servers wrong at once.** If two operators both answer without a covenant that is
+still unspent, then after two claims the first server has not taken the tower takes no new fee input
+for it.
 
 **A claim that was accepted and then lost.** Once every check says a claim was accepted, the running
 tower marks it and does not send it again, even if it later leaves every mempool. The page then says
 the claim "was accepted earlier and has not been checked since". **Check on chain** that the claim is
 mined or still in a mempool. If it is not and the covenant is still unspent, **restart the tower**:
-it forgets the mark and sends a claim again (with a new fee input).
+it forgets the mark and sends a claim again.
 
-**Tick budget.** An armed tower gives each ElectrumX and Esplora request 10 s. Swaps are read one
-after another, and a tick over the budget is cancelled: no heartbeat, and swaps not yet reached get
-no claim and no page. Measured with fakes, one server hanging on every call, the slowest case of the
-first ElectrumX server or the first Esplora:
+**Tick budget.** An armed tower gives each ElectrumX call (connecting included) and each Esplora
+request 10 s. Swaps are read one after another, and a tick over the budget is cancelled: no heartbeat,
+and swaps not yet reached get no claim and no page. Measured with fakes, the slowest case of the first
+ElectrumX server hanging or taking just under 10 s over each call, or the first Esplora hanging:
 
 | Active swaps | All due, listed | All due, no server lists it | Only the last due, listed | Only the last due, no server lists it |
 |---|---|---|---|---|
-| 1 | 100 s | 120 s | 100 s | 120 s |
-| 2 | 200 s | 240 s | 120 s | 140 s |
-| 3 | 300 s | 360 s | 140 s | 160 s |
+| 1 | 100 s | 150 s | 100 s | 150 s |
+| 2 | 200 s | 300 s | 130 s | 180 s |
+| 3 | 300 s | 450 s | 160 s | 210 s |
 
 A tick also reads ended records that still wait for their one-time check (swaps an older pyrxd
-ended), at most 5 a tick; each added 20 s with an Esplora hanging and the covenant listed (one active
-swap and 5 of them: 200 s). **Set `--tick-timeout-s` to at least 120 s for each active swap plus
-20 s for each such record, counting at most 5.** The armed default is 4 x `--poll-interval-s` or
-160 s, whichever is greater, which covers one swap with at most two such records by that rule. The
-tower counts both, at start and at each tick, and warns when the budget is below that figure. Two
-servers hanging at once, or arming inside a tick, can exceed it.
+ended), at most 5 a tick; each added 30 s with the first ElectrumX server slow (one active swap and 5
+of them, no listing: 300 s). **Set `--tick-timeout-s` to at least 160 s for each active swap plus 30 s
+for each such record, counting at most 5.** The armed default is 4 x `--poll-interval-s` or 160 s,
+whichever is greater, which covers one swap with no such record by that rule. The tower counts both,
+at start and at each tick, and warns when the budget is below that figure. Two servers slow at once,
+or arming inside a tick, can exceed it.
 
 **Heartbeat age.** A tick's heartbeat comes when it ends, so two beats can be a tick budget plus a
 poll interval apart: 190 s at the armed defaults, over the 180 s used in the commands below. For an

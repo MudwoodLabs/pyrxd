@@ -355,16 +355,18 @@ class UnlistedOutpoint(str):
     """A covenant outpoint that was not shown to be unspent
     (:meth:`RadiantChainIO.find_covenant_utxo`): its listing failed, or too few operators list it.
 
-    ``listed`` is how many operators list it and ``without`` how many answered without it, both 0
-    when the client does not say."""
+    ``listed`` is how many operators list it, ``without`` how many answered without it and
+    ``failed`` how many could not list, each 0 when the client does not say."""
 
     listed: int
     without: int
+    failed: int
 
-    def __new__(cls, outpoint: str, *, listed: int = 0, without: int = 0) -> UnlistedOutpoint:
+    def __new__(cls, outpoint: str, *, listed: int = 0, without: int = 0, failed: int = 0) -> UnlistedOutpoint:
         self = super().__new__(cls, outpoint)
         self.listed = listed
         self.without = without
+        self.failed = failed
         return self
 
     @property
@@ -377,6 +379,8 @@ class UnlistedOutpoint(str):
         """What a page or log adds: why the output was not shown unspent. No server text."""
         if self.listed and self.without:
             why = f"listed by one server only while {self.without} other(s) answer without it"
+        elif self.listed:
+            why = f"one server lists it and {self.failed} could not list"
         elif self.without:
             why = f"a listing failed and {self.without} server(s) answer without it"
         else:
@@ -785,7 +789,7 @@ class RadiantChainIO:
         if callable(register):
             register(bytes(spk))
         utxos = await self._client.get_utxos(hashlib.sha256(bytes(spk)).digest()[::-1])
-        return any(f"{u.tx_hash}:{u.tx_pos}" == outpoint for u in utxos)
+        return any(f"{u.tx_hash}:{u.tx_pos}".lower() == outpoint.lower() for u in utxos)
 
     async def find_covenant_utxo(
         self, spk: bytes, *, expected_value: PhotonValue | None = None, pin_outpoint: str | None = None
@@ -831,6 +835,8 @@ class RadiantChainIO:
         """
         import hashlib
 
+        if pin_outpoint is not None:
+            pin_outpoint = pin_outpoint.lower()  # a txid reads the same in either case
         # A script-hash-keyed client (e.g. SshTrRadiantClient via scantxoutset) can only
         # resolve a script_hash back to its SPK from a registry; an UNregistered covenant
         # SPK scans EMPTY and is misread as "not funded / already spent". A fresh per-swap
@@ -856,7 +862,7 @@ class RadiantChainIO:
             failed
             and pin_outpoint is not None
             and not any(
-                f"{u.tx_hash}:{u.tx_pos}" == pin_outpoint
+                f"{u.tx_hash}:{u.tx_pos}".lower() == pin_outpoint
                 and (expected_value is None or int(u.value) == int(expected_value))
                 for u in listing
             )
@@ -882,7 +888,7 @@ class RadiantChainIO:
             # waits out the CSV and refunds. Once the funded outpoint is known there is nothing to
             # discover: select it and ignore the noise. The value filter above still applies to it,
             # so a record pointing at a wrong-value output is still refused.
-            picked = [u for u in utxos if f"{u.tx_hash}:{u.tx_pos}" == pin_outpoint]
+            picked = [u for u in utxos if f"{u.tx_hash}:{u.tx_pos}".lower() == pin_outpoint]
             if not picked:
                 raise NetworkError(
                     f"the recorded covenant outpoint {pin_outpoint} is not in this scriptPubKey's "
@@ -919,12 +925,13 @@ class RadiantChainIO:
                 utxos[0].height,
             )
         u = utxos[0]
-        outpoint = f"{u.tx_hash}:{u.tx_pos}"
+        outpoint = f"{u.tx_hash}:{u.tx_pos}".lower()
         if failed is not None and pin_outpoint is not None:
             listed = listing.listed_by(outpoint, int(u.value))
             if listed < min(2, listing.clients):
+                without = listing.answered_without(outpoint, int(u.value))
                 outpoint = UnlistedOutpoint(
-                    outpoint, listed=listed, without=listing.answered_without(outpoint, int(u.value))
+                    outpoint, listed=listed, without=without, failed=listing.clients - listed - without
                 )
         return outpoint, PhotonValue(int(u.value)), ChainHeight(int(u.height))
 
