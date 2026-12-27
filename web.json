@@ -284,8 +284,13 @@
     },
     "2026-12-26": {
       "/pyrxd/how-to/run-a-two-host-swap-dry-run.html": 1,
+      "/pyrxd/how-to/use-the-signing-agent.html": 1,
+      "/pyrxd/reference/mutation-survivors/glyphscript.html": 1,
       "/pyrxd/runbooks/watchtower-operations.html": 1,
       "/pyrxd/solutions/logic-errors/radiant-covenant-amount-pin-must-match-funded-carrier.html": 1
+    },
+    "2026-12-27": {
+      "/pyrxd/how-to/use-the-public-testnet.html": 1
     }
   },
   "visits": {
@@ -573,8 +578,13 @@
     },
     "2026-12-26": {
       "/pyrxd/how-to/run-a-two-host-swap-dry-run.html": 1,
+      "/pyrxd/how-to/use-the-signing-agent.html": 1,
+      "/pyrxd/reference/mutation-survivors/glyphscript.html": 1,
       "/pyrxd/runbooks/watchtower-operations.html": 1,
       "/pyrxd/solutions/logic-errors/radiant-covenant-amount-pin-must-match-funded-carrier.html": 1
+    },
+    "2026-12-27": {
+      "/pyrxd/how-to/use-the-public-testnet.html": 1
     }
   }
 }
