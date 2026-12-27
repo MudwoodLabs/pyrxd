@@ -1007,8 +1007,8 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="per-tick watchdog budget; a tick exceeding it is cut short and writes no heartbeat, so a "
-        "persistently slow source shows up as staleness, and the next tick goes on from the swap it was cut in ("
-        "defaults to 4x poll interval, at least 30 s, or "
+        "persistently slow source shows up as staleness, and the next tick goes on from the swap it was cut in, "
+        "or the one after it when that swap was the first of its tick (defaults to 4x poll interval, at least 30 s, or "
         f"{CLAIM_TICK_DEFAULT_S:g} s with --arm-claim). Keep it plus "
         "--poll-interval-s under --deadman-max-silence-s, or one slow tick false-pages the tower DOWN",
     )

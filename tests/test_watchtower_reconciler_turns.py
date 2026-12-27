@@ -129,6 +129,20 @@ def test_a_tick_that_finishes_puts_the_order_back() -> None:
     assert [started for started, _done in seen] == [["a", "b"], list("bca"), list("abc")]
 
 
+def test_a_tick_in_which_the_store_cannot_be_read_keeps_the_turn() -> None:
+    store = _Store(list("abc"))
+    readable = store.list_active
+
+    async def unreadable() -> list[tuple[str, Any]]:
+        raise OSError("store")
+
+    def before(n: int) -> None:
+        store.list_active = unreadable if n == 2 else readable
+
+    seen = _run(_Tower(store, {"a": 60, "b": 60, "c": 10}), 3, before)
+    assert [started for started, _done in seen] == [["a", "b"], [], list("bca")]
+
+
 @pytest.mark.parametrize(
     ("change", "second"),
     [
@@ -188,6 +202,18 @@ def test_more_ended_records_than_a_tick_reads_are_all_reached_when_ticks_are_cut
     done = [s for _started, d in seen for s in d]
     assert set(done) == set(takes), sorted(set(takes) - set(done))
     assert done.count("swap-0") >= len(ids)
+
+
+def test_ended_records_are_not_passed_over_when_a_tick_is_cut_among_the_live_swaps(tmp_path, monkeypatch) -> None:
+    """The real store moves on each time it hands records out, here without any of them being read."""
+    world = _World(tmp_path, monkeypatch)
+    ids = [f"old-{n}" for n in range(7)]
+    for swap_id in ids:
+        _legacy(world, swap_id)
+    world.swap("swap-0")
+    takes = {**dict.fromkeys(ids, 5), "swap-0": 1_000}
+    seen = _run(_Tower(JsonDirRecordStore(world.dir), takes), 2)
+    assert [started for started, _done in seen] == [["swap-0"], ["old-0", "swap-0"]]
 
 
 # --------------------------------------------------------------------------- the armed tower, over a grid

@@ -50,7 +50,8 @@ into the same app or receiver changes nothing.
   repeatable), optionally plus your own node's radiant-cli over ssh (`--rxd-include-node`, or
   `--rxd-backend ssh-tr` for the node alone; `--ssh-host <your node host> --ssh-container <your node
   container>`, both required). Sources are counted by operator, so several URLs of one operator count
-  once. **Fewer sources than the quorum refuses to start**; `--accept-single-source` starts anyway
+  once. With `--rxd-quorum` equal to the number of sources, one source that does not answer stops the
+  refund and pages. **Fewer sources than the quorum refuses to start**; `--accept-single-source` starts anyway
   with a WARNING naming the sources, and `--rxd-quorum 1` asks for single-source operation outright.
   Neither lets the autonomous refund broadcast on a single-source read: that takes its own flag,
   `--auto-refund-on-single-source`.
@@ -281,7 +282,7 @@ eight unspent outputs under the cap.
 | Swap | Inputs used beside that server when it is the first one named |
 |---|---|
 | Settled, record still open | 2 |
-| Live, claim mined within 10 ticks, deadline not near | 3 |
+| Live, claim mined within 10 turns of the swap, deadline not near | 3 |
 | Live, near the deadline, claim mined in the next block | 3 |
 | Live, near the deadline, claim not mined for 2, 3, 4 blocks | 4, 5, 6 (at most 7 in the runs made) |
 
@@ -310,7 +311,7 @@ record.
 - A listing cannot add a fee input or remove one you named; it can change their order. So a server
   that lists a spent named output and hides an unspent one can cost a refused claim attempt first
   (with two operators). If that server also accepts the refused claim and drops it, the next one
-  waits while those bytes are held and re-sent (ten ticks by default). This needs the tick budget
+  waits while those bytes are held and re-sent (ten turns of that swap by default). This needs the tick budget
   given below: a budget that runs out during every send does stop the claim.
 - One lying Esplora of three did not cause or stop a claim in the cases tested with fakes, provided the
   swap fits the tick budget: it hides the spend, names a transaction that does not exist or is
@@ -322,7 +323,7 @@ record.
 outpoint: no listing shows it and at least one listing fails (the tower then reads it from its
 transaction), or only one server lists it. The tower can still claim, but it cannot tell whether the
 output is already spent. Once it has built two claims that the first server has not taken, it takes a
-new fee input only near the deadline (once per new block, or after ten ticks of re-sending) and
+new fee input only near the deadline (once per new block, or after ten turns of that swap re-sending) and
 otherwise re-sends the claims it has. When two or more servers answer without the output, it takes
 no further fee input for it, near the deadline or not; the claims it has are still re-sent. The page
 says which case it is and to check the covenant on chain.
@@ -360,14 +361,17 @@ measured.
 
 - there is no heartbeat for that tick, and the dead-man's-switch may page;
 - the swaps take turns: the next tick starts with the swap that was cut, or with the one after it if
-  that one had the whole budget. A swap that fits the budget alone is finished within as many ticks as
-  there are swaps (one more when ended records wait for their check), at the defaults up to 5.5
-  minutes for each swap. One that becomes claimable closer than that to the end of its claim window can
-  be too late for the tower, and is paged instead;
+  that one had the whole budget. A swap that fits the budget alone is finished within (swaps + 1)
+  ticks of falling due, or (swaps + 2) when ended records wait for their check: it can fall due just
+  after its own read has started. At the defaults a tick and its pause are up to 330 s, so with two
+  swaps that is up to 990 s, or 1320 s. A swap whose claim window has less than that left when it
+  becomes claimable can be too late for the tower, and is paged instead;
 - a swap that does not fit the budget alone is cut every time, and may get neither a claim nor a page.
 
-**To avoid cut ticks**, set `--tick-timeout-s` to 170 s for each live swap plus 33 s for each ended
-record an older pyrxd left that still waits for its one-time check (at most 5 count). A longer budget
+**To avoid cut ticks with one slow source**, set `--tick-timeout-s` to 170 s for each live swap plus
+33 s for each ended record an older pyrxd left that still waits for its one-time check (at most 5
+count). This does not cover several slow sources: with every source at 8 s a request one swap took
+264 s (table above). A longer budget
 also makes the dead-man's-switch slower to notice a tower that is down.
 
 **Heartbeat age.** Two beats can be a tick budget plus a poll interval apart: 330 s at the armed

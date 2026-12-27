@@ -201,6 +201,28 @@ async def test_a_node_that_gives_no_answer_is_a_transport_error(monkeypatch, sta
         await ElectrumRxdChainSource(reader).covenant_confirmations("cd" * 32 + ":0")
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        FileNotFoundError(2, "No such file or directory", "ssh"),
+        BlockingIOError(11, "Resource temporarily unavailable"),
+        UnicodeDecodeError("utf-8", b"secret-output\xff", 13, 14, "invalid start byte"),
+    ],
+    ids=["no-ssh", "cannot-fork", "undecodable-output"],
+)
+async def test_an_ssh_that_cannot_be_run_or_read_is_a_transport_error(monkeypatch, failure):
+    def run(argv, **kw):
+        raise failure
+
+    monkeypatch.setattr(watchtower_sshtr.subprocess, "run", run)
+    reader = SshTrRxdReader(ssh_host=_HOST, container=_CONTAINER)
+    with pytest.raises(TransportError) as failed:
+        await reader.get_tip_height()
+    assert "secret-output" not in str(failed.value)
+    with pytest.raises(TransportError):
+        await ElectrumRxdChainSource(reader).covenant_confirmations("cd" * 32 + ":0")
+
+
 async def test_a_reply_that_is_not_a_transaction_is_no_answer(monkeypatch):
     _patch_run(monkeypatch, stdout="0200000001")
     reader = SshTrRxdReader(ssh_host=_HOST, container=_CONTAINER)

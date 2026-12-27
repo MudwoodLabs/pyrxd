@@ -52,7 +52,8 @@ _NO_SUCH_TRANSACTION = 5
 
 
 class _NoAnswer(TransportError, RuntimeError):
-    """The node gave no usable answer. Also a ``RuntimeError``, which every failure here was before."""
+    """The node gave no usable answer. Also a ``RuntimeError``, which a failed exit status and a reply
+    that is no transaction raised before."""
 
 
 def _validate_argv_token(value: str, field: str) -> str:
@@ -118,6 +119,9 @@ class SshTrRxdReader:
             )
         except subprocess.TimeoutExpired:
             raise _NoAnswer(f"ssh radiant-cli {cli_args[:1]} timed out") from None
+        except (OSError, UnicodeDecodeError) as exc:
+            # ssh could not be started, or its output is not text. The message leaves the output out.
+            raise _NoAnswer(f"ssh radiant-cli {cli_args[:1]} failed: {type(exc).__name__}") from None
         if r.returncode != 0:
             # The node answered only when it says it has no such transaction. Every other status (ssh
             # failed, the container is stopped, the node cannot be reached or is starting) is no answer.

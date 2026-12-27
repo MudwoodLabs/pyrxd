@@ -99,9 +99,9 @@ __all__ = [
 # it was. Raise ``claim_dust_ceiling`` explicitly, with the magnitude you mean, to arm the executor.
 MAINNET_DUST_CEILING_PHOTONS = 10_000
 
-#: Ticks a held claim is re-sent as the same bytes before the next rebuild: one that only one
-#: server's word says it holds (#937, or an uncorroborated acceptance), or one the broadcast client
-#: answered with another txid (#789). At the
+#: Turns of its swap (ticks that reach it) a held claim is re-sent as the same bytes before the next
+#: rebuild: a claim that only one server's word says it holds (#937, or an uncorroborated acceptance),
+#: or one the broadcast client answered with another txid (#789). With one turn a tick at the
 #: watchtower's documented 30 s poll that is about 5 minutes, one Radiant block (PROJECTED from the
 #: 300 s block target, not measured against a live tower). Near the end of the claim window a held
 #: claim is also rebuilt once per new block (``ClaimExecutor._near_deadline``).
@@ -110,8 +110,8 @@ SECOND_OPINION_RESEND_TICKS = 10
 #: For a covenant not shown unspent (``UnlistedOutpoint``): the claims built and not taken by the broadcast client,
 #: whatever the reason (a refusal, a transport failure, another txid, a TLS pin mismatch, a
 #: cancelled tick, or only a second-opinion server taking it), after which a new fee input is taken
-#: for it only near the deadline: once per new block, or after ``second_opinion_resend_ticks`` ticks
-#: of re-sending since the last build. Every other tick re-sends the bytes already built. When two
+#: for it only near the deadline: once per new block, or after ``second_opinion_resend_ticks`` turns
+#: of its swap re-sending since the last build. Every other turn re-sends the bytes already built. When two
 #: or more servers answer without the output and fewer than two list it, no new fee input is taken
 #: past this count, near the deadline or not. The count ends when the broadcast client takes (or
 #: already has) a claim, or when a listing shows the output from enough operators. An attempt that
@@ -946,16 +946,16 @@ class ClaimExecutor:
         nothing new. The bytes are re-sent through the same chain IO, so the broadcast client is asked
         first: if it now takes them (with ``corroborate_acceptance``, and a second opinion takes them
         too), the claim is marked seen. While only one server's word says it holds them,
-        they are re-sent for ``second_opinion_resend_ticks`` ticks; then each tick rebuilds on a new fee
+        they are re-sent for ``second_opinion_resend_ticks`` turns of the swap; then each turn rebuilds on a new fee
         input (the bytes are kept until a rebuild is sent, and re-sent when the pool cannot fund one), so a lying second opinion (one that keeps nothing) delays a claim by
-        at most that many ticks per rebuild, and the broadcast client sees a fresh claim each time. A
+        at most that many turns per rebuild, and the broadcast client sees a fresh claim each time. A
         round in which no client takes them ends the hold at once when the broadcast client refuses
         them and no second opinion has taken them when the chain IO's ``second_opinion_timeout_s``
         runs out (a server that timed out may still have relayed them). A second opinion's refusal
         or failure counts as not taking them, with one exception: a TLS pin mismatch on its
         broadcast that arrives in time is raised (see ``RadiantChainIO._ask_second_opinion``), and
         then, as when the broadcast client fails in transport and no second opinion takes them, the
-        re-send only spends one tick. Every other outcome of a re-send, an
+        re-send only spends one turn. Every other outcome of a re-send, an
         unexpected exception or a cancelled tick included, spends one of those ticks.
 
         What the hold does NOT remove: once it ends while the claim is still unmined and the broadcast
@@ -963,7 +963,7 @@ class ClaimExecutor:
         is refused by every client, and dispenses one fee input per tick until the claim is mined or the
         capped pool runs out. A refused claim paid the same per-tick cost before #937 (the
         PolicyRejection arm in ``_run``); the hold only spends nothing for its first
-        ``second_opinion_resend_ticks`` ticks."""
+        ``second_opinion_resend_ticks`` turns."""
         from pyrxd.gravity.radiant_leg import SecondOpinionTxid, _AlreadyKnown
 
         raw, left = held
@@ -1138,12 +1138,12 @@ class ClaimExecutor:
           (``InsufficientFundsError``, ``FeePoolExhaustedError``) they are re-sent in the same tick.
 
         That bounds the cost near the deadline at about one input per block (one per
-        ``second_opinion_resend_ticks`` ticks when blocks are slower than that). A rebuild takes a new
+        ``second_opinion_resend_ticks`` turns of the swap when blocks are slower than that). A rebuild takes a new
         fee input; at the default fee policy it pays no urgency premium, since the premium starts
         inside the horizon where :meth:`MarginPolicy.estimated` already reads SQUEEZED.
 
         The same test lets an outpoint at :data:`UNLISTED_UNTAKEN_LIMIT` take a new fee input: once
-        per new block, or after ``second_opinion_resend_ticks`` ticks of re-sending since the last
+        per new block, or after ``second_opinion_resend_ticks`` turns of the swap re-sending since the last
         claim built.
 
         With :meth:`MarginPolicy.estimated` (6-block burial) and the default 6-block horizon, this

@@ -73,9 +73,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Such a read counted as "not locked" from a server whose tip
   read had worked. It now counts as no answer: `MultiSourceRxdChainSource` raises below its quorum, and
   `ElectrumRxdChainSource.covenant_confirmations` raises instead of returning `None`. `SshTrRxdReader`
-  raises `TransportError` for every failure except radiant-cli's exit status for an unknown transaction
-  (5): when ssh fails, the container is stopped, or the node cannot be reached or is starting. An error
-  an ElectrumX server sends as its reply still counts as "not locked".
+  raises `TransportError` when ssh cannot be started or fails, its output is not text, the container is
+  stopped, or the node cannot be reached or is starting. radiant-cli's exit status for an unknown
+  transaction (5) still counts as "not locked", as does an error an ElectrumX server sends as its
+  reply.
 - **A watchtower tick that runs out of time no longer drops the same swaps every time.** Swaps were read
   in one order on every tick, so when each tick was cut short by `--tick-timeout-s` the later ones were
   never read. The next tick now goes on from the swap that was cut, or from the one after it when that
