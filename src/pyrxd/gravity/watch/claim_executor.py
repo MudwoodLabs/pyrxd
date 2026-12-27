@@ -9,8 +9,8 @@ Unlike the keyless v2 refund, the Radiant covenant claim is **not** pre-signable
 covenant outpoint don't exist until the maker locks, and ``p`` is unknown until the maker reveals), so this
 path needs a **hot fee key** (via ``radiant_leg.fee_source``). What bounds the blast radius is the covenant
 itself: it pins ``output[0]`` to ``hash256(taker_holder)`` in consensus (compiled artifact ASM), so **no key
-here can redirect the asset** — a stolen/abused fee key can only burn dust fee UTXOs (it can still DoS a
-claim by draining fees, hence the fee source is availability-critical, handled by the operator).
+here can redirect the asset** — a stolen fee key can spend the whole fee wallet and nothing else, which
+also stops claims, so the operator keeps that wallet separate and small.
 
 Safety properties (mirroring the v2 refund discipline + the divergent-review hardening):
 

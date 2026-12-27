@@ -93,7 +93,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`ElectrumXClient` returns txids in lower case** from `get_utxos` and `get_history`, whatever case
   the server used, and `get_transaction_verbose` lowers the reply's top-level `txid` only (other
   fields are as the server sent them). `SwapRecord` stores `radiant_covenant_outpoint` in lower case,
-  and `broadcast` accepts a txid echoed in upper case.
+  and `broadcast` accepts a txid echoed in upper case. `GravityMakerSession` finds its offer output
+  whatever the case of the offer's txid.
 - **A reply `ElectrumXClient` cannot handle no longer leaks a connection.** A reply nested too
   deeply, a number too long to parse, or any other unexpected error in reading one now fails the
   pending calls at once and drops the socket. Before, the socket stayed open while the next call

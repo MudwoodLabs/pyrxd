@@ -40,8 +40,8 @@ it does **not** block **risk you knowingly take**.
 
 1. **Cannot redirect the asset (structural, non-negotiable).** The claim is keyless: `output[0]`
    is pinned to the taker holder PKH, and the watchtower holds no value key — it only scrapes the
-   maker's already-public preimage and pays the fee. A compromised *fee* key can burn dust fees /
-   DoS, never steal the asset. This is the one hard guarantee, because it prevents non-consensual
+   maker's already-public preimage and pays the fee. A compromised *fee* key can spend the fee
+   wallet and so stop claims, never steal the asset. This is the one hard guarantee, because it prevents non-consensual
    theft.
 
 2. **Arm-by-exception (the affirmative "tell it").** On a value-bearing network the executor
