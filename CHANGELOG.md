@@ -19,7 +19,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   outpoint's transaction. It refuses a testnet-encoded fee WIF on mainnet. With `--arm-claim` and no
   `--tick-timeout-s`, the tick budget is 4 x the poll interval or 160 s, whichever is greater. Each
   ElectrumX call, connecting included, ends within 10 s, and txids are compared without regard to
-  case. Run
+  case. An ElectrumX server that cannot be connected at start does not stop an armed tower from
+  starting; it is tried again on each call. Run
   the dead-man's-switch with a longer `--max-silence-s` to match (the runbook says 240).
   The swap stack has had no external audit, and this path has not been shown to work on mainnet. See
   `docs/runbooks/watchtower-operations.md`, "Arming the autonomous claim".

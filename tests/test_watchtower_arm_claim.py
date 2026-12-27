@@ -14,11 +14,13 @@ import hashlib
 import json
 import logging
 import os
+import socket
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+import websockets
 
 from pyrxd.btc_wallet import taproot as t
 from pyrxd.constants import GENESIS_BLOCK_HASHES, Network
@@ -38,10 +40,16 @@ from pyrxd.gravity.watch.executor import PresignedRefund
 from pyrxd.hash import hash256
 from pyrxd.keys import PrivateKey
 from pyrxd.network.bitcoin import MultiSourceBtcFundingReader
-from pyrxd.network.electrumx import UtxoRecord
-from pyrxd.network.source_identity import source_key
+from pyrxd.network.electrumx import ElectrumXClient, UtxoRecord
+from pyrxd.network.source_identity import describe_source, source_key
 from pyrxd.script.script import Script
-from pyrxd.security.errors import NetworkError, PolicyRejection, ValidationError
+from pyrxd.security.errors import (
+    NetworkError,
+    PolicyRejection,
+    TlsPinMismatchError,
+    TransportError,
+    ValidationError,
+)
 from pyrxd.transaction.transaction import Transaction
 from pyrxd.transaction.transaction_input import TransactionInput
 from pyrxd.transaction.transaction_output import TransactionOutput
@@ -89,7 +97,18 @@ class _Op:
         #: Refuse a transaction that spends an output no transaction on the chain made.
         self.checks_inputs = False
 
+    async def _connect(self, timeout: float) -> None:
+        """What a connect attempt meets; the real client makes one on each call while it has none."""
+        if "unreachable" in self.lies:
+            raise TransportError("Failed to connect to any ElectrumX server")
+        if "unanswering" in self.lies:
+            await asyncio.sleep(timeout)
+            raise TransportError("Failed to connect to any ElectrumX server")
+        if "bad-pin" in self.lies:
+            raise TlsPinMismatchError("SPKI pin mismatch")
+
     async def _enter(self, timeout: float) -> None:
+        await self._connect(timeout)
         if "down" in self.lies:
             raise NetworkError("connection refused")
         if "hang" in self.lies:
@@ -102,15 +121,17 @@ class _FakeElectrumX:
         self.op = op
         self.timeout = timeout
         self.source_key = source_key(op.url)
+        self.closed = False
 
     async def __aenter__(self) -> _FakeElectrumX:
+        await self.op._connect(self.timeout)
         return self
 
     async def __aexit__(self, *_a: Any) -> None:
-        return None
+        await self.close()
 
     async def close(self) -> None:
-        return None
+        self.closed = True
 
     async def assert_chain(self, expected: str) -> str:
         await self.op._enter(self.timeout)
@@ -198,6 +219,8 @@ class _Radiant:
         self.ops = [_Op(self, name) for name in _OPERATORS[:operators]]
         self.opened: list[_FakeElectrumX] = []
         self.fee_script_hash = b""
+        #: URLs the real client is built for.
+        self.real: set[str] = set()
         #: Outpoints a transaction outside this run already spent.
         self.spent: set[tuple[str, int]] = set()
 
@@ -210,7 +233,9 @@ class _Radiant:
         )
         return txid
 
-    def client(self, urls: list[str], **kw: Any) -> _FakeElectrumX:
+    def client(self, urls: list[str], **kw: Any) -> Any:
+        if urls[0] in self.real:
+            return ElectrumXClient(urls, **kw)
         (op,) = [o for o in self.ops if o.url == urls[0]]
         client = _FakeElectrumX(op, kw.get("timeout", 30.0))
         self.opened.append(client)
@@ -1727,3 +1752,156 @@ async def test_at_most_64_fee_outpoints(world) -> None:
     with pytest.raises(ValidationError, match="from 1 to 64"):
         await w._amain(world.argv("--claim-fee-outpoint", "ab" * 32 + ":0"))
     assert not world.rxd.opened
+
+
+# --------------------------------------------------------------------------- a server down at start
+
+_NO_CONNECT = pytest.mark.parametrize("kind", ["unreachable", "unanswering"])
+
+
+def _start_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    said = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    return [m for m in said if "could not be connected at start" in m]
+
+
+@_AT
+@_NO_CONNECT
+def test_a_server_that_cannot_be_connected_does_not_stop_the_claim(three, monkeypatch, caplog, kind, at) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    three.rxd.ops[at].lies.add(kind)
+    _ticks(monkeypatch, 1)
+    assert _warp(w._amain(three.argv(drop=("--once",)))) == 0
+    three.assert_one_claim()
+    (warning,) = _start_warnings(caplog)
+    assert describe_source(source_key(three.rxd.ops[at].url)) in warning and "on each call" in warning
+    assert "Failed to connect" not in warning
+    assert len(three.rxd.opened) == 3 and all(c.closed for c in three.rxd.opened)
+
+
+@_AT
+@_NO_CONNECT
+def test_a_server_back_at_the_third_tick_is_used_from_then_on(three, monkeypatch, kind, at) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    op = three.rxd.ops[at]
+    op.lies.add(kind)
+    reads: dict[int, int] = {}
+
+    def before(n: int) -> None:
+        reads[n] = op.depth_reads
+        if n == 3:
+            op.lies.clear()
+
+    _ticks(monkeypatch, 4, before)
+    assert _warp(w._amain(three.argv(drop=("--once",)))) == 0
+    three.assert_one_claim()
+    assert reads[3] == 0 and reads[4] > 0 and op.depth_reads > reads[4], (reads, op.depth_reads)
+
+
+@_AT
+@_NO_CONNECT
+def test_with_two_operators_one_down_at_start_pages_the_lost_quorum(world, monkeypatch, caplog, kind, at) -> None:
+    world.swap()
+    world.fund_fee_wallet()
+    world.rxd.ops[at].lies.add(kind)
+    _ticks(monkeypatch, 1)
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    assert not world.rxd.sent and len(_start_warnings(caplog)) == 1
+    assert "reconcile error" in world.said().lower(), world.said()
+
+
+@_NO_CONNECT
+def test_with_no_server_connected_the_tower_starts_and_pages(three, monkeypatch, caplog, kind) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    for op in three.rxd.ops:
+        op.lies.add(kind)
+    _ticks(monkeypatch, 1)
+    assert _warp(w._amain(three.argv(drop=("--once",)))) == 0
+    assert not three.rxd.sent and len(_start_warnings(caplog)) == 3
+    assert "reconcile error" in three.said().lower(), three.said()
+
+
+@_AT
+async def test_an_unarmed_tower_still_fails_to_start_on_a_server_it_cannot_connect(three, at) -> None:
+    three.swap()
+    three.rxd.ops[at].lies.add("unreachable")
+    urls = [word for op in three.rxd.ops for word in ("--rxd-electrumx-url", op.url)]
+    with pytest.raises(TransportError):
+        await w._amain(["--records-dir", str(three.dir), *urls, "--once"])
+    assert not three.pages
+
+
+@_AT
+async def test_a_tls_pin_mismatch_stops_an_armed_start(three, at) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    three.rxd.ops[at].lies.add("bad-pin")
+    with pytest.raises(TlsPinMismatchError):
+        await w._amain(three.argv())
+    assert not three.rxd.sent and not three.pages
+
+
+async def test_a_url_the_client_refuses_stops_an_armed_start(three) -> None:
+    three.rxd.ops[2].url = "https://electrum.gamma.example"
+    three.rxd.real.add(three.rxd.ops[2].url)
+    with pytest.raises(NetworkError, match="must start with wss://"):
+        await w._amain(three.argv())
+
+
+def _closed_port() -> int:
+    while True:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        if port != 50011:
+            return port
+
+
+@_AT
+async def test_the_real_client_refused_at_start_does_not_stop_the_claim(three, caplog, at) -> None:
+    three.swap()
+    three.fund_fee_wallet()
+    three.rxd.ops[at].url = f"ws://127.0.0.1:{_closed_port()}"
+    three.rxd.real.add(three.rxd.ops[at].url)
+    assert await w._amain(three.argv("--allow-insecure")) == 0
+    three.assert_one_claim()
+    (warning,) = _start_warnings(caplog)
+    assert "loopback" in warning
+
+
+@_AT
+async def test_the_real_client_left_hanging_at_start_is_given_up_on(three, monkeypatch, caplog, at) -> None:
+    """A server that accepts the connection and never answers it, with a short client timeout."""
+    monkeypatch.setattr(w, "CLAIM_CLIENT_TIMEOUT_S", 0.3)
+    held: list[asyncio.StreamWriter] = []
+    server = await asyncio.start_server(lambda _r, writer: held.append(writer), "127.0.0.1", _closed_port())
+    try:
+        three.swap()
+        three.fund_fee_wallet()
+        three.rxd.ops[at].url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        three.rxd.real.add(three.rxd.ops[at].url)
+        assert await asyncio.wait_for(w._amain(three.argv("--allow-insecure")), 8) == 0
+        three.assert_one_claim()
+        assert held and len(_start_warnings(caplog)) == 1
+    finally:
+        for writer in held:
+            writer.close()
+        server.close()
+
+
+async def test_the_real_client_connects_on_a_later_call_after_a_failed_enter() -> None:
+    port = _closed_port()
+    client = ElectrumXClient([f"ws://127.0.0.1:{port}"], allow_insecure=True, timeout=2.0)
+    with pytest.raises(TransportError):
+        await client.__aenter__()
+
+    async def serve(ws: Any) -> None:
+        async for message in ws:
+            await ws.send(json.dumps({"id": json.loads(message)["id"], "result": {"height": _TIP, "hex": ""}}))
+
+    async with websockets.serve(serve, "127.0.0.1", port):
+        assert await client.get_tip_height() == _TIP
+        await client.close()
+        assert client._ws is None

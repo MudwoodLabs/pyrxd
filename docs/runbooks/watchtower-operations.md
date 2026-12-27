@@ -289,6 +289,8 @@ record.
   hangs does not stop the claim (with the fee cap sized as above and the tick budget given below). **With exactly two (the shipped default), one that gives no answer
   stops it**, because the tower's RXD quorum is two: the swap pages a reconcile error. Add a third
   operator, or your own node with `--rxd-include-node`, to have one to spare.
+- An ElectrumX server that cannot be connected when an armed tower starts does not stop the start: a
+  warning names its operator and the tower tries it again on each call.
 - One that over-reports the covenant's depth makes the window read as closing, so the tower pages
   instead of claiming.
 - A listing cannot add a fee input or remove one you named; it can change their order. So a server

@@ -114,7 +114,7 @@ from pyrxd.network.electrumx import ElectrumXClient
 from pyrxd.network.redaction import redacted_url
 from pyrxd.network.registry import _is_loopback_url, default_endpoints
 from pyrxd.network.source_identity import describe_source, group_by_source
-from pyrxd.security.errors import RxdSdkError, ValidationError
+from pyrxd.security.errors import RxdSdkError, TransportError, ValidationError
 
 logger = logging.getLogger("pyrxd.watchtower")
 
@@ -330,8 +330,10 @@ async def _build_rxd_source(
     :class:`MultiSourceRxdChainSource` and ``corroborated=True`` (clears the single-source
     ``low_corroboration`` flag — the recurring v2 blocker); a single source stays ``corroborated=False``
     (the v1 alert-only posture). ssh-tr is read-only (no broadcast surface); ElectrumX websockets are
-    context-managed so the stack closes them on exit. Note: corroboration clears the low-corroboration
-    gate but does NOT lift the executor's dust cap or the mainnet ``audit_cleared`` gate.
+    context-managed so the stack closes them on exit. With ``--arm-claim``, a server that cannot be
+    connected at start is kept as a source, with a WARNING; without it, the start fails. Note:
+    corroboration clears the low-corroboration gate but does NOT lift the executor's dust cap or the
+    mainnet ``audit_cleared`` gate.
 
     FEWER SOURCES THAN ``--rxd-quorum`` REFUSES TO START, whatever the shortfall. It used to depend on
     the count: one effective source silently ran single-source while two against a quorum of three
@@ -379,9 +381,19 @@ async def _build_rxd_source(
     # An armed claim reads and sends inside one tick, so one server that hangs must cost less there.
     timeout = {"timeout": CLAIM_CLIENT_TIMEOUT_S} if args.arm_claim else {}
     for key, group_urls in groups:
-        client = await stack.enter_async_context(
-            ElectrumXClient(group_urls, allow_insecure=args.allow_insecure, **timeout)
-        )
+        client = ElectrumXClient(group_urls, allow_insecure=args.allow_insecure, **timeout)
+        try:
+            client = await stack.enter_async_context(client)
+        except TransportError:
+            # An armed tower starts without this server: the client connects again on each call.
+            # A TLS pin mismatch is not a TransportError, so it still stops the start.
+            if not args.arm_claim:
+                raise
+            stack.push_async_exit(client)
+            logger.warning(
+                "RXD source %s could not be connected at start; it is kept and tried again on each call",
+                describe_source(key),
+            )
         if args.arm_claim:
             client = BoundedElectrumXClient(client, CLAIM_CLIENT_TIMEOUT_S)
         if electrumx_clients is not None:
