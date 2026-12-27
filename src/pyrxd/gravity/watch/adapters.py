@@ -131,6 +131,7 @@ class JsonDirRecordStore:
         #: in turn, so a record whose read never concludes cannot hold the others out.
         self.legacy: list[tuple[str, SwapRecord]] = []
         self._legacy_after: str | None = None
+        self._legacy_from: str | None = None
 
     def legacy_marker_path(self, swap_id: str) -> Path:
         return self._dir / f"{swap_id}{LEGACY_MARKER_SUFFIX}"
@@ -199,12 +200,24 @@ class JsonDirRecordStore:
             raise NetworkError(f"all {failed} record(s) in {self._dir} are unreadable — the tower is watching nothing")
         return out
 
+    def legacy_from(self, swap_id: str) -> None:
+        """Start the next :attr:`legacy` with *swap_id*, or the one after it if it is gone: the last
+        tick was cut short before it was read."""
+        self._legacy_from = swap_id
+
     def _next_legacy(self, candidates: list[tuple[str, SwapRecord]]) -> list[tuple[str, SwapRecord]]:
-        """The next :data:`LEGACY_CHECKS_PER_TICK` candidates after the last one taken, wrapping."""
+        """The next :data:`LEGACY_CHECKS_PER_TICK` candidates in the order of their ids, wrapping: after
+        the last one taken, or from the one :meth:`legacy_from` named."""
+        after, start_at = self._legacy_after, self._legacy_from
+        self._legacy_from = None
         if not candidates:
             return []
-        after = self._legacy_after
-        start = next((i for i, (sid, _r) in enumerate(candidates) if after is None or sid > after), 0)
+        candidates = sorted(candidates, key=lambda c: c[0])  # file names sort "a-1.json" before "a.json"
+        ids = [sid for sid, _r in candidates]
+        if start_at is not None:
+            start = next((i for i, sid in enumerate(ids) if sid >= start_at), 0)
+        else:
+            start = next((i for i, sid in enumerate(ids) if after is None or sid > after), 0)
         n = min(LEGACY_CHECKS_PER_TICK, len(candidates))
         chosen = [candidates[(start + i) % len(candidates)] for i in range(n)]
         self._legacy_after = chosen[-1][0]
@@ -212,8 +225,8 @@ class JsonDirRecordStore:
 
 
 def _gave_no_answer(exc: BaseException) -> bool:
-    """Whether a read failed without a usable reply (timed out, connection lost, source cut for the
-    tick), so it says nothing about what was asked."""
+    """Whether a read failed without a usable reply (timed out, connection lost), so
+    it says nothing about what was asked."""
     return isinstance(exc, TimeoutError) or is_transport_failure(exc)
 
 

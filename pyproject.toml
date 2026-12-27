@@ -384,7 +384,6 @@ typecheck = """mypy \
   src/pyrxd/gravity/watch/claim_client.py \
   src/pyrxd/gravity/watch/claim_fee_pool.py \
   src/pyrxd/gravity/watch/claim_context.py \
-  src/pyrxd/gravity/watch/source_allowance.py \
   scripts/radiant_mainnet_chainio.py \
   scripts/_dust_swap_shared.py"""
 coverage-security = 'pytest tests/security/ -o "addopts=" --cov=pyrxd.security --cov-fail-under=100'

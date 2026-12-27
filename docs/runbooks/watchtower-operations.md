@@ -311,12 +311,12 @@ record.
   that lists a spent named output and hides an unspent one can cost a refused claim attempt first
   (with two operators). If that server also accepts the refused claim and drops it, the next one
   waits while those bytes are held and re-sent (ten ticks by default). This needs the tick budget
-  given below: a budget that runs out during every send does stop the claim, and so does a tick cut
-  short before the swap is reached.
-- One lying Esplora of three did not cause or stop a claim in the cases tested with fakes: it hides the
-  spend, names a transaction that does not exist or is unrelated, over-reports a depth, or names a
-  second claim. It can cause a page: when no source serves the bytes of a spender that one names, the
-  tower pages that it cannot assess the claim.
+  given below: a budget that runs out during every send does stop the claim.
+- One lying Esplora of three did not cause or stop a claim in the cases tested with fakes, provided the
+  swap fits the tick budget: it hides the spend, names a transaction that does not exist or is
+  unrelated, over-reports a depth, or names a second claim. It can cause a CRITICAL page on every tick:
+  "reconcile error" when it names a transaction no other source knows, and that the claim cannot be
+  assessed when it names a mined one that does not spend the HTLC.
 
 **When the covenant is not shown unspent.** That is when fewer than two operators list the recorded
 outpoint: no listing shows it and at least one listing fails (the tower then reads it from its
@@ -343,62 +343,38 @@ mined or still in a mempool. If it is not and the covenant is still unspent, **r
 it forgets the mark and sends a claim again.
 
 **Tick budget.** An armed tower gives each ElectrumX call (connecting included) and each Esplora
-request 10 s. Swaps are read one after another, and a tick over the budget is cut short: no heartbeat,
-and swaps not yet reached get no claim and no page in that tick.
+request 10 s. Swaps are read one after another, and a tick over `--tick-timeout-s` is cut short. The
+armed default is 4 x `--poll-interval-s` or 300 s, whichever is greater. It is meant to hold **one** due
+swap with one source at fault, not all of them. The tower warns at start below 170 s.
 
-One slow source does not take the whole budget, where there are others to compare it with. The Radiant
-sources (each ElectrumX operator, and your node over ssh) are one group and the Esploras another. **A
-source is cut for the rest of the tick when all of these hold:**
+| One due swap, no server lists the covenant | Time (measured with fakes) |
+|---|---|
+| Every source answers in 0.5 s, 2 s, 5 s, 8 s | 17 s, 66 s, 165 s, 264 s |
+| First ElectrumX server takes 9.99 s a request, the others 0.5 s | 149 s |
+| First Esplora takes 9.99 s a request, the others 0.5 s (also when it names a second BTC claim) | 168 s |
 
-- calls to it have been waiting for 0.75 of the tick budget in this tick (120 s of 160 s), overlapping
-  calls counted once;
-- at least two other sources of its group have been called in this tick;
-- its mean wait per call is more than twice the largest mean wait of any other source of its group.
+The times are the same with two and three sources of each kind. How long real servers take has not been
+measured.
 
-A source over 0.75 that does not meet the rest is left alone and looked at again while calls to it are
-open. Once cut, its calls fail until the next tick starts, and the log names it. At most one source of
-each group is cut in a tick. Ethereum RPC calls are not part of this.
+**With several swaps and one slow source a tick can still be cut short.** Then:
 
-**When all the sources are slow, none is cut.** The tick runs to the budget and is cut short. If that
-happens on every tick, no heartbeat comes and the dead-man's-switch pages. The same holds for two slow
-sources of three, and for a group of only two sources, where none can ever be cut. **The default is two
-ElectrumX operators**: add a third, or your own node with `--rxd-include-node`.
+- there is no heartbeat for that tick, and the dead-man's-switch may page;
+- the swaps take turns: the next tick starts with the swap that was cut, or with the one after it if
+  that one had the whole budget. A swap that fits the budget alone is finished within as many ticks as
+  there are swaps (one more when ended records wait for their check), at the defaults up to 5.5
+  minutes for each swap. One that becomes claimable closer than that to the end of its claim window can
+  be too late for the tower, and is paged instead;
+- a swap that does not fit the budget alone is cut every time, and may get neither a claim nor a page.
 
-Measured with fakes at 160 s with three ElectrumX servers and three Esploras, one of them hanging,
-taking 9.99 s a request, or also naming a second BTC claim (the slowest case of each):
+**To avoid cut ticks**, set `--tick-timeout-s` to 170 s for each live swap plus 33 s for each ended
+record an older pyrxd left that still waits for its one-time check (at most 5 count). A longer budget
+also makes the dead-man's-switch slower to notice a tower that is down.
 
-| Active swaps (all due) | Ended records read | One bad, others answer at once | No source failing, 0.5 s a request | One bad, others 0.5 s a request |
-|---|---|---|---|---|
-| 1 | 0 | 120 s | 17 s | 135 s |
-| 1 | 5 | 120 s | 37 s | 152 s |
-| 2 | 0 | 120 s | 33 s | 151 s |
-| 2 | 5 | 120 s | 53 s | cut short in some cases |
-| 3 | 0 | 120 s | 50 s | cut short in some cases |
-| 3 | 5 | 120 s | 70 s | cut short |
-
-An ended record is one an older pyrxd ended that still waits for its one-time check, at most 5 a tick.
-
-**Set `--tick-timeout-s` to at least:**
-
-| Sources | For each active swap | For each such record (count at most 5) |
-|---|---|---|
-| Three or more Radiant sources and three or more Esploras | 68 s | 16 s |
-| Two Radiant sources | 160 s | 35 s |
-| Two Esploras | 250 s | 35 s |
-
-The armed default is 4 x `--poll-interval-s` or 160 s, whichever is greater: two swaps in the first
-row, one in the second. The tower counts swaps and records at start and at each tick, and warns when
-the budget is below the figure for its sources. The figures assume one bad source and 0.5 s a request
-from the others; that time has not been measured on real servers. With every source equally slow,
-the first row's budget completed every tick at 2 s a request and not at 2.25 s (measured with fakes, 1
-to 3 swaps). The 160 s default completed them with one swap at 4.75 s a request. With only the
-ElectrumX servers slow, at 7 s a call, and one swap due, the default still claims.
-
-**Heartbeat age.** A tick's heartbeat comes when it ends, so two beats can be a tick budget plus a
-poll interval apart: 190 s at the armed defaults, over the 180 s used in the commands below. For an
-armed tower run the dead-man's-switch and the escalation monitor with `--max-silence-s 240`, and give
-the tower `--deadman-max-silence-s 240`; with a larger `--tick-timeout-s`, keep all three above it
-plus the poll interval. Otherwise the tower warns at start, and one slow tick can page it down.
+**Heartbeat age.** Two beats can be a tick budget plus a poll interval apart: 330 s at the armed
+defaults. For an armed tower run the dead-man's-switch and the escalation monitor with
+`--max-silence-s 360` instead of the 180 used in the commands below, and give the tower
+`--deadman-max-silence-s 360`. With another `--tick-timeout-s`, keep all three above it plus the poll
+interval. Otherwise the tower warns at start, and one slow tick can page it down.
 
 **With `--refund-spk` as well.** The two act on different swaps and different decisions: the refund
 sends your pre-signed BTC refund, the claim sends the Radiant covenant claim. Each keeps its own
@@ -499,9 +475,9 @@ first two at startup; honor the third when sizing swaps.
 1. **`--poll-interval-s` < `--max-silence-s`.** The tower refreshes the heartbeat once per poll; if the
    poll interval is at or beyond the dead-man's-switch window, the heartbeat is stale by the time the
    watchdog looks and it **false-pages CRITICAL every cycle** — alert fatigue that hides a real outage.
-   Keep a wide margin (e.g. poll 30s, max-silence 180s).
+   Keep a wide margin (e.g. poll 30s, max-silence 180s; 360s for an armed claim).
 2. **A tick must fit inside the safety window.** `tick_timeout_s` (defaults to `4 × poll-interval-s`,
-   and to at least 160 s with `--arm-claim`; see "Tick budget") must be well under `--safety-window-blocks × --rxd-block-interval-s`; otherwise a single slow tick
+   and to at least 300 s with `--arm-claim`; see "Tick budget") must be well under `--safety-window-blocks × --rxd-block-interval-s`; otherwise a single slow tick
    can page *after* the window it was meant to protect.
 3. **`--max-silence-s` < the tightest in-flight `(deadline − safety_window)`.** A tower that is silent
    for longer than a swap's remaining slack is, for that swap, indistinguishable from down — size your

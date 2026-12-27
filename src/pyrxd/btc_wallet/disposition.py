@@ -488,8 +488,14 @@ async def read_btc_counter_disposition(
             f"{quorum}; {len(failed)} failed",
         )
 
+    async def placed_at(txid: str) -> tuple[list[Any], list[Any]]:
+        """Every source's depth and block for *txid*."""
+        return await _settle(readers, "confirmations", txid), await _settle(readers, "tx_block", txid)
+
+    # Side by side, so a second spender one source names does not make the read longer.
+    reads = await asyncio.gather(*(placed_at(txid) for txid in nominated))
     spenders: list[BtcSpender] = []
-    for txid, entry in nominated.items():
+    for (txid, entry), (depths, blocks) in zip(nominated.items(), reads, strict=True):
         claims = [(r, v) for r, p, v in entry.served if p is SpendPath.CLAIM]
         refunds = [r for r, p, _v in entry.served if p is SpendPath.REFUND]  # all verified (_check_served)
         claim_raw: bytes | None = None
@@ -508,8 +514,6 @@ async def read_btc_counter_disposition(
             contested = bool(refunds)
         else:
             raw, path, verified = entry.served[0]
-        depths = await _settle(readers, "confirmations", txid)
-        blocks = await _settle(readers, "tx_block", txid)
         depths_said = tuple(
             (key, d)
             for key, x in zip(keys, depths, strict=True)

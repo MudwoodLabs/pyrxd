@@ -264,10 +264,10 @@ def test_the_default_budget_covers_an_unlisted_claim_with_the_first_server_hangi
     assert _warp(w._amain(p.world.argv(drop=("--once",)))) == 0
     p.world.assert_one_claim()
     # A tick cut short by its budget records no duration.
-    assert len(seconds) == 1 and 120 <= seconds[0] < 160, seconds
+    assert len(seconds) == 1 and 120 <= seconds[0] < 170, seconds
 
 
-@pytest.mark.parametrize(("armed", "extra", "budget"), [(True, (), 160), (False, (), 120), (True, ("200",), 200)])
+@pytest.mark.parametrize(("armed", "extra", "budget"), [(True, (), 300), (False, (), 120), (True, ("200",), 200)])
 async def test_the_tick_budget_given_to_the_loop(tmp_path, monkeypatch, armed, extra, budget) -> None:
     p = _Partial(tmp_path, monkeypatch)
     given: list[float] = []

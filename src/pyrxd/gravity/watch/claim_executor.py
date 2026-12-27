@@ -923,17 +923,13 @@ class ClaimExecutor:
 
     async def _deepest_claim_depth(self, claim_txids: list[str]) -> int:
         """The greatest depth among *claim_txids*, so a shallow candidate does not hold back a buried
-        one. A candidate whose depth read raises is left out; when every read raises, the last error
-        is raised."""
-        depths: list[int] = []
-        failure: Exception | None = None
-        for claim_txid in claim_txids:
-            try:
-                depths.append(await self._status.confirmations(claim_txid))
-            except Exception as exc:
-                failure = exc
-        if not depths and failure is not None:
-            raise failure
+        one. They are read side by side. A candidate whose depth read raises is left out; when every
+        read raises, the last error is raised."""
+        results = await asyncio.gather(*(self._status.confirmations(c) for c in claim_txids), return_exceptions=True)
+        depths = [r for r in results if not isinstance(r, BaseException)]
+        failures = [r for r in results if isinstance(r, BaseException)]
+        if not depths and failures:
+            raise failures[-1]
         return max(depths)
 
     async def _resend_held(

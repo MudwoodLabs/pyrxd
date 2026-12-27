@@ -20,7 +20,7 @@ from pyrxd.gravity.radiant_leg import RadiantChainIO, UnlistedOutpoint
 from pyrxd.gravity.swap_state import SwapRecord
 from pyrxd.gravity.watch import adapters
 from pyrxd.gravity.watch import run as w
-from pyrxd.gravity.watch.claim_arming import TickBudgetWarning
+from pyrxd.gravity.watch.claim_arming import CLAIM_TICK_WORST_CASE_S
 from pyrxd.gravity.watch.claim_client import ClaimRxdClient
 from pyrxd.network.electrumx import ElectrumXClient, UtxoRecord
 from pyrxd.network.source_identity import source_key
@@ -227,11 +227,9 @@ async def test_the_armed_bound_covers_connecting_on_a_real_socket(tmp_path, monk
 
 
 @pytest.mark.parametrize(("swaps", "ended"), [(1, 0), (2, 0), (1, 5)])
-def test_a_budget_set_to_the_advice_is_not_cut_short_by_a_slow_server(
-    tmp_path, monkeypatch, caplog, swaps, ended
-) -> None:
+def test_a_budget_set_to_the_advice_is_not_cut_short_by_a_slow_server(tmp_path, monkeypatch, swaps, ended) -> None:
     """The first server takes just under the per-call limit over every call and nothing lists the
-    covenant. The budget is exactly the advised one: 68 s per swap plus 16 s per ended record."""
+    covenant. The budget is exactly the advised one: 170 s per swap plus 33 s per ended record."""
     p = _Partial(tmp_path, monkeypatch)
     make = w.ElectrumXClient
     names = ("assert_chain", "get_tip_height", "get_transaction_verbose", "get_utxos", "get_transaction", "broadcast")
@@ -263,18 +261,14 @@ def test_a_budget_set_to_the_advice_is_not_cut_short_by_a_slow_server(
         _legacy(p.world, f"old-{n}")
     for op in p.ops:
         op.lies.add("refuse")
-    budget = 68 * swaps + 16 * ended
+    budget = CLAIM_TICK_WORST_CASE_S * swaps + 33 * ended
     seconds = _ticks(monkeypatch, 4)
     argv = p.world.argv("--tick-timeout-s", str(budget), "--claim-fee-cap-photons", "100000000",
                         drop=("--once", "--claim-fee-cap-photons"))  # fmt: skip
     assert _warp(w._amain(argv)) == 0
     assert len(seconds) == 4, (seconds, budget)
     # Not vacuous: the slow server is what fills the tick.
-    assert 0.7 * budget < max(seconds) <= 0.75 * budget + 1, (seconds, budget)
-    # The tower asks for the same figure: one second less and it warns with it.
-    caplog.clear()
-    TickBudgetWarning(p.world.dir, budget - 1).check()
-    assert f"is below the {budget} s" in caplog.text
+    assert max(seconds) > 0.9 * (150 * swaps + 32 * ended), (seconds, budget)
 
 
 # --------------------------------------------------------------------------- the fee cap for a settled swap

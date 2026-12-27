@@ -45,8 +45,14 @@ __all__ = ["SshTrRxdReader"]
 # anything outside it is far more likely an injection attempt than a legitimate name.
 _ARGV_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._@:-]*\Z")
 
-#: The exit status ssh keeps for its own failures: the command gave no answer.
-_SSH_FAILED = 255
+#: radiant-cli exits with the absolute value of the RPC error code (``nRet = abs(code)`` in
+#: Radiant-Core's ``src/bitcoin-cli.cpp``), and ``docker exec`` and ssh pass that status on. -5
+#: (``RPC_INVALID_ADDRESS_OR_KEY``) is what ``getrawtransaction`` gives for a txid the node does not know.
+_NO_SUCH_TRANSACTION = 5
+
+
+class _NoAnswer(TransportError, RuntimeError):
+    """The node gave no usable answer. Also a ``RuntimeError``, which every failure here was before."""
 
 
 def _validate_argv_token(value: str, field: str) -> str:
@@ -111,11 +117,12 @@ class SshTrRxdReader:
                 self._cli_argv(*cli_args), capture_output=True, text=True, timeout=self._timeout
             )
         except subprocess.TimeoutExpired:
-            raise TransportError(f"ssh radiant-cli {cli_args[:1]} timed out") from None
-        if r.returncode == _SSH_FAILED:
-            raise TransportError(f"ssh for radiant-cli {cli_args[:1]} failed: {r.stderr.strip()[:200]}")
+            raise _NoAnswer(f"ssh radiant-cli {cli_args[:1]} timed out") from None
         if r.returncode != 0:
-            raise RuntimeError(f"ssh radiant-cli {cli_args[:1]} failed: {r.stderr.strip()[:200]}")
+            # The node answered only when it says it has no such transaction. Every other status (ssh
+            # failed, the container is stopped, the node cannot be reached or is starting) is no answer.
+            error = RuntimeError if r.returncode == _NO_SUCH_TRANSACTION else _NoAnswer
+            raise error(f"ssh radiant-cli {cli_args[:1]} failed: {r.stderr.strip()[:200]}")
         out = r.stdout.strip()
         try:
             return json.loads(out)
@@ -132,5 +139,5 @@ class SshTrRxdReader:
     async def get_transaction_verbose(self, txid: str) -> dict:
         res = await self._run("getrawtransaction", str(txid), "true")
         if not isinstance(res, dict):
-            raise RuntimeError("getrawtransaction did not return a verbose dict")
+            raise _NoAnswer("getrawtransaction did not return a verbose dict")
         return res

@@ -12,7 +12,7 @@ outpoint. Every other due claim is declined with a reason the page carries.
 from __future__ import annotations
 
 import asyncio
-import json
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -20,31 +20,28 @@ from typing import Any
 
 from pyrxd.constants import GENESIS_BLOCK_HASHES, genesis_hash_for
 from pyrxd.gravity.swap_coordinator import _UNVERIFIABLE_COVENANT_PIN, MarginPolicy
-from pyrxd.gravity.swap_state import RecordRole, SwapRecord, is_terminal
-from pyrxd.gravity.watch.adapters import LEGACY_CHECKS_PER_TICK, LEGACY_MARKER_SUFFIX, is_legacy_candidate
+from pyrxd.gravity.swap_state import RecordRole, SwapRecord
+from pyrxd.gravity.watch.adapters import LEGACY_MARKER_SUFFIX
 from pyrxd.gravity.watch.claim_client import ClaimRxdClient
 from pyrxd.gravity.watch.claim_executor import ClaimExecutor, sidecar_leg_resolver
 from pyrxd.gravity.watch.claim_fee_pool import load_claim_fee_pool
 from pyrxd.gravity.watch.decide import Decision
 from pyrxd.gravity.watch.executor import ExecOutcome, ExecReason, take_exec_reason
-from pyrxd.gravity.watch.source_allowance import SOURCE_ALLOWANCE_SHARE
 from pyrxd.network.electrumx import verified_broadcast_txid
-from pyrxd.security.errors import NetworkError, ValidationError
+from pyrxd.security.errors import NetworkError, TransportError, ValidationError
 
 __all__ = [
     "ARM_TIMEOUT_S",
     "CLAIM_CLIENT_TIMEOUT_S",
     "CLAIM_TICK_DEFAULT_S",
     "CLAIM_TICK_WORST_CASE_S",
-    "ENDED_RECORD_WORST_CASE_S",
-    "UNCUT_ENDED_RECORD_S",
-    "UNCUT_SWAP_S",
     "ArmedClaimExecutor",
+    "BoundedElectrumXClient",
     "ChainProvenClient",
-    "TickBudgetWarning",
     "WrongChainError",
     "build_claim_executor",
     "warn_missing_contexts",
+    "warn_small_tick_budget",
 ]
 
 logger = logging.getLogger(__name__)
@@ -55,30 +52,46 @@ ARM_TIMEOUT_S = 45.0
 CLAIM_CLIENT_TIMEOUT_S = 10.0
 #: How long one chain proof waits for one server.
 _PROOF_TIMEOUT_S = 10.0
-#: The least default tick budget of an armed tower (``--tick-timeout-s`` not given).
-CLAIM_TICK_DEFAULT_S = 160.0
-#: What one active swap, all of them due, adds to a tick in which no source is failing: 33 times
-#: the time of one request, measured with fakes and no server listing the covenant (27 times with it
-#: listed), taken here at 0.5 s a request. One ended record that is still read adds 8 times. The
-#: 0.5 s is an assumption, not a time measured on real servers.
-_SWAP_TICK_S = 17.0
-_ENDED_RECORD_TICK_S = 4.0
-#: The budget advised for each active swap, and for each ended record a tick reads. Where a group has
-#: three sources or more, one that is slow or hanging while the others are not is cut for the tick at
-#: :data:`~pyrxd.gravity.watch.source_allowance.SOURCE_ALLOWANCE_SHARE` of the budget, however many
-#: swaps there are; the rest of the budget has to hold the tick's time with no source failing.
-CLAIM_TICK_WORST_CASE_S = _SWAP_TICK_S / (1 - SOURCE_ALLOWANCE_SHARE)
-ENDED_RECORD_WORST_CASE_S = _ENDED_RECORD_TICK_S / (1 - SOURCE_ALLOWANCE_SHARE)
-#: The budget advised for each active swap when a group has only two sources, so that neither is ever
-#: cut and the tick has to hold the slow one's time on every call. Measured with fakes, one source
-#: taking just under 10 s a request and the others 0.5 s, for one to three swaps: up to 150 s a swap
-#: with two ElectrumX servers and 249 s with two Esploras, and 33 s for each ended record.
-UNCUT_SWAP_S = {"Radiant": 160.0, "Esplora": 250.0}
-UNCUT_ENDED_RECORD_S = 35.0
+#: The time one due swap can take in an armed tick with one source at fault. Measured with fakes: 168.3 s
+#: when no server lists the covenant, the first Esplora takes 9.99 s over each request and the other
+#: sources 0.5 s; 149.4 s with the first ElectrumX server slow instead. It does not cover two sources
+#: slow at once, or an arming attempt made inside the same tick.
+CLAIM_TICK_WORST_CASE_S = 170.0
+#: The least default tick budget of an armed tower (``--tick-timeout-s`` not given). It holds one swap,
+#: not all of them: they take turns when a tick is cut short
+#: (:meth:`~pyrxd.gravity.watch.reconciler.Reconciler.tick`). Above the figure before it so that one swap
+#: also fits with sources slower than 0.5 s: with fakes, every source at 8 s a request took 264 s.
+CLAIM_TICK_DEFAULT_S = 300.0
 
 
 class WrongChainError(ValidationError):
     """A server is not on the chain the tower declares."""
+
+
+class BoundedElectrumXClient:
+    """*client* with one limit of *timeout_s* on each call, connecting included.
+
+    Past it the call raises ``TransportError``, as the client's own timeout does. The client's own
+    ``timeout`` applies separately to connecting, sending and waiting for the reply.
+    """
+
+    def __init__(self, client: Any, timeout_s: float) -> None:
+        self._client = client
+        self._timeout_s = timeout_s
+
+    def __getattr__(self, name: str) -> Any:
+        value = getattr(self._client, name)
+        if not inspect.iscoroutinefunction(value):
+            return value
+
+        async def bounded(*args: Any, **kwargs: Any) -> Any:
+            try:
+                async with asyncio.timeout(self._timeout_s):
+                    return await value(*args, **kwargs)
+            except TimeoutError:
+                raise TransportError("ElectrumX request timed out") from None
+
+        return bounded
 
 
 class ChainProvenClient:
@@ -292,62 +305,16 @@ class ArmedClaimExecutor:
 _SIDECARS = (".refund.json", ".claim.json", LEGACY_MARKER_SUFFIX)
 
 
-def _tick_reads(records_dir: str | Path) -> tuple[int, int]:
-    """``(active swaps, ended records a tick reads)`` among the readable record files.
-
-    An ended record is read while it is a legacy candidate with no marker beside it, at most
-    :data:`~pyrxd.gravity.watch.adapters.LEGACY_CHECKS_PER_TICK` of them in one tick.
-    """
-    active = ended = 0
-    for path in Path(records_dir).glob("*.json"):
-        if path.name.endswith(_SIDECARS):
-            continue
-        try:
-            record = SwapRecord.from_dict(json.loads(path.read_text()))
-            if not is_terminal(record.state):
-                active += 1
-            elif is_legacy_candidate(record) and not path.with_name(path.stem + LEGACY_MARKER_SUFFIX).exists():
-                ended += 1
-        except Exception:
-            logger.debug("tick budget: a record was not counted", exc_info=True)
-    return active, min(ended, LEGACY_CHECKS_PER_TICK)
-
-
-class TickBudgetWarning:
-    """Warns when the tick budget is below :data:`CLAIM_TICK_WORST_CASE_S` for each active swap (at
-    least one) plus :data:`ENDED_RECORD_WORST_CASE_S` for each ended record a tick reads, once for
-    each change of those numbers. With *never_cut* (the groups of only two sources) the figures are
-    :data:`UNCUT_SWAP_S` and :data:`UNCUT_ENDED_RECORD_S`."""
-
-    def __init__(self, records_dir: str | Path, budget_s: float, never_cut: Sequence[str] = ()) -> None:
-        self._records_dir = records_dir
-        self._budget_s = budget_s
-        self._per_swap = max((UNCUT_SWAP_S[group] for group in never_cut), default=CLAIM_TICK_WORST_CASE_S)
-        self._per_ended = UNCUT_ENDED_RECORD_S if never_cut else ENDED_RECORD_WORST_CASE_S
-        self._counted: tuple[int, int] | None = None
-
-    def check(self) -> None:
-        """Count the records again. Never raises."""
-        try:
-            active, ended = _tick_reads(self._records_dir)
-        except Exception:
-            logger.exception("tick budget: could not list the records")
-            return
-        swaps = max(1, active)
-        if (swaps, ended) == self._counted:
-            return
-        self._counted = (swaps, ended)
-        needed = swaps * self._per_swap + ended * self._per_ended
-        if self._budget_s < needed:
-            logger.warning(
-                "tick budget %.0f s is below the %.0f s advised for an armed claim tick with %d active "
-                "swap(s) all due and %d ended record(s) still read: with one source slow or hanging a tick "
-                "can be cut short; raise --tick-timeout-s",
-                self._budget_s,
-                needed,
-                swaps,
-                ended,
-            )
+def warn_small_tick_budget(budget_s: float) -> None:
+    """Warn when *budget_s* is below :data:`CLAIM_TICK_WORST_CASE_S`: one source at fault can then cut
+    short every tick that starts with a due swap, so that swap is never claimed."""
+    if budget_s < CLAIM_TICK_WORST_CASE_S:
+        logger.warning(
+            "tick budget %g s is below the %g s one due swap can take with one source slow or hanging: "
+            "such a swap may never be claimed; raise --tick-timeout-s",
+            budget_s,
+            CLAIM_TICK_WORST_CASE_S,
+        )
 
 
 def warn_missing_contexts(records_dir: str | Path, context_dir: str | Path, warned: set[str]) -> None:

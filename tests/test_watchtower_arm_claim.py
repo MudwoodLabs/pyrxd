@@ -1320,49 +1320,18 @@ def _budget_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.getMessage().startswith("tick budget")]
 
 
-@pytest.mark.parametrize(("budget", "warns"), [("67", True), ("68", False)])
+@pytest.mark.parametrize(("budget", "warns"), [("169", True), ("170", False)])
 async def test_a_tick_budget_too_small_for_one_swap_is_warned_about(three, caplog, budget, warns) -> None:
     three.swap()
     assert await w._amain(three.argv("--tick-timeout-s", budget)) == 0
     assert bool(_budget_warnings(caplog)) is warns
 
 
-@pytest.mark.parametrize(("budget", "warns"), [("194", True), ("195", False)])
-async def test_with_two_electrumx_operators_the_budget_covers_the_slow_one_on_every_call(
-    world, caplog, budget, warns
-) -> None:
-    """Neither of two is ever cut, so the figure is larger: 160 s for the swap, 35 s for the ended record."""
-    world.swap()
-    _legacy(world, "old")
-    assert await w._amain(world.argv("--tick-timeout-s", budget)) == 0
-    assert bool(_budget_warnings(caplog)) is warns
-
-
-@pytest.mark.parametrize(("budget", "warns"), [("249", True), ("250", False)])
-async def test_with_two_esploras_the_budget_covers_the_slow_one_on_every_call(
-    three, monkeypatch, caplog, budget, warns
-) -> None:
-    build = w._build_funding_reader
-
-    def two(*args: Any, **kw: Any) -> Any:
-        return MultiSourceBtcFundingReader(list(build(*args, **kw).panel()[0][:2]), quorum=2)
-
-    monkeypatch.setattr(w, "_build_funding_reader", two)
-    three.swap()
-    argv = three.argv("--tick-timeout-s", budget)
-    at = argv.index(_ESPLORAS[2])
-    del argv[at - 1 : at + 1]
-    assert await w._amain(argv) == 0
-    assert bool(_budget_warnings(caplog)) is warns
-
-
 @pytest.mark.parametrize("swaps", [2, 3])
 @pytest.mark.parametrize("due", ["all", "last"])
 @pytest.mark.parametrize("which", [0, 2], ids=["first", "last"])
-def test_a_hanging_esplora_does_not_add_its_delay_once_for_each_swap(
-    three, monkeypatch, caplog, swaps, due, which
-) -> None:
-    """One Esplora hanging takes at most its share of the default budget, however many swaps are due."""
+def test_the_tick_grows_with_the_number_of_swaps(three, monkeypatch, caplog, swaps, due, which) -> None:
+    """One Esplora hanging: at most ``CLAIM_TICK_WORST_CASE_S`` per swap, all of them due."""
     for n in range(swaps):
         three.swap(f"swap-{n}", claimed=due == "all" or n == swaps - 1)
         three.fund_fee_wallet()
@@ -1376,26 +1345,12 @@ def test_a_hanging_esplora_does_not_add_its_delay_once_for_each_swap(
         for name in ("outpoint_spender", "confirmations", "tx_block"):
             setattr(source, name, hang)
     seconds = _ticks(monkeypatch, 1)
-    assert _warp(w._amain(three.argv(drop=("--once",)))) == 0
-    share = 0.75 * claim_arming.CLAIM_TICK_DEFAULT_S  # what one source may take of the default budget
-    assert len(seconds) == 1 and seconds[0] < share + 1, seconds
+    assert _warp(w._amain(three.argv("--tick-timeout-s", "1000", drop=("--once",)))) == 0
+    one = claim_arming.CLAIM_TICK_WORST_CASE_S
+    bound = swaps * one if due == "all" else one + (swaps - 1) * 2 * claim_arming.CLAIM_CLIENT_TIMEOUT_S
+    assert len(seconds) == 1 and seconds[0] < bound + 1, seconds
     assert len(three.rxd.sent) == (swaps if due == "all" else 1)
-    # The advice grows with the swaps: two fit the default budget by it, three do not.
-    assert bool(_budget_warnings(caplog)) is (swaps == 3)
-
-
-def test_the_tick_budget_warning_follows_the_number_of_active_swaps(three, monkeypatch, caplog) -> None:
-    three.swap("swap-1", claimed=False)
-
-    def before(n: int) -> None:
-        if n == 3:
-            three.swap("swap-2", claimed=False)
-            three.swap("swap-3", claimed=False, state=SwapState.COMPLETED)
-
-    _ticks(monkeypatch, 5, before)
-    assert _warp(w._amain(three.argv("--tick-timeout-s", "100", drop=("--once",)))) == 0
-    (said,) = _budget_warnings(caplog)
-    assert "136 s" in said and "2 active swap(s)" in said, said
+    assert not _budget_warnings(caplog)
 
 
 # --------------------------------------------------------------------------- outputs that fail their proof
@@ -1489,7 +1444,7 @@ async def test_the_tick_budget_is_checked_before_the_first_tick(world, monkeypat
 
     monkeypatch.setattr(w, "run_loop", no_ticks)
     world.swap()
-    await w._amain(world.argv("--tick-timeout-s", "60"))
+    await w._amain(world.argv("--tick-timeout-s", "99"))
     assert _budget_warnings(caplog)
 
 
@@ -1500,34 +1455,6 @@ def _legacy(world: _World, swap_id: str) -> None:
     """An ended record from before dispositions were recorded: the tower reads it until it is checked."""
     record = world.swap(swap_id, claimed=False, state=SwapState.ABORTED, sidecar=False)
     assert adapters.is_legacy_candidate(record)
-
-
-@pytest.mark.parametrize(("legacy", "due"), [(0, 1), (1, 1), (5, 1), (8, 1), (5, 2)])
-@pytest.mark.parametrize("which", [0, 2], ids=["first", "last"])
-def test_the_budget_rule_covers_ended_records_the_tick_reads(three, monkeypatch, caplog, legacy, due, which) -> None:
-    for n in range(due):
-        three.swap(f"swap-{n}")
-        three.fund_fee_wallet()
-    for n in range(legacy):
-        _legacy(three, f"old-{n}")
-    three.hanging_esplora = which
-
-    async def hang(*_a: Any, **_kw: Any) -> Any:
-        await asyncio.sleep(claim_arming.CLAIM_CLIENT_TIMEOUT_S)
-        raise NetworkError("timed out")
-
-    for source in three.esplora_sources[which]:
-        for name in ("outpoint_spender", "confirmations", "tx_block"):
-            setattr(source, name, hang)
-    seconds = _ticks(monkeypatch, 1)
-    assert _warp(w._amain(three.argv("--tick-timeout-s", "60", drop=("--once",)))) == 0
-    (said,) = _budget_warnings(caplog)
-    needed = float(said.split(" is below the ")[1].split(" s ")[0])
-    seconds.clear()
-    three.pages.clear()
-    assert _warp(w._amain(three.argv("--tick-timeout-s", str(needed + 1), drop=("--once",)))) == 0
-    assert len(seconds) == 1 and seconds[0] < needed + 1, (seconds, needed)
-    print(f"claim tick, hanging Esplora ({which}), {due} due, {legacy} ended: {seconds[0]:.0f} s of {needed:.0f}")
 
 
 @pytest.mark.parametrize("corroborate", [False, True])

@@ -216,7 +216,7 @@ DEPTH_SOURCE_TIMEOUT_S = 20.0
 #: it runs out the round ends as if none had taken the transaction. Without it a hanging client held
 #: the round for its own timeouts (30 s per request for an ``ElectrumXClient``), and the reconciler
 #: cancels a tick that outruns its budget (``tick_timeout_s``; ``pyrxd gravity watch`` defaults it
-#: to max(4 x poll interval, 30 s), at least 160 s with the claim armed) mid-broadcast. A tick that re-sends or builds several claims can
+#: to max(4 x poll interval, 30 s), at least 300 s with the claim armed) mid-broadcast. A tick that re-sends or builds several claims can
 #: spend this once per claim, so a ``tick_timeout_s`` set by hand should leave room for that.
 SECOND_OPINION_TIMEOUT_S = 10.0
 

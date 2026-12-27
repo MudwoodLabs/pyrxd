@@ -172,17 +172,28 @@ def test_argv_uses_end_of_options_terminator():
     assert argv.index("--") < argv.index("node.example.com")
 
 
-@pytest.mark.parametrize("how", ["timeout", "ssh-failed"])
-async def test_a_node_that_gives_no_answer_is_a_transport_error(monkeypatch, how):
-    """ssh keeps exit status 255 for its own failures. Neither says the covenant is absent."""
-    if how == "timeout":
+@pytest.mark.parametrize(
+    ("status", "stderr"),
+    [
+        (None, ""),  # ssh does not finish in time
+        (255, "ssh: connect to host: Connection timed out"),
+        (1, "error: Could not connect to the server 127.0.0.1:7332"),
+        (1, "Error response from daemon: container is not running"),
+        (28, "error code: -28\nerror message:\nLoading block index..."),
+        (8, "error code: -8\nerror message:\nparameter 1 must be hexadecimal string"),
+    ],
+    ids=["timeout", "ssh-failed", "node-unreachable", "container-stopped", "warming-up", "another-rpc-error"],
+)
+async def test_a_node_that_gives_no_answer_is_a_transport_error(monkeypatch, status, stderr):
+    """None of these says the covenant is absent."""
+    if status is None:
 
         def run(argv, **kw):
             raise watchtower_sshtr.subprocess.TimeoutExpired(argv, kw["timeout"])
 
         monkeypatch.setattr(watchtower_sshtr.subprocess, "run", run)
     else:
-        _patch_run(monkeypatch, returncode=255, stderr="ssh: connect to host: Connection timed out")
+        _patch_run(monkeypatch, returncode=status, stderr=stderr)
     reader = SshTrRxdReader(ssh_host=_HOST, container=_CONTAINER)
     with pytest.raises(TransportError):
         await reader.get_tip_height()
@@ -190,7 +201,17 @@ async def test_a_node_that_gives_no_answer_is_a_transport_error(monkeypatch, how
         await ElectrumRxdChainSource(reader).covenant_confirmations("cd" * 32 + ":0")
 
 
+async def test_a_reply_that_is_not_a_transaction_is_no_answer(monkeypatch):
+    _patch_run(monkeypatch, stdout="0200000001")
+    reader = SshTrRxdReader(ssh_host=_HOST, container=_CONTAINER)
+    with pytest.raises(TransportError):
+        await ElectrumRxdChainSource(reader).covenant_confirmations("cd" * 32 + ":0")
+
+
 async def test_a_node_that_does_not_know_the_covenant_reads_absent(monkeypatch):
-    _patch_run(monkeypatch, returncode=5, stderr="error code: -5 No such mempool or blockchain transaction")
+    """radiant-cli exits 5 for RPC error -5."""
+    _patch_run(
+        monkeypatch, returncode=5, stderr="error code: -5\nerror message:\nNo such mempool or blockchain transaction"
+    )
     reader = SshTrRxdReader(ssh_host=_HOST, container=_CONTAINER)
     assert await ElectrumRxdChainSource(reader).covenant_confirmations("cd" * 32 + ":0") is None

@@ -50,7 +50,6 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any
 
 import aiohttp
 
@@ -97,9 +96,10 @@ from pyrxd.gravity.watch.claim_arming import (
     CLAIM_CLIENT_TIMEOUT_S,
     CLAIM_TICK_DEFAULT_S,
     ArmedClaimExecutor,
-    TickBudgetWarning,
+    BoundedElectrumXClient,
     build_claim_executor,
     warn_missing_contexts,
+    warn_small_tick_budget,
 )
 from pyrxd.gravity.watch.claim_fee_pool import MAX_FEE_OUTPOINTS, parse_fee_outpoints
 from pyrxd.gravity.watch.cli_secrets import read_secret_file
@@ -107,27 +107,16 @@ from pyrxd.gravity.watch.cli_secrets import resolve_secret as _resolve_secret
 from pyrxd.gravity.watch.decide import _required_btc_depth_blocks
 from pyrxd.gravity.watch.preflight import preflight_timing
 from pyrxd.gravity.watch.reconciler import DEFAULT_LEGACY_UNRESOLVED_PAGE_AFTER_S
-from pyrxd.gravity.watch.source_allowance import (
-    SOURCE_ALLOWANCE_SHARE,
-    BoundedBroadcaster,
-    BoundedSource,
-    SourceAllowances,
-)
 from pyrxd.gravity.watch.unrecorded_fund import DEFAULT_UNRECORDED_FUND_GRACE_BLOCKS
 from pyrxd.keys import PrivateKey
 from pyrxd.network.bitcoin import MempoolSpaceBroadcaster, MultiSourceBtcFundingReader
 from pyrxd.network.electrumx import ElectrumXClient
 from pyrxd.network.redaction import redacted_url
 from pyrxd.network.registry import _is_loopback_url, default_endpoints
-from pyrxd.network.source_identity import describe_source, group_by_source, source_key
+from pyrxd.network.source_identity import describe_source, group_by_source
 from pyrxd.security.errors import RxdSdkError, TransportError, ValidationError
 
 logger = logging.getLogger("pyrxd.watchtower")
-
-
-def _on_allowance(target: Any, allowances: SourceAllowances | None, kind: str, key: Any) -> Any:
-    """*target*, spending the allowance of its source when the tower keeps allowances (it is armed)."""
-    return target if allowances is None else BoundedSource(target, allowances.for_source(kind, key))
 
 
 def _build_btc_claim_source(
@@ -135,7 +124,6 @@ def _build_btc_claim_source(
     mempool_base_urls: Sequence[str],
     btc_funding_reader: MultiSourceBtcFundingReader,
     timeout_s: float | None = None,
-    allowances: SourceAllowances | None = None,
 ) -> OutspendBtcClaimSource:
     """The BTC claim source the observer and the autonomous claim both read."""
 
@@ -148,28 +136,15 @@ def _build_btc_claim_source(
 
         return _outspend
 
-    outspend_fns = [_on_allowance(_make_outspend(u), allowances, "Esplora", source_key(u)) for u in mempool_base_urls]
+    outspend_fns = [_make_outspend(u) for u in mempool_base_urls]
     return OutspendBtcClaimSource(outspend_fns=outspend_fns, funding_reader=btc_funding_reader)
 
 
 class _ClaimBytesFromAny:
     """The claim transaction's bytes from the first Esplora that has them."""
 
-    def __init__(
-        self,
-        http_session: aiohttp.ClientSession,
-        base_urls: Sequence[str],
-        allowances: SourceAllowances | None = None,
-    ) -> None:
-        self._sources = [
-            _on_allowance(
-                MempoolClaimBytesSource(http_session, u, timeout_s=CLAIM_CLIENT_TIMEOUT_S),
-                allowances,
-                "Esplora",
-                source_key(u),
-            )
-            for u in base_urls
-        ]
+    def __init__(self, http_session: aiohttp.ClientSession, base_urls: Sequence[str]) -> None:
+        self._sources = [MempoolClaimBytesSource(http_session, u, timeout_s=CLAIM_CLIENT_TIMEOUT_S) for u in base_urls]
 
     async def claim_tx_bytes(self, claim_txid: str) -> bytes | None:
         for source in self._sources:
@@ -200,7 +175,6 @@ def build_reconciler(
     btc_network: str = "bc",
     unrecorded_fund_grace_blocks: int = DEFAULT_UNRECORDED_FUND_GRACE_BLOCKS,
     btc_timeout_s: float | None = None,
-    allowances: SourceAllowances | None = None,
 ) -> Reconciler:
     """Compose the real ports into a Reconciler (pure wiring — no network at call time).
 
@@ -214,7 +188,7 @@ def build_reconciler(
     locator the tower builds for a BTC fund a record never took, and ``unrecorded_fund_grace_blocks`` is
     how deep (on the deepest source) such a fund must be before it pages as interrupted (#842)."""
     store = JsonDirRecordStore(records_dir)
-    btc_source = _build_btc_claim_source(http_session, mempool_base_urls, btc_funding_reader, btc_timeout_s, allowances)
+    btc_source = _build_btc_claim_source(http_session, mempool_base_urls, btc_funding_reader, btc_timeout_s)
     # RXD corroboration is ``rxd_corroborated`` (True only behind a real >= quorum MultiSourceRxdChainSource).
     # A single ETH RPC, if any, is single-source → its pages stay low-corroboration (#850 PR 10: the
     # disposition read marks them, and a repeated --eth-rpc-url builds a MultiSourceEthRpc).
@@ -250,9 +224,7 @@ _MEMPOOL_BASE = {
 }
 
 
-def _build_executor(
-    args: argparse.Namespace, stack: contextlib.AsyncExitStack, allowances: SourceAllowances | None = None
-) -> Executor | None:
+def _build_executor(args: argparse.Namespace, stack: contextlib.AsyncExitStack) -> Executor | None:
     """The optional v2 autonomous-refund executor. Returns ``None`` (→ ALERT-ONLY) unless ``--refund-spk``
     is given. DORMANT-by-construction on a value-bearing network without ``--audit-cleared``: the broadcast
     sink is built ONLY in the cleared branch, and :func:`make_refund_broadcaster` returns ``None`` otherwise,
@@ -271,8 +243,6 @@ def _build_executor(
             raise ValidationError(f"--btc-broadcast-url is required to arm autonomy on network {args.network!r}")
         sink = MempoolSpaceBroadcaster(base_url=base)
         stack.push_async_callback(sink.close)  # close the lazily-opened aiohttp session on exit
-        if allowances is not None:
-            sink = BoundedBroadcaster(sink, allowances.for_source("Esplora", source_key(base)))
     broadcaster = make_refund_broadcaster(args.network, audit_cleared=args.audit_cleared, broadcaster=sink)
     executor = RefundExecutor(
         broadcaster=broadcaster,
@@ -346,7 +316,6 @@ async def _build_rxd_source(
     args: argparse.Namespace,
     stack: contextlib.AsyncExitStack,
     electrumx_clients: list | None = None,
-    allowances: SourceAllowances | None = None,
 ) -> tuple[RxdChainSource, bool]:
     """Assemble the RXD chain source(s); return ``(source, corroborated)``.
 
@@ -393,8 +362,7 @@ async def _build_rxd_source(
                 f"{' and '.join(missing)} required with "
                 f"{'--rxd-backend ssh-tr' if args.rxd_backend == 'ssh-tr' else '--rxd-include-node'}"
             )
-        node: Any = SshTrRxdReader(ssh_host=args.ssh_host, container=args.ssh_container)
-        sources.append(ElectrumRxdChainSource(_on_allowance(node, allowances, "own node over ssh", node.source_key)))
+        sources.append(ElectrumRxdChainSource(SshTrRxdReader(ssh_host=args.ssh_host, container=args.ssh_container)))
         labels.append("your own node over ssh")
     # Public ElectrumX endpoints (repeatable). Default to the verified set unless this is a node-only run.
     urls = _rxd_urls(args)
@@ -429,8 +397,7 @@ async def _build_rxd_source(
                 describe_source(key),
             )
         if args.arm_claim:
-            allowance = None if allowances is None else allowances.for_source("ElectrumX", key)
-            client = BoundedSource(client, allowance, CLAIM_CLIENT_TIMEOUT_S)
+            client = BoundedElectrumXClient(client, CLAIM_CLIENT_TIMEOUT_S)
         if electrumx_clients is not None:
             electrumx_clients.append(client)
         sources.append(ElectrumRxdChainSource(client))
@@ -1040,7 +1007,8 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="per-tick watchdog budget; a tick exceeding it is cut short and writes no heartbeat, so a "
-        "persistently slow source shows up as staleness (defaults to 4x poll interval, at least 30 s, or "
+        "persistently slow source shows up as staleness, and the next tick goes on from the swap it was cut in ("
+        "defaults to 4x poll interval, at least 30 s, or "
         f"{CLAIM_TICK_DEFAULT_S:g} s with --arm-claim). Keep it plus "
         "--poll-interval-s under --deadman-max-silence-s, or one slow tick false-pages the tower DOWN",
     )
@@ -1436,22 +1404,13 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
     # An armed claim reads and sends inside one tick, so one source that hangs must cost less there.
     btc_timeout_s = CLAIM_CLIENT_TIMEOUT_S if args.arm_claim else None
     reader = _build_funding_reader(args.network, esploras, args.quorum, timeout_s=btc_timeout_s)
-    # A limit on each call does not limit a tick: a source far slower than the others is also cut for
-    # the rest of the tick once it has used its share of the budget.
-    allowances = None
-    if args.arm_claim:
-        allowances = SourceAllowances(SOURCE_ALLOWANCE_SHARE * effective_tick_timeout)
-        reader = reader.wrapped(lambda r: _on_allowance(r, allowances, "Esplora", r.source_key))
     async with contextlib.AsyncExitStack() as stack:
         http_session = await stack.enter_async_context(aiohttp.ClientSession())
         electrumx_clients: list = []
-        rxd_source, rxd_corroborated = await _build_rxd_source(args, stack, electrumx_clients, allowances)
-        # Before the refund's own Esplora, which a tick asks only to send a refund, can join a group.
-        never_cut = () if allowances is None else allowances.groups_never_cut()
+        rxd_source, rxd_corroborated = await _build_rxd_source(args, stack, electrumx_clients)
         eth_source = await _build_eth_source(args, stack)
-        refunder = _build_executor(args, stack, allowances)  # None unless --refund-spk
+        refunder = _build_executor(args, stack)  # None unless --refund-spk
         claimer: ArmedClaimExecutor | None = None
-        budget_warning: TickBudgetWarning | None = None
         tick_budget = effective_tick_timeout
         if claim_wif is not None:
             arm = functools.partial(
@@ -1463,16 +1422,15 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
                 fee_cap_photons=args.claim_fee_cap_photons,
                 fee_max_input_photons=args.claim_fee_max_input_photons,
                 context_dir=args.claim_context_dir or args.records_dir,
-                claim_status_source=_build_btc_claim_source(http_session, esploras, reader, btc_timeout_s, allowances),
-                claim_bytes_source=_ClaimBytesFromAny(http_session, esploras, allowances),
+                claim_status_source=_build_btc_claim_source(http_session, esploras, reader, btc_timeout_s),
+                claim_bytes_source=_ClaimBytesFromAny(http_session, esploras),
                 policy=policy,
                 max_claim_photons=args.claim_max_photons,
                 accept_single_source=args.accept_single_source and args.rxd_network in AUDIT_CLEARED_NETWORKS,
                 rxd_depth_corroborator=rxd_source if isinstance(rxd_source, MultiSourceRxdChainSource) else None,
             )
             claimer = ArmedClaimExecutor(arm, arm_timeout_s=min(ARM_TIMEOUT_S, 0.75 * tick_budget))
-            budget_warning = TickBudgetWarning(args.records_dir, tick_budget, never_cut)
-            budget_warning.check()
+            warn_small_tick_budget(tick_budget)
             await claimer.try_arm(startup=True)
         executor: Executor | None = refunder
         if claimer is not None:
@@ -1493,7 +1451,6 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
             btc_network=args.network,
             unrecorded_fund_grace_blocks=args.unrecorded_fund_grace_blocks,
             btc_timeout_s=btc_timeout_s,
-            allowances=allowances,
         )
         # Wire the un-ACK'd CRITICAL count into the heartbeat. Without this the emitted beat
         # carries no `unacked_critical` key at all, so an external escalation monitor has
@@ -1531,13 +1488,9 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
 
             def _claim_tick() -> None:
                 claimer.new_tick()
-                if budget_warning is not None:
-                    budget_warning.check()
                 warn_missing_contexts(args.records_dir, args.claim_context_dir or args.records_dir, warned)
 
             tick_hooks.append(_claim_tick)
-            if allowances is not None:
-                tick_hooks.insert(0, allowances.new_tick)  # first: a later hook that raises must not stop it
         on_tick_start: Callable[[], None] | None = None
         if tick_hooks:
 

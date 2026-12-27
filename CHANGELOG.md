@@ -17,18 +17,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   except one on the same machine. `pyrxd-claim-context` writes the per-swap context it reads.
   If no listing shows the recorded covenant outpoint and at least one fails, it claims from the
   outpoint's transaction. It refuses a testnet-encoded fee WIF on mainnet. With `--arm-claim` and no
-  `--tick-timeout-s`, the tick budget is 4 x the poll interval or 160 s, whichever is greater. Each
-  ElectrumX call, connecting included, ends within 10 s, and txids are compared without regard to
-  case. A source that has kept calls waiting for 0.75 of the tick budget is cut for the rest of the
-  tick when at least two others of its group (the Radiant sources, or the Esploras) were called in
-  that tick and its mean wait per call is more than twice the largest of theirs; its calls then fail
-  until the next tick, and the log names it. When all are slow, or a group has only two sources, none
-  is cut: the tick budget cuts the tick short, no heartbeat comes, and the dead-man's-switch pages.
-  The tower warns when the budget is below 68 s for each active swap plus 16 s for each ended record
-  it still reads (at most 5); with only two Radiant sources the figures are 160 s and 35 s, and with
-  only two Esploras 250 s and 35 s. An ElectrumX server that cannot be connected at start does not
-  stop an armed tower from starting; it is tried again on each call. Run
-  the dead-man's-switch with a longer `--max-silence-s` to match (the runbook says 240).
+  `--tick-timeout-s`, the tick budget is 4 x the poll interval or 300 s, whichever is greater, and the
+  tower warns at start below 170 s. Each ElectrumX call, connecting included, ends within 10 s, and
+  txids are compared without regard to case. An ElectrumX server that cannot be connected at start does
+  not stop an armed tower from starting; it is tried again on each call. Run the dead-man's-switch with
+  a longer `--max-silence-s` to match (the runbook says 360).
   The swap stack has had no external audit, and this path has not been shown to work on mainnet. See
   `docs/runbooks/watchtower-operations.md`, "Arming the autonomous claim".
 - `RadiantChainIO.with_second_opinion`, `make_radiant_claim_leg` and `sidecar_leg_resolver` take
@@ -76,14 +69,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   deeply, a number too long to parse, or any other unexpected error in reading one now fails the
   pending calls at once and drops the socket. Before, the socket stayed open while the next call
   opened another, and some of these calls waited out their timeout.
-- **The watchtower no longer reads a covenant as absent from a server that did not answer.** A
-  covenant read that timed out or lost its connection counted as "not locked" from a server whose tip
+- **The watchtower no longer reads a covenant as absent when the read timed out or lost its connection.**
+  Such a read counted as "not locked" from a server whose tip
   read had worked. It now counts as no answer: `MultiSourceRxdChainSource` raises below its quorum, and
   `ElectrumRxdChainSource.covenant_confirmations` raises instead of returning `None`. `SshTrRxdReader`
-  raises `TransportError` when ssh times out or fails.
+  raises `TransportError` for every failure except radiant-cli's exit status for an unknown transaction
+  (5): when ssh fails, the container is stopped, or the node cannot be reached or is starting. An error
+  an ElectrumX server sends as its reply still counts as "not locked".
+- **A watchtower tick that runs out of time no longer drops the same swaps every time.** Swaps were read
+  in one order on every tick, so when each tick was cut short by `--tick-timeout-s` the later ones were
+  never read. The next tick now goes on from the swap that was cut, or from the one after it when that
+  one was the first of its tick. Ended records still waiting for their one-time check get a turn too. A
+  tick after one that finished reads in store order, as before. This applies to every tower.
 - **The watchtower no longer reads an unproven transaction's depth as the BTC claim's.** When a source
-  names a spender of the HTLC and none serves bytes that spend it, the page says the claim cannot be
-  assessed. Before, an unrelated mined transaction could be reported as a claim that is reorg-safe.
+  names a spender of the HTLC and none serves bytes that spend it, but it is mined, the page says the
+  claim cannot be assessed. Before, an unrelated mined transaction could be reported as a claim that is reorg-safe.
 - **A covenant with a large UTXO listing is still found.** `ElectrumXClient` accepts replies up to
   its own 10 MB limit (the websocket library's 1 MiB default applied before), counts that limit in
   bytes, and refuses a larger reply with "exceeds maximum allowed size". When the listing for a
