@@ -1394,6 +1394,10 @@ def _tx_payloads() -> dict[str, dict]:
         # script" from a pure category test — no confusability check runs — and
         # the banner used to tell this token's holder it mimicked Latin letters.
         "homoglyph-non-latin": _tx_payload([_reveal_scriptsig("トークン")], [(nft, 546)]),
+        # A Cyrillic copy of "Binance" (Віпапсе) that gets the softer TR39 reason (#727).
+        "homoglyph-other-alphabet": _tx_payload(
+            [_reveal_scriptsig("\u0412\u0456\u043f\u0430\u043f\u0441\u0435")], [(nft, 546)]
+        ),
         # EVERY LIST CUT SHORT, so every `*_not_listed` key the classifier emits reaches the
         # field guard above: outputs (with HashMark records among the ones left out),
         # envelopes, other glyphs, and the headline's relationship claims and delegate burns.
@@ -1895,6 +1899,21 @@ class TestTheHomoglyphBannerReflectsTheReasonItWasGiven:
         assert "contains characters that visually mimic Latin letters" not in text
         assert "non-Latin script" in text
         assert "not by itself evidence of a spoof" in text
+
+    def test_the_softer_tr39_reason_is_explained_as_a_caution(self, tx_payloads, tx_rendered):
+        """The softer reason (#727) must not be left to match the "ordinary, not evidence
+        of a spoof" sentence. The whole explanation is pinned: with only fragments pinned,
+        it could be edited into an all-clear and stay green."""
+        warnings = tx_payloads["homoglyph-other-alphabet"]["metadata"]["display_warnings"]
+        assert "written in another alphabet" in warnings["name"], warnings
+        text = tx_rendered["homoglyph-other-alphabet"]
+        assert "name: " + warnings["name"] in text
+        assert (
+            "A reason naming a word written in another alphabet means the word reads like an "
+            "honest name in that alphabet, but a look-alike copy of a Latin name can read the "
+            "same way, so treat it as a caution."
+        ) in text
+        assert "verify by txid, not by visual name" in text
 
     def test_the_banner_quotes_the_field_and_the_reason(self, tx_rendered):
         """Whatever the set of reasons becomes — a TR39 skeleton check lands in

@@ -6,6 +6,35 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **The look-alike warning now says which kind of flag it is.** `pyrxd glyph inspect` used to give
+  every flagged name the same "characters that mimic Latin letters" reason, so an honest Cyrillic,
+  Greek, Hebrew or Arabic name ("москва", "σοφία", "שלום", "مرحبا") read as an accusation. A word in
+  one non-Latin alphabet with a letter that shows that alphabet now gets a softer reason, which
+  still says a look-alike is possible and to identify the token by its txid. What is flagged has not
+  changed: `looks_confusable_with_latin` is untouched, and the new `lookalike_reason` only picks the
+  reason.
+  - The mimicry reason stays for a Latin letter anywhere in the field, mixed scripts within a word or
+    a stretch without whitespace, reordered text, styled letters that the check flags by themselves,
+    and a word with nothing that shows its alphabet ("ВТС", "ԜЕВЗ", "ЀТН"). Some honest text keeps it
+    too: "рука", accented words such as "Αθήνα", "обʼєкт" (its apostrophe is a modifier letter that
+    splits the word), text with "№" or "™", and many names in capitals ("МОСКВА", "ΕΛΛΑΣ", but not
+    "РОССИЯ").
+  - Some spoofs get the softer reason. It is still a warning. One letter that TR39 does not reduce to
+    plain Latin is enough, so copies such as "РауҎаӏ" (PayPal), "Віпапсе" (Binance), "Тетһег" and
+    "ьпь" do, and so does any one-word Cyrillic copy of a name that needs t, n, m, R or N. So does a
+    styled copy that the check does not flag by itself, such as "🅑🅣🅒", beside an honest word; alone it
+    gets no look-alike warning, as before.
+  - A description is read as prose: one word of one or two letters that stands alone between spaces,
+    such as "о" in "мир о любви", does not make it mimicry when the words beside it show the same
+    alphabet and carry no punctuation. A second such word does ("мир о любви и с ней"), and so does
+    punctuation beside it ("мир, о любви").
+
+  Loosening the check itself was tried and dropped, because each of four hostile reviews found spoofs
+  a looser rule let through unwarned. Closes #727 (its WAVE half was already done: WAVE labels are
+  `a-z`, `0-9` and `-` only).
+
 ### Changed (breaking)
 
 - **Python 3.10 is no longer supported.** `requires-python` is now `>=3.11,<4.0` (Python 3.10
