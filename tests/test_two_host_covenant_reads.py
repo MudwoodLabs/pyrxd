@@ -19,10 +19,12 @@ import pytest
 
 from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg
 from pyrxd.gravity.swap_state import SwapState
+from pyrxd.hash import hash256
 from pyrxd.security.errors import NetworkError
+from pyrxd.transaction.transaction import Transaction
 from tests import test_two_host_recovery_phases as two_host
 from tests.test_covenant_lookup_large_listing import _funding
-from tests.test_radiant_leg import _MAKER_PKH, _TAKER_PKH
+from tests.test_radiant_leg import _MAKER_PKH, _TAKER_PKH, FakeFeeSource
 
 _HEIGHT = 1_000
 _NOT_UNSPENT = "NOT shown to be unspent"
@@ -230,3 +232,148 @@ def test_the_fake_has_no_method_the_real_class_lacks(fake: type, real: type) -> 
     methods = _public_methods(fake)
     assert methods
     assert methods - _public_methods(real) == set()
+
+
+class _MakerClient(_Client):
+    """A ``_Client`` that takes a broadcast, or refuses it in transport."""
+
+    transport_down = False
+
+    async def broadcast(self, raw: bytes) -> str:
+        self.broadcasts.append(bytes(raw))
+        if self.transport_down:
+            raise NetworkError("connection reset")
+        return hash256(raw)[::-1].hex()
+
+
+def _maker(name: str, tmp_path: Path, monkeypatch, *, listing_fails: bool, funded: bool = False):
+    """The maker's ``--phase abort`` with a real covenant leg over ``_MakerClient``."""
+    eth = name == "eth_swap_two_host"
+    scenario = two_host._eth_scenario if eth else two_host._btc_scenario
+    mod = two_host._load(name)
+    args, terms, io_dir = scenario(mod, tmp_path, role="maker", with_funding=funded)
+    args.phase = "abort"
+    args.fee_txid, args.fee_vout, args.fee_value = "ab" * 32, 0, 10_000_000
+    args.fee_spk_hex, args.fee_wif = "76a914" + "11" * 20 + "88ac", two_host._FEE_WIF
+    spk = bytes.fromhex(json.loads((io_dir / "envelope.json").read_text())["covenant_spk_hex"])
+    client = _MakerClient(spk, terms.radiant_amount, listing_failures=10**6 if listing_fails else 0)
+    (two_host._wire_eth if eth else two_host._wire_btc)(mod, monkeypatch)
+    monkeypatch.setattr(
+        mod,
+        "_radiant_leg",
+        lambda args, *, taker_pkh, maker_pkh, fee_source: RadiantCovenantLeg(
+            network="bcrt",
+            taker_pkh=taker_pkh,
+            maker_pkh=maker_pkh,
+            chain_io=RadiantChainIO(client),
+            fee_source=FakeFeeSource(),
+        ),
+    )
+
+    async def seed(**changes: Any) -> None:
+        """A maker's PARAMS_MISMATCH record, which needs ``funded``."""
+        record = two_host._seeded_record(
+            terms, io_dir, eth=eth, state=SwapState.PARAMS_MISMATCH, pending=False, maker=True
+        )
+        await two_host._seed(args, dataclasses.replace(record, **changes))
+
+    async def run() -> None:
+        await mod._DISPATCH[("maker", "abort")](args)
+
+    return args, client, spk, seed, run
+
+
+def _spent_outpoints(client: Any) -> list[str]:
+    return [
+        f"{i.source_txid}:{i.source_output_index}"
+        for i in (Transaction.from_hex(raw).inputs[0] for raw in client.broadcasts)
+    ]
+
+
+@pytest.mark.parametrize("name", _SCRIPTS)
+class TestTheMakersAbortOverARealLeg:
+    async def test_the_listing_answers(self, name, tmp_path, monkeypatch) -> None:
+        args, client, _spk, _seed, run = _maker(name, tmp_path, monkeypatch, listing_fails=False)
+        await run()
+        assert _spent_outpoints(client) == [f"{client.txid}:0"]
+        assert two_host._read_back(args).asset_refund_txid is not None
+
+    async def test_the_listing_fails_and_the_option_gives_the_outpoint(self, name, tmp_path, monkeypatch) -> None:
+        args, client, spk, _seed, run = _maker(name, tmp_path, monkeypatch, listing_fails=True)
+        args.covenant_outpoint = f"{client.txid.upper()}:0"
+        await run()
+        assert _spent_outpoints(client) == [f"{client.txid}:0"]
+        record = two_host._read_back(args)
+        assert record.radiant_covenant_outpoint == f"{client.txid}:0"
+        assert record.radiant_covenant_spk_hex == spk.hex()
+        assert record.asset_refund_txid is not None
+
+    async def test_the_outpoint_is_recorded_before_the_refund_is_sent(self, name, tmp_path, monkeypatch) -> None:
+        args, client, _spk, _seed, run = _maker(name, tmp_path, monkeypatch, listing_fails=True)
+        args.covenant_outpoint = f"{client.txid}:0"
+        client.transport_down = True
+        with pytest.raises(NetworkError):
+            await run()
+        assert len(client.broadcasts) == 1
+        assert two_host._read_back(args).radiant_covenant_outpoint == f"{client.txid}:0"
+
+    async def test_the_listing_fails_without_the_option(self, name, tmp_path, monkeypatch) -> None:
+        args, client, _spk, _seed, run = _maker(name, tmp_path, monkeypatch, listing_fails=True)
+        with pytest.raises(NetworkError, match="--covenant-outpoint"):
+            await run()
+        assert client.broadcasts == []
+        assert not two_host._record_path(args).exists()
+
+    @pytest.mark.parametrize("value", ["nonsense", "ee" * 32 + ":0"], ids=["malformed", "wrong"])
+    async def test_a_refused_option(self, name, value, tmp_path, monkeypatch) -> None:
+        args, client, _spk, _seed, run = _maker(name, tmp_path, monkeypatch, listing_fails=False)
+        args.covenant_outpoint = value
+        with pytest.raises(SystemExit, match="--covenant-outpoint"):
+            await run()
+        assert client.broadcasts == []
+        assert not two_host._record_path(args).exists()
+
+    async def test_the_unverifiable_placeholder_is_replaced(self, name, tmp_path, monkeypatch) -> None:
+        args, client, spk, seed, run = _maker(name, tmp_path, monkeypatch, listing_fails=True, funded=True)
+        await seed(radiant_covenant_outpoint="<unverifiable>", radiant_covenant_spk_hex="51")
+        args.covenant_outpoint = f"{client.txid}:0"
+        await run()
+        assert _spent_outpoints(client) == [f"{client.txid}:0"]
+        record = two_host._read_back(args)
+        assert record.radiant_covenant_outpoint == f"{client.txid}:0"
+        assert record.radiant_covenant_spk_hex == spk.hex()
+
+    async def test_an_option_that_differs_from_the_record_is_refused(self, name, tmp_path, monkeypatch) -> None:
+        args, client, spk, seed, run = _maker(name, tmp_path, monkeypatch, listing_fails=True, funded=True)
+        kept = "cc" * 32 + ":0"
+        await seed(radiant_covenant_outpoint=kept, radiant_covenant_spk_hex=spk.hex())
+        args.covenant_outpoint = f"{client.txid}:0"
+        with pytest.raises(SystemExit, match="is not the outpoint"):
+            await run()
+        assert client.broadcasts == []
+        assert two_host._read_back(args).radiant_covenant_outpoint == kept
+
+    async def test_the_recorded_outpoint_given_again_is_not_read_again(self, name, tmp_path, monkeypatch) -> None:
+        args, client, spk, seed, run = _maker(name, tmp_path, monkeypatch, listing_fails=False, funded=True)
+        await seed(radiant_covenant_outpoint=f"{client.txid}:0", radiant_covenant_spk_hex=spk.hex())
+        client.listed_vout = 1  # the listing no longer shows the recorded output, as after the refund
+        args.covenant_outpoint = f"{client.txid}:0"
+        with pytest.raises(NetworkError, match="what spent the covenant is unknown"):  # the coordinator's answer
+            await run()
+        assert client.broadcasts == []
+
+    async def test_a_funded_taker_is_refused_before_the_option_is_read(self, name, tmp_path, monkeypatch) -> None:
+        args, client, _spk, _seed, run = _maker(name, tmp_path, monkeypatch, listing_fails=False, funded=True)
+        args.covenant_outpoint = f"{client.txid}:0"
+        with pytest.raises(SystemExit, match="the taker DID fund"):
+            await run()
+        assert client.listings == 0 and client.broadcasts == []
+
+    async def test_a_claim_on_record_is_refused_before_the_option_is_read(self, name, tmp_path, monkeypatch) -> None:
+        args, client, _spk, seed, run = _maker(name, tmp_path, monkeypatch, listing_fails=False, funded=True)
+        claim = ("0x" if name == "eth_swap_two_host" else "") + "dd" * 32
+        await seed(radiant_covenant_outpoint="<unverifiable>", counter_claim_tx=claim)
+        args.covenant_outpoint = f"{client.txid}:0"
+        with pytest.raises(SystemExit, match="counter-leg claim"):
+            await run()
+        assert client.listings == 0 and client.broadcasts == []

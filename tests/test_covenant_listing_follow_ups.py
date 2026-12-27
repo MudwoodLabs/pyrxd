@@ -21,7 +21,7 @@ import pytest
 from pyrxd.gravity.capped_fee_source import CappedFeeWalletSource
 from pyrxd.gravity.htlc_covenant import build_htlc_covenant_rxd
 from pyrxd.gravity.htlc_spend import FeeInput
-from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg
+from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg, SecondOpinionTxid
 from pyrxd.gravity.swap_coordinator import MarginPolicy, SwapCoordinator
 from pyrxd.gravity.swap_state import SwapRecord, SwapState
 from pyrxd.gravity.watch import ClaimExecutor, ExecOutcome
@@ -1195,3 +1195,103 @@ async def test_a_held_claim_re_sent_for_an_exhausted_pool_says_it_once() -> None
     _outcome, text = await swap.tick()
     assert "the held claim was re-sent instead" in text
     assert text.count("not shown unspent") == 1
+
+
+# --------------------------------------------------------------------------- the build's own listing state
+
+
+async def _second_takes(chain: _Chain, takes: Any) -> _Swap:
+    """The broadcast client refuses everything and ``takes`` says what the second operator takes.
+    A held claim is re-sent once before the next build."""
+    swap = await _Swap().open(chain, _pool(20), second_opinion_resend_ticks=1)
+    swap.leg.chain_io = swap.leg.chain_io.with_second_opinion((_Second(takes),))
+    chain.refuse_next = 1_000
+    return swap
+
+
+async def _claims_built_once_unlisted(swap: _Swap, ticks: int = 12) -> int:
+    swap.chain.unlisted.add(swap.spk_hash)
+    for _ in range(ticks):
+        await swap.tick()
+    return len(set(swap.sent()))
+
+
+async def test_a_claim_built_unlisted_is_counted_though_the_tick_read_the_listing() -> None:
+    chain = _Chain()
+    swap = await _second_takes(chain, lambda _claim, _sends: True)
+    chain.fail_reads = {chain.listing_reads + 2}  # the tick's read answers, the build's fails
+    _outcome, text = await swap.tick()
+    assert "not shown unspent" in text
+    assert await _claims_built_once_unlisted(swap) == UNLISTED_UNTAKEN_LIMIT
+
+
+async def test_a_claim_built_listed_is_not_counted_though_the_tick_read_failed() -> None:
+    chain = _Chain()
+    swap = await _second_takes(chain, lambda claim, _sends: claim >= 2)
+    chain.unlisted.add(swap.spk_hash)
+    await swap.tick()  # refused by both: one claim counted
+    chain.unlisted.clear()
+    chain.fail_reads = {chain.listing_reads + 1}  # the tick's read fails, the build's answers
+    _outcome, text = await swap.tick()
+    assert "held only" not in text and "not shown unspent" not in text
+    assert await _claims_built_once_unlisted(swap) == 2 + UNLISTED_UNTAKEN_LIMIT
+
+
+@pytest.mark.parametrize("unlisted", [True, False], ids=["both-unlisted", "both-listed"])
+async def test_when_both_reads_agree_a_second_operator_claim_is_counted_only_if_unlisted(unlisted: bool) -> None:
+    chain = _Chain()
+    swap = await _second_takes(chain, lambda _claim, _sends: True)
+    if unlisted:
+        chain.unlisted.add(swap.spk_hash)
+    said = [await swap.tick() for _ in range(12)]
+    assert ("not shown unspent" in said[0][1]) is unlisted
+    assert (len(set(swap.sent())) == UNLISTED_UNTAKEN_LIMIT) is unlisted
+
+
+async def test_a_txid_without_the_build_state_is_counted_from_the_tick_read(monkeypatch) -> None:
+    chain = _Chain()
+    swap = await _second_takes(chain, lambda _claim, _sends: True)
+    claim_asset = swap.leg.claim_asset
+
+    async def _bare(record: Any, preimage: bytes) -> str:
+        txid = await claim_asset(record, preimage)
+        return SecondOpinionTxid(str(txid), txid.raw)
+
+    monkeypatch.setattr(swap.leg, "claim_asset", _bare)
+    chain.unlisted.add(swap.spk_hash)
+    _outcome, text = await swap.tick()
+    assert "not shown unspent" not in text
+    assert await _claims_built_once_unlisted(swap) == UNLISTED_UNTAKEN_LIMIT
+
+
+class _Seen:
+    def __init__(self) -> None:
+        self.keys: set[bytes] = set()
+
+    def has_seen(self, key: bytes) -> bool:
+        return key in self.keys
+
+    def mark_seen(self, key: bytes) -> None:
+        self.keys.add(key)
+
+
+@pytest.mark.parametrize("path", ["unlisted", "held"])
+async def test_an_accepted_re_send_is_marked_seen(path: str) -> None:
+    chain, seen = _Chain(), _Seen()
+    if path == "unlisted":
+        swap = await _Swap().open(chain, _pool(5), seen_store=seen)
+        chain.unlisted.add(swap.spk_hash)
+        chain.refuse_next = 2
+        await swap.tick()
+        await swap.tick()
+    else:
+        swap = await _Swap().open(chain, _pool(5), seen_store=seen)
+        swap.leg.chain_io = swap.leg.chain_io.with_second_opinion((_Second(lambda _claim, _sends: True),))
+        chain.refuse_next = 1
+        await swap.tick()
+    assert seen.keys == set()
+    assert (await swap.tick())[0] in (ExecOutcome.BROADCAST, ExecOutcome.DECLINED)
+    sends = len(swap.sent())
+    outcome, text = await swap.tick()
+    assert outcome is ExecOutcome.DECLINED and "already broadcast" in text
+    assert len(swap.sent()) == sends

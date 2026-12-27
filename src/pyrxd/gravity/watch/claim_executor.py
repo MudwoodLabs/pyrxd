@@ -826,9 +826,18 @@ class ClaimExecutor:
         # exact bytes are held and re-sent on later ticks (see _resend_held), which spends no new fee input.
         from pyrxd.gravity.radiant_leg import SecondOpinionTxid
 
+        unchecked_sent = ""
         if isinstance(txid, SecondOpinionTxid):
-            if unlisted:
-                self._count_untaken(outpoint, txid.raw)
+            # The build's own listing state, when the leg says it. A txid without it leaves the
+            # count to this tick's covenant read.
+            if not hasattr(txid, "unlisted_claim"):
+                if unlisted:
+                    self._count_untaken(outpoint, txid.raw)
+            elif txid.unlisted_claim is None:
+                self._end_untaken(outpoint)
+            else:
+                self._count_untaken(outpoint, txid.unlisted_claim)
+                unchecked_sent = _NOT_SHOWN_UNSPENT
             kept = self._hold(outpoint, txid.raw)
             logger.warning(
                 "autonomous claim swap %s: claim %s was taken only by a second-opinion server after the "
@@ -851,7 +860,7 @@ class ClaimExecutor:
             txid,
             record.terms.radiant_amount,
         )
-        return ExecOutcome.BROADCAST, _why("broadcast", f"covenant claim broadcast, txid {txid}")
+        return ExecOutcome.BROADCAST, _why("broadcast", f"covenant claim broadcast, txid {txid}{unchecked_sent}")
 
     async def _resend_held(
         self, swap_id: str, outpoint: str, held: tuple[bytes, int], leg

@@ -90,8 +90,10 @@ from _dust_swap_shared import (
     derive_counter_timelock,
     drive_maker_abort,
     elapsed_reserve_blocks,
+    maker_abort_named_covenant,
     maker_abort_rebuild_state,
     merge_with_persisted_record,
+    persist_maker_abort_covenant,
     prior_fund_record,
     recovery_covenant_outpoint,
     refuse_by_persisted_state,
@@ -1483,6 +1485,9 @@ async def maker_phase_abort(args) -> None:
     and it belongs in ``--phase refund`` where the coordinator's trigger and role guard apply. It
     refuses as well when this host's record holds a counter-leg locator (the taker did fund, whatever
     the exchange directory holds now) or says this maker claimed the counter leg.
+
+    ``--covenant-outpoint`` is read from the chain and recorded before the refund, so the refund does
+    not need the covenant's listing (``maker_abort_named_covenant``).
     """
     io_dir = _io_dir(args)
     local = _load_local_secret(args)
@@ -1511,6 +1516,9 @@ async def maker_phase_abort(args) -> None:
     fee_source = _require_fee_source(args, what="the maker's asset abort (--phase abort)")
     rxd_leg = _radiant_leg(args, taker_pkh=taker_pkh, maker_pkh=maker_pkh, fee_source=fee_source)
     refuse_maker_abort_with_a_counter_leg(record, path=_record_sink(args.local_out, terms.hashlock).found_at)
+    pinned = await maker_abort_named_covenant(
+        record, getattr(args, "covenant_outpoint", ""), rxd_leg=rxd_leg, covenant_spk=cov.funded_spk
+    )
     # The coordinator needs a counter leg; nothing here calls it. maker_claim_privkey=None: this phase
     # must not be able to claim the taker's BTC. The funding UTXO is the recorded one at
     # PARAMS_MISMATCH, else a placeholder (the maker never funds the HTLC), as in --phase lock-claim.
@@ -1531,10 +1539,12 @@ async def maker_phase_abort(args) -> None:
         claim_to_spk=bytes.fromhex(args.btc_maker_payout_spk_hex),
         maker_claim_privkey=None,
     )
-    coord = _coordinator(
-        args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="abort"
-    )
     confirm(MAKER_ABORT_CONFIRM, auto_yes=args.yes)
+    if pinned is not record:
+        await persist_maker_abort_covenant(_record_sink(args.local_out, terms.hashlock), pinned)
+    coord = _coordinator(
+        args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=pinned, phase="abort"
+    )
     # The leg's own P3 maturity self-check refuses before t_rxd with an exact "needs N, has M" a
     # block-based poller retries on, so there is nothing to pre-check here.
     await drive_maker_abort(coord)
@@ -1769,9 +1779,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--covenant-outpoint",
         default="",
-        help="(claim, refund; taker abort) the covenant's funding outpoint TXID:VOUT, read from the chain before use. "
+        help="(claim, refund, abort) the covenant's funding outpoint TXID:VOUT, read from the chain before use. "
         "Without it the outpoint in this host's record is used, if it has one. A taker's abort only prints what "
-        "it reads; a maker's abort ignores this.",
+        "it reads; a maker's abort records it and refunds at it.",
     )
     # RXD fee UTXO (party-local; never serialised)
     p.add_argument("--fee-txid", default="")
