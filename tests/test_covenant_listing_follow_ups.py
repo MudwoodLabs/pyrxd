@@ -794,6 +794,17 @@ async def test_a_refused_re_send_says_the_covenant_could_not_be_read(client: typ
     assert len(chain.broadcasts) == 2 and coord._mismatched_claim_txid is not None
 
 
+@pytest.mark.parametrize("client", [_HistoryChain, _Chain], ids=["spend-read", "one-chain-io"])
+async def test_a_re_send_the_node_already_has_counts_as_sent(client: type[_Chain]) -> None:
+    """The first claim relayed though its reply named another txid: the node says it has it."""
+    chain = client()
+    coord, _leg = await _mis_echoed_claim(chain)
+    chain.known = True
+    await coord._claim_asset_once(_P)
+    assert len(chain.broadcasts) == 2 and chain.broadcasts[0] == chain.broadcasts[1]
+    assert coord._mismatched_claim_txid is None
+
+
 async def test_an_unreadable_covenant_with_no_held_bytes_sends_nothing() -> None:
     chain = _HistoryChain()
     coord, _leg = await _mis_echoed_claim(chain)
