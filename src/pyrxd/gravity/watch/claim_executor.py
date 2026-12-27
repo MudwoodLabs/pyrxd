@@ -855,9 +855,18 @@ class ClaimExecutor:
         # Instead the exact bytes are held and re-sent on later ticks (see _resend_held), which spends no new fee input.
         from pyrxd.gravity.radiant_leg import SecondOpinionTxid
 
+        unchecked_sent = ""
         if isinstance(txid, SecondOpinionTxid):
-            if unlisted:
-                self._count_untaken(outpoint, txid.raw)
+            # The build's own listing state, when the leg says it. A txid without it leaves the
+            # count to this tick's covenant read.
+            if not hasattr(txid, "unlisted_claim"):
+                if unlisted:
+                    self._count_untaken(outpoint, txid.raw)
+            elif txid.unlisted_claim is None:
+                self._end_untaken(outpoint)
+            else:
+                self._count_untaken(outpoint, txid.unlisted_claim)
+                unchecked_sent = getattr(txid, "unlisted_note", unchecked)
             kept = self._hold(outpoint, txid.raw)
             logger.warning(
                 "autonomous claim swap %s: only one server's word says it holds claim %s; not marked seen, %s",
@@ -879,7 +888,7 @@ class ClaimExecutor:
             txid,
             record.terms.radiant_amount,
         )
-        return ExecOutcome.BROADCAST, _why("broadcast", f"covenant claim broadcast, txid {txid}")
+        return ExecOutcome.BROADCAST, _why("broadcast", f"covenant claim broadcast, txid {txid}{unchecked_sent}")
 
     async def _disposition_claims(self, record: SwapRecord, locator: Any, burial_blocks: int) -> tuple[Any, ...]:
         """The claim-leaf spends a status source with ``spend_disposition`` saw, verified ones first;

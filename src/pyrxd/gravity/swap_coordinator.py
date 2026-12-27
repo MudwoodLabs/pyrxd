@@ -1708,6 +1708,25 @@ def _serialized_step(method):
 #: What :meth:`SwapCoordinator.post_asset_lock_revalidate` pins when it cannot recompute the covenant.
 _UNVERIFIABLE_COVENANT_PIN = "<unverifiable>"
 
+
+def covenant_pinned(record: SwapRecord) -> bool:
+    """Whether *record* pins a covenant outpoint the spend read can use. The placeholder
+    :meth:`SwapCoordinator.post_asset_lock_revalidate` writes when it cannot recompute the covenant
+    (PARAMS_MISMATCH) pins nothing."""
+    return record.radiant_covenant_outpoint not in (None, _UNVERIFIABLE_COVENANT_PIN)
+
+
+def counter_leg_claim_on_record(record: SwapRecord) -> str | None:
+    """The counter-leg claim *record* holds, if any (``counter_claim_tx``, or the transaction of a
+    recorded ``claimed`` disposition)."""
+    if record.counter_claim_tx is not None:
+        return str(record.counter_claim_tx)
+    cd = record.counter_disposition
+    if cd is not None and cd.kind == "claimed":
+        return str(cd.tx_hash)
+    return None
+
+
 #: Where a MAKER's covenant refund may be SENT from (#850 PR 11): the states in which the maker has not
 #: revealed ``p`` and has not reached BOTH_LOCKED, whose maker refund is
 #: ``maybe_refund_asset_on_maker_stall``.
@@ -4538,20 +4557,12 @@ class SwapCoordinator:
         return ValidationError(f"{step} is valid from {names}, not {self.record.state.value}.{hint}")
 
     def _counter_leg_claim_on_record(self) -> str | None:
-        """The counter-leg claim this record holds, if any (``counter_claim_tx``, or the transaction
-        of a recorded ``claimed`` disposition)."""
-        if self.record.counter_claim_tx is not None:
-            return str(self.record.counter_claim_tx)
-        cd = self.record.counter_disposition
-        if cd is not None and cd.kind == "claimed":
-            return str(cd.tx_hash)
-        return None
+        """:func:`counter_leg_claim_on_record` of this record."""
+        return counter_leg_claim_on_record(self.record)
 
     def _covenant_pinned(self) -> bool:
-        """Whether the record pins a covenant outpoint the spend read can use. The placeholder
-        :meth:`post_asset_lock_revalidate` writes when it cannot recompute the covenant
-        (PARAMS_MISMATCH) pins nothing."""
-        return self.record.radiant_covenant_outpoint not in (None, _UNVERIFIABLE_COVENANT_PIN)
+        """:func:`covenant_pinned` of this record."""
+        return covenant_pinned(self.record)
 
     async def _pin_maker_covenant(self) -> None:
         """Pin the covenant outpoint before the maker's refund is sent, so the read that ends the record
@@ -4564,7 +4575,9 @@ class SwapCoordinator:
             raise NetworkError(
                 f"the covenant cannot be pinned: {exc}. Nothing was sent and the record is unchanged. If the "
                 "covenant was already spent before this record pinned it, its spend cannot be read from the "
-                "record; check the covenant address yourself."
+                "record; check the covenant address yourself. If it is the listing that failed, naming the "
+                "covenant's funding outpoint on the record (the two-host scripts: --covenant-outpoint) lets it "
+                "be read without the listing."
             ) from exc
         spk = bytes(await self.radiant_leg.expected_covenant_scriptpubkey(terms)).hex()
         self.record = self.record.with_radiant_lock(outpoint, spk)

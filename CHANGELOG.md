@@ -144,6 +144,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   wrong at once about a live covenant can stop new fee inputs for it after two untaken claims.
   The page says the covenant was not shown
   unspent and may already be spent. The count is in memory, so a restart starts it again.
+  A claim only a second-opinion server took is counted by the listing read made for its build,
+  not the executor's earlier read.
 - **A covenant claim answered with another txid is re-sent when the covenant cannot be read.** The
   coordinator keeps the claim bytes only when the server answered the broadcast with another txid,
   and re-sends those same bytes, while the process holds them. After a timeout or a lost reply it
@@ -161,6 +163,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   value must be `TXID:VOUT` and is read from the chain before it is used; if it is not found there
   the phase exits, except the taker's abort, which prints why and still sends the refund. A taker's
   refund or abort that read the output after a failed listing says it was not shown to be unspent.
+  The maker's `--phase abort` takes the option too: it records the outpoint with the covenant script
+  before the refund is sent, so a failed listing no longer stops that refund. A refused value, or one
+  that differs from the recorded outpoint, exits with nothing sent. The recorded outpoint given again
+  is not re-read.
 - **The two-host maker's wait and taker's refund now use the lookup the covenant leg has.** Before,
   they called a method the leg does not have: the taker's `--phase refund` always exited, the
   maker's wait for the covenant never ended, and the taker's abort could not print the covenant.

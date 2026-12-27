@@ -320,6 +320,11 @@ class SecondOpinionTxid(str):
     """
 
     raw: bytes
+    #: Set by :meth:`RadiantCovenantLeg.claim_asset` only, as on the exceptions it raises: the claim's
+    #: bytes if it was built while the covenant's listing failed, else None.
+    unlisted_claim: bytes | None
+    #: With it: the :class:`UnlistedOutpoint` note of that build.
+    unlisted_note: str
 
     def __new__(cls, txid: str, raw: bytes) -> SecondOpinionTxid:
         self = super().__new__(cls, txid)
@@ -2019,7 +2024,8 @@ class RadiantCovenantLeg:
 
         Whatever the broadcast raises, a cancellation included, carries ``unlisted_claim``: the
         claim's bytes if it was built while the covenant was not shown unspent
-        (:class:`UnlistedOutpoint`), else None; then also ``unlisted_note``, that outpoint's note.
+        (:class:`UnlistedOutpoint`), else None; then also ``unlisted_note``, that outpoint's note. A
+        :class:`SecondOpinionTxid` it returns carries the same.
         """
         if not isinstance(record, SwapRecord):
             raise ValidationError("record must be a SwapRecord")
@@ -2039,14 +2045,19 @@ class RadiantCovenantLeg:
                 fee_policy=self.fee_policy,
             )
             self._assert_affordable(tx, fee, blocks_to_deadline=blocks_to_deadline, kind="claim")
+        unlisted_claim = tx.serialize() if isinstance(outpoint, UnlistedOutpoint) else None
         try:
-            return await self._broadcast(tx)
+            txid = await self._broadcast(tx)
         except BaseException as exc:
-            unlisted = isinstance(outpoint, UnlistedOutpoint)
-            exc.unlisted_claim = tx.serialize() if unlisted else None  # type: ignore[attr-defined]
+            exc.unlisted_claim = unlisted_claim  # type: ignore[attr-defined]
             if isinstance(outpoint, UnlistedOutpoint):
                 exc.unlisted_note = outpoint.note  # type: ignore[attr-defined]
             raise
+        if isinstance(txid, SecondOpinionTxid):
+            txid.unlisted_claim = unlisted_claim
+            if isinstance(outpoint, UnlistedOutpoint):
+                txid.unlisted_note = outpoint.note
+        return txid
 
     async def rebroadcast_claim_if_evicted(self, record: SwapRecord, preimage: bytes) -> str | None:
         """Re-broadcast the taker's claim if it has fallen out of the mempool. Returns the new txid,

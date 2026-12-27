@@ -37,8 +37,13 @@ from pyrxd.gravity.funding_spv import DEFAULT_ELAPSED_BOUND_POLICY, ElapsedBound
 from pyrxd.gravity.radiant_leg import UnlistedOutpoint
 from pyrxd.gravity.record_sink import MOVED_RECORD_MARKER, JsonFileRecordSink, swap_record_sink
 from pyrxd.gravity.reorg_cost import PHOTONS_PER_RXD
-from pyrxd.gravity.swap_coordinator import measure_margin_from_btc_block_times, taker_gate_early_bound
-from pyrxd.gravity.swap_state import TERMINAL_STATES, AbortReason, SwapState
+from pyrxd.gravity.swap_coordinator import (
+    counter_leg_claim_on_record,
+    covenant_pinned,
+    measure_margin_from_btc_block_times,
+    taker_gate_early_bound,
+)
+from pyrxd.gravity.swap_state import TERMINAL_STATES, AbortReason, RecordRole, SwapState
 from pyrxd.network.bitcoin import MempoolSpaceSource
 from pyrxd.security.errors import NetworkError, ValidationError
 from pyrxd.security.units import ChainHeight
@@ -1514,6 +1519,42 @@ async def with_checked_covenant_outpoint(record: Any, given: str, *, rxd_leg: An
         given, rxd_leg=rxd_leg, covenant_spk=covenant_spk, expected_photons=record.terms.radiant_amount
     )
     return dataclasses.replace(record, radiant_covenant_outpoint=outpoint)
+
+
+async def maker_abort_named_covenant(record: Any, given: str, *, rxd_leg: Any, covenant_spk: bytes) -> Any:
+    """The record the maker's ``--phase abort`` drives, with ``--covenant-outpoint`` *given*.
+
+    *record* itself when there is nothing to add: no value, the outpoint it already pins (not read
+    again, so the run that closes the record after the refund is not refused), or a counter-leg
+    claim on record, which the coordinator refuses before any read. Otherwise the output is checked
+    on the chain and pinned with the covenant script, as the coordinator pins it. A refused value,
+    or one that differs from the pinned outpoint, exits.
+    """
+    if not given or counter_leg_claim_on_record(record) is not None:
+        return record
+    pinned = record.radiant_covenant_outpoint if covenant_pinned(record) else None
+    if given.lower() == pinned:
+        return record
+    checked = await with_checked_covenant_outpoint(record, given, rxd_leg=rxd_leg, covenant_spk=covenant_spk)
+    outpoint = checked.radiant_covenant_outpoint
+    if pinned is not None:
+        if outpoint == pinned:
+            return record
+        raise CovenantOutpointRefused(
+            f"--covenant-outpoint {outpoint} is not the outpoint this host's record holds ({pinned}).",
+            " Leave the option out to use the recorded one.",
+        )
+    return record.with_radiant_lock(outpoint, bytes(covenant_spk).hex())
+
+
+async def persist_maker_abort_covenant(sink: Any, record: Any) -> None:
+    """Write the record :func:`maker_abort_named_covenant` pinned, before the refund is sent."""
+    if record.role is None:
+        record = dataclasses.replace(record, role=RecordRole.MAKER)
+    try:
+        await sink(record)
+    except ValidationError as exc:
+        raise SystemExit(f"REFUSING maker --phase abort: {exc} Nothing was sent.") from None
 
 
 async def recovery_covenant_outpoint(
