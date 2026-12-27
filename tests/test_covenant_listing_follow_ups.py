@@ -1080,3 +1080,118 @@ async def test_closing_does_not_wait_long_for_a_server_that_never_closes() -> No
         started = time.monotonic()
         await client.close()
         assert time.monotonic() - started < 6
+
+
+# --------------------------------------------------------------------------- what the page says happens next
+
+
+async def _held_from_a_listed_build(**executor_kw: Any) -> tuple[_Chain, _Swap]:
+    chain = _Chain()
+    swap = await _Swap().open(chain, _pool(8), **executor_kw)
+    chain.mis_echo_next = True
+    assert "re-sending the same bytes next tick" in (await swap.tick())[1]
+    return chain, swap
+
+
+@pytest.mark.parametrize("mismatch", ["with-the-bytes", "from-a-custom-chain-io"])
+async def test_a_mismatch_beside_an_earlier_held_claim_says_the_earlier_one_is_re_sent(mismatch: str) -> None:
+    chain, swap = await _held_from_a_listed_build()
+    first = swap.sent()[0]
+    chain.unlisted.add(swap.spk_hash)
+    chain.age(await _near_blocks(swap))  # a new block near the deadline: a second claim is built
+    send = swap.leg.chain_io.broadcast
+    if mismatch == "with-the-bytes":
+        chain.mis_echo_next = True
+    else:
+
+        async def _bare(raw: bytes) -> str:
+            chain.broadcasts.append(bytes(raw))
+            raise BroadcastEchoMismatch(hash256(raw)[::-1].hex(), "ff" * 32)
+
+        swap.leg.chain_io.broadcast = _bare
+    _outcome, text = await swap.tick()
+    assert swap.sent()[-1] != first
+    assert "the earlier claim stays held and is re-sent until the next block, then rebuilding" in text
+    assert "the same bytes" not in text and "rebuilding next tick" not in text
+    swap.leg.chain_io.broadcast = send
+    before = len(swap.sent())
+    await swap.tick()
+    assert swap.sent()[before:] == [first]
+
+
+async def test_a_mismatch_after_the_held_claim_ran_out_says_a_new_one_is_built() -> None:
+    chain, swap = await _held_from_a_listed_build(second_opinion_resend_ticks=1)
+    chain.mis_echo_next = True
+    await swap.tick()  # the one re-send
+    chain.unlisted.add(swap.spk_hash)
+    chain.mis_echo_next = True
+    _outcome, text = await swap.tick()
+    assert "the earlier claim stays held; rebuilding next tick" in text
+    assert "the same bytes" not in text
+    await swap.tick()
+    assert len(set(swap.sent())) == 3
+
+
+async def test_a_mismatch_at_the_limit_beside_a_held_claim_says_both_are_re_sent() -> None:
+    chain = _Chain()
+    swap = await _Swap().open(chain, _pool(8), second_opinion_resend_ticks=1)
+    chain.unlisted.add(swap.spk_hash)
+    for _ in range(2):  # the first claim, then its one re-send
+        chain.mis_echo_next = True
+        await swap.tick()
+    chain.mis_echo_next = True
+    _outcome, text = await swap.tick()
+    assert "the earlier claim stays held; it and this one are re-sent next tick" in text
+    first, second = dict.fromkeys(swap.sent())
+    before = len(swap.sent())
+    chain.refuse_next = 2  # refused, so the re-send does not stop at the first
+    await swap.tick()
+    assert swap.sent()[before:] == [first, second]
+
+
+# --------------------------------------------------------------------------- the held re-send's page
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["listed", "unlisted"])
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        ("refused", "held claim refused by every server"),
+        ("transport", "held claim re-send failed"),
+        ("mismatch", "held claim re-send echo mismatch"),
+        ("second-only", "held only by a second-opinion server"),
+        ("taken", "held claim now taken by the broadcast client"),
+    ],
+)
+async def test_a_held_re_send_says_once_when_the_covenant_was_not_listed(answer: str, said: str, listed: bool) -> None:
+    chain, swap = await _held_from_a_listed_build()
+    if not listed:
+        chain.unlisted.add(swap.spk_hash)
+    if answer in ("refused", "second-only"):
+        chain.refuse_next = 1
+    if answer == "second-only":
+        swap.leg.chain_io = swap.leg.chain_io.with_second_opinion((_Second(lambda _claim, _sends: True),))
+    elif answer == "mismatch":
+        chain.mis_echo_next = True
+    elif answer == "transport":
+
+        async def _timeout(raw: bytes) -> str:
+            raise TimeoutError("timed out")
+
+        chain.broadcast = _timeout
+    _outcome, text = await swap.tick()
+    assert said in text
+    assert text.count("not shown unspent") == (0 if listed else 1)
+
+
+async def test_a_held_claim_re_sent_for_an_exhausted_pool_says_it_once() -> None:
+    chain = _Chain()
+    swap = await _Swap().open(chain, _pool(1))
+    chain.mis_echo_next = True
+    await swap.tick()
+    chain.unlisted.add(swap.spk_hash)
+    chain.age(await _near_blocks(swap))
+    chain.refuse_next = 1
+    _outcome, text = await swap.tick()
+    assert "the held claim was re-sent instead" in text
+    assert text.count("not shown unspent") == 1

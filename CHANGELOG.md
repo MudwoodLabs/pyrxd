@@ -83,6 +83,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   too long to read; a node refuses a second spend. An unread covenant is no longer reported as "no
   longer reads unspent"; for a recorded refund the error names `swap build-refund
   --covenant-outpoint`.
+- **`swap status --check-chain` no longer stops when a covenant's listing or history cannot be read
+  and its outpoint is recorded or named.** It prints the value, funding height and depth from the
+  outpoint's transaction, and reports `COVENANT_SPEND_UNKNOWN`: that read does not show whether the
+  output is still unspent.
 - **The two-host swap scripts read the covenant by its recorded outpoint** in the claim and refund
   phases, and accept `--covenant-outpoint` where their record lacks it. A given value must be
   `TXID:VOUT` and is read from the chain before anything is recorded; if it is not found there the

@@ -681,7 +681,10 @@ class ClaimExecutor:
                 return sent, _why(kind, said)
         # A hold whose re-sends ran out (0 left) keeps its bytes but is due a rebuild.
         elif held is not None and held[1] > 0 and (not near or not new_block):
-            return await self._resend_held(swap_id, outpoint, held, leg)
+            sent, why = await self._resend_held(swap_id, outpoint, held, leg)
+            if unlisted:
+                why = _why(why.kind, why + _NOT_SHOWN_UNSPENT)
+            return sent, why
         from pyrxd.gravity.radiant_leg import RadiantEchoMismatch
 
         # Kept until a rebuild is sent: when the pool cannot fund one, these bytes are re-sent instead.
@@ -792,9 +795,9 @@ class ClaimExecutor:
             if not isinstance(exc, RadiantEchoMismatch):
                 # Only a custom chain IO raises a bare one, without the bytes it sent: nothing to
                 # re-send, so the next tick rebuilds, as it did for every mismatch before #789.
-                then = "re-sending the same bytes" if self._at_untaken_limit(outpoint) else "rebuilding"
+                then = self._after_mismatch(outpoint, False, near and not self._at_untaken_limit(outpoint))
                 return ExecOutcome.FAILED, _why(
-                    "echo_mismatch", f"claim broadcast echo mismatch; {then} next tick: {exc}{unchecked}"
+                    "echo_mismatch", f"claim broadcast echo mismatch; {then}: {exc}{unchecked}"
                 )
             # The broadcast client answered with another txid (#789). The claim may have relayed, so
             # it is not rebuilt: its exact bytes are held and re-sent on later ticks (see
@@ -803,19 +806,13 @@ class ClaimExecutor:
             # marked seen: the client that answered is the one whose reply was wrong, and the claim may
             # have been dropped. The hold is in memory only; a restart rebuilds, which cannot pay
             # twice (the covenant is spent once, to a fixed destination).
-            self._hold(outpoint, exc.raw)
+            then = self._after_mismatch(outpoint, self._hold(outpoint, exc.raw), near)
             logger.error(
-                "autonomous claim swap %s: the broadcast server answered txid %r for claim %s; not marked "
-                "seen, its bytes are re-sent for up to %d ticks before a rebuild",
+                "autonomous claim swap %s: the broadcast server answered txid %r for claim %s; not marked seen; %s",
                 swap_id,
                 exc.echoed,
                 exc.local_txid,
-                self._resend_ticks,
-            )
-            then = (
-                "re-sending the same bytes until the next block, then rebuilding"
-                if near
-                else "re-sending the same bytes next tick"
+                then,
             )
             return ExecOutcome.FAILED, _why("echo_mismatch", f"claim broadcast echo mismatch; {then}: {exc}{unchecked}")
         except NetworkError as exc:
@@ -832,13 +829,15 @@ class ClaimExecutor:
         if isinstance(txid, SecondOpinionTxid):
             if unlisted:
                 self._count_untaken(outpoint, txid.raw)
-            self._hold(outpoint, txid.raw)
+            kept = self._hold(outpoint, txid.raw)
             logger.warning(
                 "autonomous claim swap %s: claim %s was taken only by a second-opinion server after the "
-                "first endpoint refused it; not marked seen, its bytes are re-sent for up to %d ticks",
+                "first endpoint refused it; not marked seen, %s",
                 swap_id,
                 txid,
-                self._resend_ticks,
+                f"its bytes are re-sent for up to {self._resend_ticks} ticks"
+                if kept
+                else "an earlier claim stays held",
             )
         else:
             # The broadcast client took this claim: a claim held from an earlier build is done with.
@@ -949,13 +948,32 @@ class ClaimExecutor:
         self._untaken.pop(outpoint, None)
         self._ticks_since_build.pop(outpoint, None)
 
-    def _hold(self, outpoint: str, raw: bytes) -> None:
+    def _hold(self, outpoint: str, raw: bytes) -> bool:
         """Hold *raw* for re-sending. While claims are being counted for *outpoint*
-        (:data:`UNLISTED_UNTAKEN_LIMIT`), bytes already held are not replaced by other bytes."""
+        (:data:`UNLISTED_UNTAKEN_LIMIT`), bytes already held are not replaced by other bytes.
+        Returns whether *raw* is now held."""
         held = self._held.get(outpoint)
         if outpoint in self._untaken and held is not None and held[0] != raw:
-            return
+            return False
         self._held[outpoint] = (raw, self._resend_ticks)
+        return True
+
+    def _after_mismatch(self, outpoint: str, kept: bool, near: bool) -> str:
+        """What the next tick does after a claim the broadcast client answered with another txid,
+        for the page text. *kept* says whether that claim's bytes are the ones now held; *near*,
+        whether a new block brings a rebuild."""
+        held = self._held.get(outpoint)
+        limit = self._at_untaken_limit(outpoint)
+        earlier = "" if kept or held is None else "the earlier claim stays held"
+        if earlier and limit:
+            what = f"{earlier}; it and this one are re-sent"
+        elif earlier and held is not None and held[1] > 0:
+            what = f"{earlier} and is re-sent"
+        elif kept or limit:
+            what = "re-sending the same bytes"
+        else:
+            return f"{earlier}; rebuilding next tick" if earlier else "rebuilding next tick"
+        return f"{what} until the next block, then rebuilding" if near else f"{what} next tick"
 
     async def _send_unlisted(self, swap_id: str, outpoint: str, leg: Any) -> tuple[ExecOutcome, str, str]:
         """Re-send the held claim, then the last one built if it differs, for a covenant whose
