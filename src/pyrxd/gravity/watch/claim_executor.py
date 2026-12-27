@@ -106,13 +106,15 @@ MAINNET_DUST_CEILING_PHOTONS = 10_000
 #: claim is also rebuilt once per new block (``ClaimExecutor._near_deadline``).
 SECOND_OPINION_RESEND_TICKS = 10
 
-#: Refusals in a row of claims built while the covenant's listing failed, after which a new fee input
-#: is taken for that outpoint only near the deadline: once per new block, or after
-#: ``second_opinion_resend_ticks`` ticks of re-sending since the last build. Every other tick re-sends
-#: the held claim, then the last one refused or whose send failed. The count ends when the broadcast
-#: client accepts (or already has) a claim or a listing answers; a claim only a second-opinion server
-#: takes leaves it. Two, because the first refusal may have been caused by the fee input itself.
-UNLISTED_REFUSAL_LIMIT = 2
+#: For a covenant whose listing failed: the claims built and not taken by the broadcast client,
+#: whatever the reason (a refusal, a transport failure, another txid, a TLS pin mismatch, a
+#: cancelled tick, or only a second-opinion server taking it), after which a new fee input is taken
+#: for it only near the deadline: once per new block, or after ``second_opinion_resend_ticks`` ticks
+#: of re-sending since the last build. Every other tick re-sends the bytes already built. The count
+#: ends when the broadcast client takes (or already has) a claim, or when a listing answers. An
+#: attempt that builds no claim is not counted. Two, because the first claim may have gone untaken
+#: because of its fee input.
+UNLISTED_UNTAKEN_LIMIT = 2
 
 #: Added to a refusal's outcome and page text when the covenant's listing failed.
 _NOT_SHOWN_UNSPENT = (
@@ -421,12 +423,11 @@ class ClaimExecutor:
         # one small entry per covenant this process has claimed, and a tower restart clears them.
         self._built_at: dict[str, tuple[int, int]] = {}
         self._near_logged: set[str] = set()
-        # By covenant outpoint, while its listing fails: how many claims in a row the node refused,
-        # the bytes to re-send past the limit (the last claim refused, or a later one whose send
-        # failed) and which of the two they are (UNLISTED_REFUSAL_LIMIT). And the ticks that only
-        # re-sent since the last build. In memory only, like the holds.
-        self._unlisted_refused: dict[str, tuple[int, bytes, str]] = {}
-        self._unlisted_resends: dict[str, int] = {}
+        # By covenant outpoint, while its listing fails: how many claims were built that the
+        # broadcast client has not taken, and the last one's bytes (UNLISTED_UNTAKEN_LIMIT). And the
+        # ticks that only re-sent since the last build. In memory only, like the holds.
+        self._untaken: dict[str, tuple[int, bytes]] = {}
+        self._ticks_since_build: dict[str, int] = {}
         # Why this tick's execute() ended as it did, by swap id, for the claim page (#935). Set by
         # execute(), taken (and so cleared) by the reconciler right after; see take_reason.
         self._reasons: dict[str, ExecReason] = {}
@@ -573,7 +574,7 @@ class ClaimExecutor:
         unlisted = isinstance(outpoint, UnlistedOutpoint)
         unchecked = _NOT_SHOWN_UNSPENT if unlisted else ""
         if not unlisted:
-            self._unlisted_refused.pop(outpoint, None)
+            self._end_untaken(outpoint)
         # MEMPOOL-AWARE idempotency (review HIGH, the stronger guard alongside the SeenStore below):
         # find_covenant_utxo's scan is mempool-BLIND (scantxoutset), so a covenant we — or anyone — already
         # broadcast a claim for still reads "unspent" until that claim confirms. A mempool-aware re-check
@@ -667,14 +668,17 @@ class ClaimExecutor:
         held = self._held.get(outpoint)
         built = self._built_at.get(outpoint)
         new_block = built is None or (low_rxd > built[0] and now_rxd > built[1])
-        # Past the refusal limit (UNLISTED_REFUSAL_LIMIT) a new fee input is taken only near the
-        # deadline, on a new block or after enough re-sending ticks (a depth source that stands still
-        # or once reported too deep gives no new block); otherwise the bytes already built are re-sent.
-        if self._over_unlisted_limit(outpoint):
-            resends = self._unlisted_resends.get(outpoint, 0)
-            if not (near and (new_block or resends >= self._resend_ticks)):
-                self._unlisted_resends[outpoint] = resends + 1
-                return await self._resend_unlisted(swap_id, outpoint, leg)
+        # At the limit (UNLISTED_UNTAKEN_LIMIT) a new fee input is taken only near the deadline, on a
+        # new block or after enough re-sending ticks (a depth source that stands still or once
+        # reported too deep gives no new block); otherwise the bytes already built are re-sent.
+        if self._at_untaken_limit(outpoint):
+            ticks = self._ticks_since_build.get(outpoint, 0)
+            if not (near and (new_block or ticks >= self._resend_ticks)):
+                self._ticks_since_build[outpoint] = ticks + 1
+                sent, kind, said = await self._send_unlisted(swap_id, outpoint, leg)
+                if sent is not ExecOutcome.BROADCAST:
+                    said += _NOT_SHOWN_UNSPENT
+                return sent, _why(kind, said)
         # A hold whose re-sends ran out (0 left) keeps its bytes but is due a rebuild.
         elif held is not None and held[1] > 0 and (not near or not new_block):
             return await self._resend_held(swap_id, outpoint, held, leg)
@@ -686,15 +690,26 @@ class ClaimExecutor:
         # per-block gate and climb through the last horizon again (re-review of the #986 fix round).
         was = self._built_at.get(outpoint, (low_rxd, now_rxd))
         self._built_at[outpoint] = (max(was[0], low_rxd), max(was[1], now_rxd))
-        self._unlisted_resends.pop(outpoint, None)
         try:
-            txid = await leg.claim_asset(record, bytes(p))
+            try:
+                txid = await leg.claim_asset(record, bytes(p))
+            except BaseException as exc:
+                # The leg sets ``unlisted_claim`` on whatever the broadcast raised: the claim's
+                # bytes, or None when the listing answered for the build. Without it, no claim
+                # was built.
+                if hasattr(exc, "unlisted_claim"):
+                    if exc.unlisted_claim is None:
+                        self._end_untaken(outpoint)
+                    else:
+                        self._count_untaken(outpoint, exc.unlisted_claim)
+                        unchecked = _NOT_SHOWN_UNSPENT
+                raise
         except asyncio.CancelledError as exc:
             # The tick was cancelled after the broadcast client answered with another txid, while the
             # second opinions were asked (RadiantChainIO.broadcast chains the mismatch as the cause):
             # the bytes went out, so they are held as on a mismatch, not lost (Mythos pass on #986, F3.1).
             if isinstance(exc.__cause__, RadiantEchoMismatch):
-                self._held[outpoint] = (exc.__cause__.raw, self._resend_ticks)
+                self._hold(outpoint, exc.__cause__.raw)
             raise
         except InsufficientFundsError as exc:
             # PRE-BROADCAST fee gate (gap-closure A1): the dispensed fee input is below the
@@ -757,15 +772,7 @@ class ClaimExecutor:
             # signature commits to), and nothing clears a seen mark (Mythos pass on #934 and its
             # re-review). The next tick rebuilds with a new fee input, bounded by the capped,
             # dispense-once pool, the same trade the InsufficientFundsError arm makes. A claim built
-            # while the covenant's listing failed is bounded further: see UNLISTED_REFUSAL_LIMIT.
-            raw_refused = getattr(exc, "unlisted_claim", None)
-            if raw_refused is None:
-                # The listing answered for the build.
-                self._unlisted_refused.pop(outpoint, None)
-            else:
-                count = self._unlisted_refused.get(outpoint, (0,))[0]
-                self._unlisted_refused[outpoint] = (count + 1, raw_refused, "last refused claim")
-                unchecked = _NOT_SHOWN_UNSPENT
+            # while the covenant's listing failed is bounded further: see UNLISTED_UNTAKEN_LIMIT.
             if not _is_consensus_rejection(exc):
                 # A conflict, a missing input, a fee, policy or unrecognised answer: a plain retry.
                 return ExecOutcome.FAILED, _why("broadcast_refused", f"claim broadcast failed: {exc}{unchecked}")
@@ -785,8 +792,9 @@ class ClaimExecutor:
             if not isinstance(exc, RadiantEchoMismatch):
                 # Only a custom chain IO raises a bare one, without the bytes it sent: nothing to
                 # re-send, so the next tick rebuilds, as it did for every mismatch before #789.
+                then = "re-sending the same bytes" if self._at_untaken_limit(outpoint) else "rebuilding"
                 return ExecOutcome.FAILED, _why(
-                    "echo_mismatch", f"claim broadcast echo mismatch; rebuilding next tick: {exc}"
+                    "echo_mismatch", f"claim broadcast echo mismatch; {then} next tick: {exc}{unchecked}"
                 )
             # The broadcast client answered with another txid (#789). The claim may have relayed, so
             # it is not rebuilt: its exact bytes are held and re-sent on later ticks (see
@@ -795,7 +803,7 @@ class ClaimExecutor:
             # marked seen: the client that answered is the one whose reply was wrong, and the claim may
             # have been dropped. The hold is in memory only; a restart rebuilds, which cannot pay
             # twice (the covenant is spent once, to a fixed destination).
-            self._held[outpoint] = (exc.raw, self._resend_ticks)
+            self._hold(outpoint, exc.raw)
             logger.error(
                 "autonomous claim swap %s: the broadcast server answered txid %r for claim %s; not marked "
                 "seen, its bytes are re-sent for up to %d ticks before a rebuild",
@@ -813,11 +821,6 @@ class ClaimExecutor:
         except NetworkError as exc:
             if _is_missing_utxo(exc):  # raced to spent between the check and the build → benign
                 return ExecOutcome.DECLINED, _why("covenant_spent", "covenant spent during claim (raced?) — no-op")
-            raw_unsent = getattr(exc, "unlisted_claim", None)
-            if raw_unsent is not None and self._over_unlisted_limit(outpoint):
-                # The send may not have arrived: re-send this claim. Not a refusal, so not counted.
-                count = self._unlisted_refused[outpoint][0]
-                self._unlisted_refused[outpoint] = (count, raw_unsent, "last claim whose send failed")
             return ExecOutcome.FAILED, _why("broadcast_failed", f"claim broadcast failed: {exc}{unchecked}")
         # Mark the covenant outpoint seen ONLY AFTER a successful broadcast (fire-once; see step 7) — so a
         # transient failure above still retries, and a crash here costs at most ONE re-carve, not per-tick.
@@ -827,7 +830,9 @@ class ClaimExecutor:
         from pyrxd.gravity.radiant_leg import SecondOpinionTxid
 
         if isinstance(txid, SecondOpinionTxid):
-            self._held[outpoint] = (txid.raw, self._resend_ticks)
+            if unlisted:
+                self._count_untaken(outpoint, txid.raw)
+            self._hold(outpoint, txid.raw)
             logger.warning(
                 "autonomous claim swap %s: claim %s was taken only by a second-opinion server after the "
                 "first endpoint refused it; not marked seen, its bytes are re-sent for up to %d ticks",
@@ -838,7 +843,7 @@ class ClaimExecutor:
         else:
             # The broadcast client took this claim: a claim held from an earlier build is done with.
             self._held.pop(outpoint, None)
-            self._unlisted_refused.pop(outpoint, None)
+            self._end_untaken(outpoint)
             if self._seen is not None:
                 await _maybe_await(self._seen.mark_seen, f"claim:{outpoint}".encode())
         logger.warning(
@@ -918,7 +923,7 @@ class ClaimExecutor:
                 ),
             )
         self._held.pop(outpoint, None)
-        self._unlisted_refused.pop(outpoint, None)
+        self._end_untaken(outpoint)
         if self._seen is not None:
             await _maybe_await(self._seen.mark_seen, f"claim:{outpoint}".encode())
         logger.warning(
@@ -930,46 +935,60 @@ class ClaimExecutor:
             "held_claim", "held claim now taken by the broadcast client — awaiting confirmation"
         )
 
-    def _over_unlisted_limit(self, outpoint: str) -> bool:
-        """Whether :data:`UNLISTED_REFUSAL_LIMIT` claims in a row were refused for *outpoint* while its
-        listing failed."""
-        return self._unlisted_refused.get(outpoint, (0,))[0] >= UNLISTED_REFUSAL_LIMIT
+    def _at_untaken_limit(self, outpoint: str) -> bool:
+        """Whether :data:`UNLISTED_UNTAKEN_LIMIT` claims built for *outpoint*, while its listing
+        failed, have not been taken by the broadcast client."""
+        return self._untaken.get(outpoint, (0,))[0] >= UNLISTED_UNTAKEN_LIMIT
 
-    async def _resend_unlisted(self, swap_id: str, outpoint: str, leg: Any) -> tuple[ExecOutcome | None, str | None]:
-        """Past the refusal limit: re-send the held claim, then the last one refused or whose send
-        failed, stopping at the first that a server takes. Takes no fee input. Both are kept until the
-        broadcast client takes one; one only a second-opinion server takes is held, and the refusal
-        count stays."""
-        outcome, kind, said = await self._send_unlisted(swap_id, outpoint, leg)
-        if outcome is not ExecOutcome.BROADCAST:
-            said += _NOT_SHOWN_UNSPENT
-        return outcome, _why(kind, said)
+    def _count_untaken(self, outpoint: str, raw: bytes) -> None:
+        """Count a claim built, while the listing failed, that the broadcast client did not take."""
+        self._untaken[outpoint] = (self._untaken.get(outpoint, (0,))[0] + 1, raw)
+        self._ticks_since_build.pop(outpoint, None)
+
+    def _end_untaken(self, outpoint: str) -> None:
+        self._untaken.pop(outpoint, None)
+        self._ticks_since_build.pop(outpoint, None)
+
+    def _hold(self, outpoint: str, raw: bytes) -> None:
+        """Hold *raw* for re-sending. While claims are being counted for *outpoint*
+        (:data:`UNLISTED_UNTAKEN_LIMIT`), bytes already held are not replaced by other bytes."""
+        held = self._held.get(outpoint)
+        if outpoint in self._untaken and held is not None and held[0] != raw:
+            return
+        self._held[outpoint] = (raw, self._resend_ticks)
 
     async def _send_unlisted(self, swap_id: str, outpoint: str, leg: Any) -> tuple[ExecOutcome, str, str]:
-        """The sends behind :meth:`_resend_unlisted`: the outcome, the reason's kind and its text."""
+        """Re-send the held claim, then the last one built if it differs, for a covenant whose
+        listing failed. Takes no fee input. Stops only when the broadcast client takes one; one that
+        only a second-opinion server takes is held and the next is still sent. Returns the outcome,
+        the reason's kind and its text; the kind is ``broadcast_failed`` when a send failed with
+        anything but a refusal or another txid, a TLS pin mismatch included."""
         from pyrxd.gravity.radiant_leg import SecondOpinionTxid, _AlreadyKnown
 
         held = self._held.get(outpoint)
-        _count, last, label = self._unlisted_refused[outpoint]
+        last = self._untaken[outpoint][1]
         claims = [("held claim", held[0])] if held is not None else []
         if held is None or held[0] != last:
-            claims.append((label, last))
-        failures: list[str] = []
+            claims.append(("last built claim", last))
+        results: list[str] = []
+        second = failed = False
         for what, raw in claims:
             try:
                 txid = await leg.chain_io.broadcast(raw)
             except _AlreadyKnown:
                 txid = None
             except (NetworkError, BroadcastEchoMismatch) as exc:
-                failures.append(str(exc) if len(claims) == 1 else f"{what}: {exc}")
+                failed = failed or (isinstance(exc, NetworkError) and not isinstance(exc, PolicyRejection))
+                results.append(f"the {what}: {exc}")
                 continue
             if isinstance(txid, SecondOpinionTxid):
-                self._held[outpoint] = (txid.raw, self._resend_ticks)
-                said = f"claim {txid} held only by a second-opinion server; re-sent the same bytes"
-                logger.warning("autonomous claim swap %s: %s (the %s)", swap_id, said, what)
-                return ExecOutcome.DECLINED, "held_claim", said
+                second = True
+                self._hold(outpoint, txid.raw)
+                results.append(f"the {what}: {txid} held only by a second-opinion server")
+                logger.warning("autonomous claim swap %s: %s", swap_id, results[-1])
+                continue
             self._held.pop(outpoint, None)
-            self._unlisted_refused.pop(outpoint, None)
+            self._end_untaken(outpoint)
             if self._seen is not None:
                 await _maybe_await(self._seen.mark_seen, f"claim:{outpoint}".encode())
             said = (
@@ -981,15 +1000,21 @@ class ClaimExecutor:
             return ExecOutcome.BROADCAST, "broadcast", said
         sent = " and ".join(f"the {what}" for what, _raw in claims)
         verb = "was" if len(claims) == 1 else "were"
-        said = f"{sent} {verb} re-sent with no new fee input and not accepted: {'; '.join(failures)}"
-        return ExecOutcome.FAILED, "unlisted_claim_refused", said
+        said = (
+            f"{sent} {verb} re-sent with no new fee input and not taken by the broadcast client: {'; '.join(results)}"
+        )
+        if failed:
+            return ExecOutcome.FAILED, "broadcast_failed", said
+        if second:
+            return ExecOutcome.DECLINED, "held_claim", said
+        return ExecOutcome.FAILED, "unlisted_claim_not_taken", said
 
     async def _resend_prior(self, swap_id: str, outpoint: str, prior: tuple[bytes, int] | None, leg: Any) -> str:
         """Re-send the held claim *prior* when the pool could not fund its rebuild, and say so for the
-        reason text; ``""`` when nothing was held. Past the refusal limit the last claim refused or
-        whose send failed is re-sent too. Without this, near the deadline a pool that cannot fund a rebuild
-        left nothing on the network at all (Mythos pass on #986, F2.1)."""
-        if self._over_unlisted_limit(outpoint):
+        reason text; ``""`` when there is nothing to re-send. While claims are being counted for
+        *outpoint* (:data:`UNLISTED_UNTAKEN_LIMIT`), the last one built is re-sent too. Without this,
+        near the deadline a pool that cannot fund a rebuild left nothing on the network at all (Mythos pass on #986, F2.1)."""
+        if outpoint in self._untaken:
             _outcome, _kind, said = await self._send_unlisted(swap_id, outpoint, leg)
             return f"; earlier claim bytes were re-sent instead ({said})"
         if prior is None:
@@ -1035,9 +1060,9 @@ class ClaimExecutor:
         fee input; at the default fee policy it pays no urgency premium, since the premium starts
         inside the horizon where :meth:`MarginPolicy.estimated` already reads SQUEEZED.
 
-        The same test lets an outpoint past :data:`UNLISTED_REFUSAL_LIMIT` take a new fee input: once
+        The same test lets an outpoint at :data:`UNLISTED_UNTAKEN_LIMIT` take a new fee input: once
         per new block, or after ``second_opinion_resend_ticks`` ticks of re-sending since the last
-        build.
+        claim built.
 
         With :meth:`MarginPolicy.estimated` (6-block burial) and the default 6-block horizon, this
         reads True from 12 blocks left down to 7 (6 declines), and False at 13, as
