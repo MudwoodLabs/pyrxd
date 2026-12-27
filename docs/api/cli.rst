@@ -157,6 +157,10 @@ human sizing the fee is the only remaining control.
     - pinned, the outpoint does not pay the covenant script, or does not carry the recorded amount.
   - ``LOCKED`` — the covenant is live and only the taker's claim can be mined yet.
   - ``REFUND_OPEN`` — the covenant is live and deep enough that the maker's CSV refund is valid.
+  - ``COVENANT_SPEND_UNKNOWN`` — a UTXO listing or history read failed and the covenant outpoint is
+    recorded or named, so its value and height were read from its transaction
+    (``chain.covenant_state`` is ``unspent_unknown``). That read does not show whether the output is
+    still unspent. Without an outpoint the failed read is an error.
   For a spent covenant ``--check-chain`` also fetches the spending transaction and reads which
   branch took it — the taker's claim (``<p> OP_0``) or the maker's CSV refund (``OP_1``) — and
   reports it as ``chain.covenant_spend`` (``TAKER_CLAIM``, ``MAKER_REFUND`` or ``UNKNOWN``). A

@@ -2443,9 +2443,15 @@ async def read_covenant_chain_state(
 
 
 async def _pinned_chain_state(
-    client: Any, spk_hex: str, pin_outpoint: str, expected_value: int | None, listing_error: NetworkError
+    client: Any,
+    spk_hex: str,
+    pin_outpoint: str,
+    expected_value: int | None,
+    listing_error: NetworkError,
+    *,
+    failed: str = "the covenant listing",
 ) -> CovenantChainState:
-    """:func:`read_covenant_chain_state`'s answer from the pinned transaction, after the listing failed."""
+    """The covenant state read from the pinned transaction, after the read named by ``failed`` failed."""
     op = parse_outpoint(pin_outpoint, what="the covenant outpoint")
     pinned = f"{op.txid}:{op.vout}"
 
@@ -2455,7 +2461,7 @@ async def _pinned_chain_state(
         op.vout,
         bytes.fromhex(spk_hex),
         listing_error=listing_error,
-        what=f"the covenant listing failed and the covenant outpoint {pinned}",
+        what=f"{failed} failed and the covenant outpoint {pinned}",
         depth=partial(confirmation_depth, client),
     )
     if expected_value is not None and value != int(expected_value):
@@ -2464,7 +2470,8 @@ async def _pinned_chain_state(
             f"{expected_value}; the pin or the amount is wrong"
         )
     logger.warning(
-        "covenant listing failed (%s); read %s from its transaction instead. This does not show the output is unspent.",
+        "%s failed (%s); read %s from its transaction instead. This does not show the output is unspent.",
+        failed,
         listing_error,
         pinned,
     )

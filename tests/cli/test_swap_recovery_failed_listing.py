@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from pyrxd.cli import swap_cmds
 from pyrxd.hash import hash256
 from pyrxd.network.electrumx import UtxoRecord
 from pyrxd.script.script import Script
@@ -301,3 +302,127 @@ def test_a_pin_mismatch_on_the_transaction_read_is_reported_as_itself(scene, whi
     assert res.exit_code != 0
     assert "pin mismatch" in res.output
     assert "history too large" not in res.output
+
+
+# --------------------------------------------------------------------------- swap status --check-chain
+
+
+def _status(scene, *extra, output_mode: str = "json"):
+    args = ["status", "--swap-file", str(scene["keys"]), "--check-chain", *extra]
+    return _invoke(args, _ctx(scene["server"], output_mode=output_mode))
+
+
+def _fail_history_only(scene) -> None:
+    """The listing answers without the covenant output, and the script's history cannot be read."""
+
+    async def _get_history(sh):
+        raise NetworkError("history too large")
+
+    scene["server"].listing[scene["cov_sh"]] = []
+    scene["server"].get_history = _get_history
+
+
+@pytest.mark.parametrize("failing", ["listing", "history"])
+@pytest.mark.parametrize("named_by", ["option", "file"])
+def test_status_reads_the_named_covenant_from_its_transaction(scene, failing: str, named_by: str) -> None:
+    if failing == "listing":
+        scene["server"].failing = {scene["cov_sh"]}
+    else:
+        _fail_history_only(scene)
+    extra = ["--covenant-outpoint", scene["cov_out"]]
+    if named_by == "file":
+        doc = json.loads(scene["keys"].read_text())
+        doc["rxd_covenant_outpoint"] = scene["cov_out"]
+        scene["keys"].write_text(json.dumps(doc))
+        extra = []
+    payload = _payload(_status(scene, *extra))
+    chain = payload["chain"]
+    assert chain["covenant_state"] == "unspent_unknown"
+    assert chain["covenant_outpoint"] == scene["cov_out"]
+    assert (chain["value_photons"], chain["funding_height"], chain["depth"]) == (100_000, _TIP - 24, 25)
+    assert "could not tell whether the output is still unspent" in chain["covenant_reason"]
+    assert "history too large" in chain["covenant_reason"]
+    assert payload["situation"] == "COVENANT_SPEND_UNKNOWN"
+    assert "IF it is still unspent" in chain["next_action"]
+    assert "blocks_to_refund" not in chain
+
+
+@pytest.mark.parametrize(
+    ("confirmations", "said"),
+    [
+        (25, "already valid (from RXD height"),
+        (5, "can be mined from RXD height"),
+        (0, "the funding is not confirmed"),
+    ],
+)
+def test_status_of_an_unlisted_covenant_states_the_refund_height_conditionally(
+    scene, confirmations: int, said: str
+) -> None:
+    scene["server"].failing = {scene["cov_sh"]}
+    scene["server"].confirmations = confirmations
+    chain = _payload(_status(scene, "--covenant-outpoint", scene["cov_out"]))["chain"]
+    assert chain["depth"] == (confirmations or None)
+    assert said in chain["next_action"]
+
+
+def test_status_human_and_quiet_output_never_say_the_unlisted_covenant_is_live(scene) -> None:
+    scene["server"].failing = {scene["cov_sh"]}
+    res = _status(scene, "--covenant-outpoint", scene["cov_out"], output_mode="human")
+    assert res.exit_code == 0, res.output
+    assert "covenant UNSPENT_UNKNOWN" in res.output
+    assert f"funded@{_TIP - 24} depth=25 value=100000 ph" in res.output
+    assert "LIVE" not in res.output and "covenant is live" not in res.output
+    quiet = _status(scene, "--covenant-outpoint", scene["cov_out"], output_mode="quiet")
+    assert quiet.exit_code == 0, quiet.output
+    assert quiet.output.strip().splitlines()[-1] == "COVENANT_SPEND_UNKNOWN"
+
+
+def test_status_with_an_answered_listing_reads_no_covenant_transaction(scene) -> None:
+    payload = _payload(_status(scene, "--covenant-outpoint", scene["cov_out"]))
+    assert payload["chain"]["covenant_state"] == "live"
+    assert payload["situation"] == "REFUND_OPEN"
+    assert scene["server"].read == []
+
+
+def test_status_with_a_failed_listing_and_no_outpoint_is_an_error(scene) -> None:
+    scene["server"].failing = {scene["cov_sh"]}
+    res = _status(scene)
+    assert res.exit_code == 1, res.output
+    assert "history too large" in res.output
+    assert scene["server"].read == []
+
+
+@pytest.mark.parametrize("where", ["listing", "transaction"])
+def test_status_raises_a_tls_pin_mismatch(scene, where: str) -> None:
+    server = scene["server"]
+    server.failing = {scene["cov_sh"]}
+    if where == "listing":
+        server.error = TlsPinMismatchError
+    else:
+
+        async def _pin(txid):
+            raise TlsPinMismatchError("TLS pin mismatch")
+
+        server.get_transaction = _pin
+    res = _status(scene, "--covenant-outpoint", scene["cov_out"])
+    assert res.exit_code == 1, res.output
+    assert "TlsPinMismatchError" in res.output
+    assert server.read == []
+
+
+def test_status_of_an_unlisted_outpoint_with_another_value_names_no_covenant(scene) -> None:
+    server = scene["server"]
+    server.failing = {scene["cov_sh"]}
+    txid, raw = _funding(scene["cov"].funded_spk, 99_999)
+    server.raw[txid] = raw
+    doc = json.loads(scene["keys"].read_text())
+    doc["rxd_covenant_amount"] = 100_000
+    scene["keys"].write_text(json.dumps(doc))
+    chain = _payload(_status(scene, "--covenant-outpoint", f"{txid}:0"))["chain"]
+    assert chain["covenant_state"] == "unidentified"
+    assert "not the covenant amount" in chain["covenant_reason"]
+
+
+def test_an_unknown_covenant_state_is_not_classified_as_live() -> None:
+    with pytest.raises(ValueError, match="unknown covenant state"):
+        swap_cmds.classify_covenant(covenant_state="nonsense", funding_height=1, now_height=2, t_rxd_blocks=20)
