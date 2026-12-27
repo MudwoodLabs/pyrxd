@@ -25,7 +25,8 @@ from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg
 from pyrxd.gravity.swap_coordinator import MarginPolicy, SwapCoordinator
 from pyrxd.gravity.swap_state import SwapRecord, SwapState
 from pyrxd.gravity.watch import ClaimExecutor, ExecOutcome
-from pyrxd.gravity.watch.claim_executor import SECOND_OPINION_RESEND_TICKS, UNLISTED_UNTAKEN_LIMIT
+from pyrxd.gravity.watch import claim_executor as claim_executor_module
+from pyrxd.gravity.watch.claim_executor import SECOND_OPINION_RESEND_TICKS
 from pyrxd.hash import hash256
 from pyrxd.keys import PrivateKey
 from pyrxd.network.electrumx import ElectrumXClient
@@ -41,6 +42,14 @@ from tests import test_two_host_recovery_phases as two_host
 from tests.test_covenant_lookup_large_listing import _funding
 from tests.test_radiant_leg import _MAKER_PKH, _TAKER_PKH, _rxd_terms
 from tests.test_watch_claim_executor import _build_real_claim, _claim_decision, _FakeBytesSource, _FakeStatusSource
+
+# Stated here, not imported: a commit without the limit must fail these tests, not fail to load them.
+UNLISTED_UNTAKEN_LIMIT = 2
+
+
+def test_the_limit_in_the_code_is_the_one_these_tests_expect() -> None:
+    assert claim_executor_module.UNLISTED_UNTAKEN_LIMIT == UNLISTED_UNTAKEN_LIMIT
+
 
 _VALUE = 1_000
 _TIP = 500
