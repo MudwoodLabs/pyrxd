@@ -71,7 +71,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import dataclasses
 import hashlib
 import json
 import os
@@ -98,6 +97,7 @@ from _dust_swap_shared import (
     resolve_asset_locked_at_height,
     two_host_record_sink,
     wait_for_covenant_via_leg,
+    with_checked_covenant_outpoint,
 )
 
 from pyrxd.btc_wallet import taproot as bt
@@ -695,13 +695,6 @@ async def taker_phase_fund(args) -> None:
         await source.close()
 
 
-def _with_covenant_outpoint(args, record: SwapRecord) -> SwapRecord:
-    """*record* with ``--covenant-outpoint``, when given. The merge with this host's persisted record
-    refuses one that disagrees with the outpoint recorded there."""
-    given = getattr(args, "covenant_outpoint", "")
-    return dataclasses.replace(record, radiant_covenant_outpoint=given) if given else record
-
-
 async def taker_phase_claim(args) -> None:
     """TAKER step 3: the maker claimed BTC on-chain, revealing p in the witness. Scrape p FROM THE
     CHAIN (from the maker's raw claim tx, verified vs H) and claim the RXD covenant before its refund
@@ -746,7 +739,13 @@ async def taker_phase_claim(args) -> None:
     # SECRET_REVEALED after verifying the maker's on-chain reveal (never fabricating that state).
     record = SwapRecord(state=SwapState.NEGOTIATED, terms=terms).with_counter_lock(loc).with_state(SwapState.BTC_LOCKED)
     record = record.with_state(SwapState.BOTH_LOCKED)
-    record = _with_covenant_outpoint(args, record)
+    try:
+        record = await with_checked_covenant_outpoint(
+            record, getattr(args, "covenant_outpoint", ""), rxd_leg=rxd_leg, covenant_spk=cov.funded_spk
+        )
+    except BaseException:
+        await source.close()
+        raise
     coord = _coordinator(
         args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="claim"
     )
@@ -1393,7 +1392,9 @@ async def maker_phase_refund(args) -> None:
         record = (
             SwapRecord(state=SwapState.NEGOTIATED, terms=terms).with_counter_lock(loc).with_state(SwapState.BOTH_LOCKED)
         )
-        record = _with_covenant_outpoint(args, record)
+        record = await with_checked_covenant_outpoint(
+            record, getattr(args, "covenant_outpoint", ""), rxd_leg=rxd_leg, covenant_spk=cov.funded_spk
+        )
         coord = _coordinator(
             args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="refund"
         )

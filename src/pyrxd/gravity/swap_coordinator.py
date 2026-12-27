@@ -1565,10 +1565,12 @@ _BUILD_REFUND_HINT = "`pyrxd swap build-refund --covenant-outpoint TXID:VOUT` bu
 
 class _CovenantUnreadable(NetworkError):
     """The covenant could not be read, so whether an earlier spend of it landed is unknown.
-    ``resend`` is True when no source answered at all."""
+    ``why`` is what the read reported. ``resend`` is True when the earlier bytes may be sent again: for
+    a claim always, for a refund only when no source answered."""
 
-    def __init__(self, message: str, *, resend: bool) -> None:
+    def __init__(self, message: str, *, why: str, resend: bool) -> None:
         super().__init__(message)
+        self.why = why
         self.resend = resend
 
 
@@ -4813,6 +4815,7 @@ class SwapCoordinator:
             raise _CovenantUnreadable(
                 f"the covenant listing could not be read ({exc}), so whether the recorded refund "
                 f"{self.record.asset_refund_txid} landed is unknown. Nothing was sent again. {_BUILD_REFUND_HINT}",
+                why=str(exc),
                 resend=True,
             ) from exc
 
@@ -6559,8 +6562,9 @@ class SwapCoordinator:
         spent, the rebuild failed "no UTXO found" every time, and the record never reached COMPLETED.
         Now a retry asks first (:meth:`_mismatched_send_landed`). Landed: the call returns and the
         caller advances, without sending again. The covenant still unspent: it did not land, so it is
-        sent again. A covenant that could not be read gets the same claim bytes again, when held. Anything
-        else (in the mempool, spent but not yet buried, or too few sources) raises and sends nothing. The txid is kept until a send after it returns, so a retry whose
+        sent again. A covenant that could not be read, sources that disagree included, gets the same claim
+        bytes again, when held; a node refuses a second spend. Anything else (in the mempool, spent but
+        not yet buried, or spent but seen by too few operators) raises and sends nothing. The txid is kept until a send after it returns, so a retry whose
         re-send fails (a conflict with the first claim, still in a mempool the reader cannot see)
         still checks the first claim next time (Mythos pass on #986, F4.2). It is kept in memory only,
         so after a restart a retry rebuilds, as before. Residual: a retry before the first claim is
@@ -6611,15 +6615,20 @@ class SwapCoordinator:
         chain_io = getattr(self.radiant_leg, "chain_io", None)
         if not isinstance(chain_io, RadiantChainIO):
             raise unread
-        logger.warning("%s Re-sending the same claim bytes.", unread)
+        logger.warning(
+            "the covenant could not be read (%s), so whether the claim %s landed is unknown; re-sending the "
+            "same claim bytes",
+            unread.why,
+            sent,
+        )
         try:
             await chain_io.broadcast(raw)
         except _AlreadyKnown:
             return
         except NetworkError as exc:
             raise NetworkError(
-                f"the covenant could not be read, so whether the claim {sent} landed is unknown, and the same "
-                f"bytes re-sent were not accepted: {exc}. Retry later; if this persists, check the covenant on chain."
+                f"the covenant could not be read ({unread.why}), so whether the claim {sent} landed is unknown, "
+                f"and the same bytes re-sent were not accepted: {exc}. Retry later; if this persists, check the covenant on chain."
             ) from exc
 
     async def _mismatched_send_landed(self, txid: str, kind: Any) -> bool | None:
@@ -6658,7 +6667,8 @@ class SwapCoordinator:
                 f"the covenant {which} sent as {txid} (the server answered another txid) cannot be checked: the "
                 f"covenant could not be read ({spend.reason}). Nothing was sent again. "
                 + (_BUILD_REFUND_HINT if kind is CovenantSpendKind.REFUNDED else "Retry later."),
-                resend=not spend.sources,
+                why=spend.reason,
+                resend=kind is CovenantSpendKind.CLAIMED or not spend.sources,
             )
         if not spend.buried or (spend.operators < MIN_REPORTING_OPERATORS and _leg_is_value_bearing(self.radiant_leg)):
             # Not yet buried, or too few operators to decide on a network that carries value: retry
@@ -6716,6 +6726,7 @@ class SwapCoordinator:
             raise _CovenantUnreadable(
                 f"the covenant claim sent as {txid} (the server answered another txid) cannot be checked: the "
                 f"covenant listing could not be read ({exc}). Nothing was sent again. Retry later.",
+                why=str(exc),
                 resend=True,
             ) from exc
         if still_unspent:

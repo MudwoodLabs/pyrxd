@@ -43,15 +43,15 @@ re-derive from it.
 | The state machine every message drives | `src/pyrxd/gravity/swap_state.py:97-488` (13 states, 16 edges, `advance`) |
 | The durable per-swap record and its schema version | `src/pyrxd/gravity/swap_state.py:772-1366` (`SwapRecord`), `src/pyrxd/gravity/swap_state.py:62` (`SWAP_RECORD_SCHEMA_VERSION`) |
 | Role invariant + timelock-margin rule | `src/pyrxd/gravity/swap_coordinator.py:175-195` (`MAKER_SECRET_TAKER_LOCKS_BTC_FIRST`), `src/pyrxd/gravity/swap_coordinator.py:865-1027` (`assert_timelock_margin`) |
-| Pre-fund validation gate (what a taker checks before locking) | `src/pyrxd/gravity/swap_coordinator.py:2027-2209` (`pre_btc_lock_check`) |
-| Post-asset-lock revalidation (what a taker checks after the maker locks) | `src/pyrxd/gravity/swap_coordinator.py:3503-3570` (`post_asset_lock_revalidate`) |
+| Pre-fund validation gate (what a taker checks before locking) | `src/pyrxd/gravity/swap_coordinator.py:2029-2211` (`pre_btc_lock_check`) |
+| Post-asset-lock revalidation (what a taker checks after the maker locks) | `src/pyrxd/gravity/swap_coordinator.py:3505-3572` (`post_asset_lock_revalidate`) |
 | Preimage-length pin, BTC leg | `src/pyrxd/btc_wallet/taproot.py:335-357` (`claim_leaf_script`) |
 | Preimage-length pin, Radiant leg | `src/pyrxd/gravity/artifacts/GravityHtlcCovenantRxd.artifact.json` (`OP_SWAP OP_SIZE 20 OP_EQUALVERIFY OP_SHA256 …`), and `src/pyrxd/gravity/htlc_spend.py:332-333` (`len(preimage) != 32` ⇒ raise, in `build_htlc_claim_tx`) |
 | Radiant covenant parameter binding | `src/pyrxd/gravity/htlc_covenant.py:202-222` (`holder_hash`), `src/pyrxd/gravity/htlc_covenant.py:404-419` (`_validate_common`), `src/pyrxd/gravity/htlc_covenant.py:429-566` (the three `build_htlc_covenant_*` builders) |
 | BTC counter-leg funding derivation | `src/pyrxd/btc_wallet/htlc_leg.py:446-466` (`BitcoinTaprootLeg._htlc`, `derive_funding_scriptpubkey` and `promised_funding_scriptpubkey`) |
 | ETH counter-leg binding | `src/pyrxd/gravity/eth_leg.py:121-213` (`EthLeg.fund`), `src/pyrxd/gravity/eth_leg.py:276-346` (`EthLeg.verify_counterparty_funded`), `src/pyrxd/eth_wallet/locator.py:126-227` (`EthHtlcLocator`) |
 | Counter-leg locators (durable, JSON) | `src/pyrxd/btc_wallet/taproot.py:615-690` (`BtcHtlcLocator`), `src/pyrxd/eth_wallet/locator.py:126-227` (`EthHtlcLocator`) |
-| The two shipped reference harnesses (the *de facto* handshake) | `scripts/btc_swap_two_host.py:42-50` (the exchanged files), `scripts/btc_swap_two_host.py:575-959` (the five phases, `taker_phase_intro` through `maker_phase_lock_claim`), `scripts/eth_swap_two_host.py:505-958` (the same five) |
+| The two shipped reference harnesses (the *de facto* handshake) | `scripts/btc_swap_two_host.py:42-50` (the exchanged files), `scripts/btc_swap_two_host.py:575-958` (the five phases, `taker_phase_intro` through `maker_phase_lock_claim`), `scripts/eth_swap_two_host.py:506-958` (the same five) |
 | Conformance vectors | `conformance/htlc-handshake-vectors.json`, guarded by `tests/test_htlc_handshake_conformance_vectors.py` |
 
 ## Roles, and the one invariant everything rests on
@@ -86,7 +86,7 @@ states it as such (`scripts/btc_swap_two_host.py:42-50`).
 
 Message ordering is strict: a receiver MUST NOT accept message *n+1* before message *n*, and the
 coordinator enforces this by refusing every step that is not valid from the current state
-(`swap_coordinator.py:2984, 3528, 3843, 4161, 4230` — the state checks opening `taker_funds_btc`,
+(`swap_coordinator.py:2986, 3530, 3845, 4163, 4232` — the state checks opening `taker_funds_btc`,
 `post_asset_lock_revalidate`, `maker_claims_btc`, `taker_observed_reveal` and
 `taker_scrape_and_claim_asset`).
 
@@ -100,7 +100,7 @@ Every message is a JSON object carrying a `schema` string:
 
 | Value | Meaning |
 |---|---|
-| `btc_rxd_two_host_envelope_v1` | BTC counter leg (`scripts/btc_swap_two_host.py:867`) |
+| `btc_rxd_two_host_envelope_v1` | BTC counter leg (`scripts/btc_swap_two_host.py:866`) |
 | `eth_rxd_two_host_envelope_v1` | ETH counter leg (`scripts/eth_swap_two_host.py:868`) |
 
 **A conforming implementation MUST read `schema` and MUST refuse an unrecognised value**, exactly
@@ -123,8 +123,8 @@ The taker's public key material, so the maker can build the covenant and the tap
 | `taker_btc_refund_xonly_hex` | 64-hex | BTC only | Taker's x-only key for the BTC refund leaf. |
 | `eth_taker_refund_addr` | `0x`+40-hex | ETH only | Taker's address; becomes the contract's immutable `refundee`. |
 
-Source: `scripts/btc_swap_two_host.py:594-598`, `scripts/eth_swap_two_host.py:526-534`. The ETH harness
-also writes `eth_maker_claim_addr` (`scripts/eth_swap_two_host.py:532`) into `taker_intro`; the maker
+Source: `scripts/btc_swap_two_host.py:594-598`, `scripts/eth_swap_two_host.py:527-535`. The ETH harness
+also writes `eth_maker_claim_addr` (`scripts/eth_swap_two_host.py:533`) into `taker_intro`; the maker
 ignores it and puts its own `--eth-maker-addr` in the envelope.
 
 ### 2. `envelope` (maker → taker)
@@ -143,7 +143,7 @@ The core message. Carries `H` — never `p`.
 | `eth_chain_id` | int | ETH only | **not validated** | EIP-155 chain id. See **HZ-5**. |
 | `btc_network` / `rxd_network` | string | yes | **not validated** | Network tags. See **HZ-5**. |
 
-Source: `scripts/btc_swap_two_host.py:863-875`, `scripts/eth_swap_two_host.py:867-876`. The ETH envelope
+Source: `scripts/btc_swap_two_host.py:862-874`, `scripts/eth_swap_two_host.py:867-876`. The ETH envelope
 carries `rxd_network` and `eth_chain_id` but no `btc_network`.
 
 The maker MUST NOT place a private key, WIF, seed, or the preimage in this document. The harnesses
@@ -183,10 +183,10 @@ see **HZ-3** for what it binds and why the derivable funding *address* does not 
 ### 4. Asset lock and revalidation
 
 Not a message: the maker funds the covenant on chain and the taker observes it. The taker MUST call
-the equivalent of `post_asset_lock_revalidate` (`swap_coordinator.py:3503-3570`), which recomputes the
+the equivalent of `post_asset_lock_revalidate` (`swap_coordinator.py:3505-3572`), which recomputes the
 expected covenant scriptPubKey from `terms` and compares it byte-for-byte against the observed one
-(`:3532-3548`). Match ⇒ `BOTH_LOCKED`. Mismatch, **or an inability to recompute it**, ⇒
-`PARAMS_MISMATCH` and the taker refunds the counter leg (`:3533-3541` — the unrecomputable case is
+(`:3534-3550`). Match ⇒ `BOTH_LOCKED`. Mismatch, **or an inability to recompute it**, ⇒
+`PARAMS_MISMATCH` and the taker refunds the counter leg (`:3535-3543` — the unrecomputable case is
 treated as a mismatch, which is the fail-closed direction).
 
 Every negotiated Radiant parameter that is substituted into the covenant bytecode — `hashlock`,
@@ -201,10 +201,10 @@ otherwise identical terms produce a **byte-identical** covenant scriptPubKey —
 demonstrate exactly that, and `test_credential_gating_does_not_change_the_covenant_spk` asserts it.
 
 The credential gate is therefore **off-chain policy, enforced by the party that chooses to run
-it** — the credential rule, `_credential_binding_failure` (`swap_coordinator.py:3572-3612`),
+it** — the credential rule, `_credential_binding_failure` (`swap_coordinator.py:3574-3614`),
 resolves the credential, checks it is genuinely consensus-soulbound, and requires its owner to be
 the swap's pinned payout (`taker_dest_hash`). The taker's pre-fund gate, `pre_btc_lock_check`
-(`swap_coordinator.py:2027-2209`), runs it before funding, and the maker's path runs it again
+(`swap_coordinator.py:2029-2211`), runs it before funding, and the maker's path runs it again
 before `BOTH_LOCKED`, the precondition for revealing `p`. (Earlier revisions of this document
 called the gate `pre_btc_lock_gate`; no function has that name.) It is fail-closed when a
 `credential_ref` is present (an unwired resolver, an unresolvable ref, or an owner mismatch all
@@ -221,16 +221,16 @@ The maker's counter-chain claim, which reveals `p` on chain.
 | `btc_claim_tx_hex` | hex | BTC — the raw claim transaction |
 | `eth_claim_tx_hash` | `0x`-hex | ETH — the claim transaction hash |
 
-Source: `scripts/btc_swap_two_host.py:956`, `scripts/eth_swap_two_host.py:955`.
+Source: `scripts/btc_swap_two_host.py:955`, `scripts/eth_swap_two_host.py:955`.
 
 This message is a **convenience pointer, not a channel**. `p` is public on chain the moment the
 claim confirms; the taker can and should find it by watching the counter chain. A conforming taker
-MUST verify, before acting on it (`swap_coordinator.py:4250-4255`):
+MUST verify, before acting on it (`swap_coordinator.py:4252-4257`):
 
 1. `SHA256(scraped p) == terms.hashlock` — scraping is by hash over all candidate pushes, **never
    by byte offset** (`counter_chain_leg.py:45-48`);
 2. **provenance** — BTC: the transaction spends *this swap's* funding outpoint
-   (`swap_coordinator.py:4129-4151`); ETH: the transaction targets *this swap's* contract instance
+   (`swap_coordinator.py:4131-4153`); ETH: the transaction targets *this swap's* contract instance
    and emits `Claimed(p)` from it (`eth_leg.py:502-508`). Without this, a claim transaction from a
    different swap that happens to share `H` would be accepted.
 
@@ -256,7 +256,7 @@ The canonical wire form of `NegotiatedTerms`, produced by `NegotiatedTerms.to_di
 | `value_amount` | int | conditional | Counter-leg amount in the counter chain's own unit. **Omitted on a BTC swap**, where it must equal `btc_sats`; **MUST be present and > 0 on an ETH swap** (wei, or the token's base units — the sats sentinel deliberately does not cross the unit boundary). | `swap_state.py:572, 603-619, 734-735` |
 | `eth_timeout_unix_s` | int | conditional | **Required on an ETH swap**, **forbidden on a BTC swap**. Absolute unix deadline; the contract immutable `timeout`. This is the *real* ETH counter-leg deadline. | `swap_state.py:583, 633-637` |
 | `token_address` | `0x`+40-hex | conditional | The ERC-20 contract the counter leg is denominated in, lowercased; absent for a native-currency leg. **ETH counter chain only.** | `swap_state.py:578, 620-629` |
-| `credential_ref` | hex | optional | Empty or **exactly 36 bytes**. **Off-chain** soulbound-credential gate, checked by `_credential_binding_failure` before funding (the taker) and before `BOTH_LOCKED` (the maker). It does **not** enter the covenant bytecode and is **not** covered by the §4 SPK byte-compare. | `swap_state.py:589, 659-661`; `_credential_binding_failure` (`swap_coordinator.py:3572-3612`) |
+| `credential_ref` | hex | optional | Empty or **exactly 36 bytes**. **Off-chain** soulbound-credential gate, checked by `_credential_binding_failure` before funding (the taker) and before `BOTH_LOCKED` (the maker). It does **not** enter the covenant bytecode and is **not** covered by the §4 SPK byte-compare. | `swap_state.py:589, 659-661`; `_credential_binding_failure` (`swap_coordinator.py:3574-3614`) |
 
 ### `genesis_ref` — what is actually enforced, and where
 
@@ -347,7 +347,7 @@ branches — finding F-001, now guarded fail-closed at build time for values in 
 The preimage MUST be fresh per swap and MUST come from a CSPRNG (`swap_coordinator.py:1042`). `H`
 reuse is separately rejected: the coordinator atomically reserves `H` in a seen-store immediately
 **before** the funding broadcast, and a second funder of the same `H` is refused with nothing
-broadcast (`swap_coordinator.py:3141-3145`).
+broadcast (`swap_coordinator.py:3143-3147`).
 
 ### Timelock deltas — the maker's own leg must outlast the one it claims
 
@@ -436,7 +436,7 @@ separately, in `taker_intro.taker_pkh_hex` and `envelope.maker_pkh_hex`, so each
 the covenant; they are bound only transitively, by recomputing
 `holder_hash(pkh, variant=…, genesis_ref=…)` and comparing it to the dest hash baked into the
 covenant bytecode (`holder_hash`, `htlc_covenant.py:202-222`; the same mechanism proves a credential's owner is the
-payout recipient at `swap_coordinator.py:3602-3606`). A pkh that does not reproduce the dest hash
+payout recipient at `swap_coordinator.py:3604-3608`). A pkh that does not reproduce the dest hash
 is rejected fail-closed when the leg builds the covenant (`radiant_leg.py:1576-1579`).
 Holder-script layouts, from `htlc_covenant.py:190-199`:
 
@@ -452,7 +452,7 @@ Holder-script layouts, from `htlc_covenant.py:190-199`:
 scriptPubKey commits to the taptree, not to the output value; an ETH contract address commits to
 its immutables, not to its balance. So the funding-target check cannot catch a wrong amount, and a
 separate check does: `funded != terms.value_amount ⇒ raise`
-(`swap_coordinator.py:3355-3360`). Both under- and over-funding are rejected; over-funding is a
+(`swap_coordinator.py:3357-3362`). Both under- and over-funding are rejected; over-funding is a
 one-sided taker loss because the claim leaf does not cap value.
 
 **The asset-leg amount is bound differently per variant** — and the three are not equivalent:
@@ -492,16 +492,16 @@ The values a second implementation should know about:
 | `rxd_claim_burial` | 6 blocks | **ESTIMATED**, test-only | `swap_coordinator.py:355-357` |
 | **reorg-depth hard floor** | **2 blocks** | **not a knob** — rejected below this | `swap_coordinator.py:256, 508-524` |
 | **ETH finalization window floor** | **768 s** (2 post-Merge epochs) | **not a knob** | `swap_coordinator.py:281, 553-558` |
-| `min_ref_confirmations` | 6 | policy | `swap_coordinator.py:1620` |
-| `min_credential_confirmations` | 6 | policy | `swap_coordinator.py:1647` |
+| `min_ref_confirmations` | 6 | policy | `swap_coordinator.py:1622` |
+| `min_credential_confirmations` | 6 | policy | `swap_coordinator.py:1649` |
 | `RadiantCovenantLeg.min_confirmations` | **1** | policy — see **HZ-8** | `radiant_leg.py:1509` |
-| `maker_stall_safety_window_blocks` (`N`) | 6 | policy | `swap_coordinator.py:1616` |
+| `maker_stall_safety_window_blocks` (`N`) | 6 | policy | `swap_coordinator.py:1618` |
 
 The gate that consumes them, `assess_claim_finality` (`swap_coordinator.py:1350-1505`), returns
 `SAFE` / `WAIT` / `SQUEEZED` and **never claims silently off a shallow reveal**. On a value-bearing
 Radiant swap the coordinator additionally refuses to construct unless the burial is *value-scaled*
 — `ceil(value × factor / reorg_cost_per_block)` — or the operator explicitly opts into a flat
-burial for a dust run (`:1826-1841`). Both inputs are operator-supplied; there is no price or
+burial for a dust run (`:1828-1843`). Both inputs are operator-supplied; there is no price or
 hashrate feed in the stack.
 
 ### Fee policy
@@ -529,7 +529,7 @@ HZ-1 and reads the same way. Neither is the order value reaches the chains. The 
 **maker-locks-first**, and the code now says so where those names live: the comment on that edge
 (`swap_state.py:355-364`) and the invariant's own text (`swap_coordinator.py:179-182`, with the note
 on its name at `:192-194`). The shipped BTC runbook follows it: the maker funds the Radiant covenant
-right after publishing the envelope (`scripts/btc_swap_two_host.py:877`), and the taker verifies
+right after publishing the envelope (`scripts/btc_swap_two_host.py:876`), and the taker verifies
 that funding is on chain **and buried** before locking any BTC (`:657-669`). An earlier revision of
 both the comment and the invariant described the opposite order; that disagreement is what this
 hazard was first written about.
@@ -543,7 +543,7 @@ published. Consensus permits the claim, and on a BTC swap the FSM has no edge fo
 the `SECRET_REVEALED` edge added in #850 PR 5a is taken only on an ETH counter-leg claim observed at a
 finalized block), and
 `maker_claims_btc` refuses it only for an *honest* maker driving its own coordinator
-(`swap_coordinator.py:3857-3858`). A hostile maker does not use a coordinator.
+(`swap_coordinator.py:3859-3860`). A hostile maker does not use a coordinator.
 
 **Normative:** a taker MUST NOT fund the counter leg until it has confirmed the maker's asset lock
 on chain, at the agreed scriptPubKey, for the agreed value, at a depth the taker chose. The FSM's
@@ -601,7 +601,7 @@ funds the agreed covenant but misreports its scriptPubKey. See the CHANGELOG ent
 ### HZ-2: The version tag is written but never read
 
 The two envelope schema strings appear at exactly four sites, all of them **writes**
-(`scripts/btc_swap_two_host.py:867, 1571`; `scripts/eth_swap_two_host.py:868, 1846` — the second of
+(`scripts/btc_swap_two_host.py:866, 1572`; `scripts/eth_swap_two_host.py:868, 1848` — the second of
 each pair is the offline self-check fixture). No code path reads or validates the field: the taker
 phases go straight to `env["terms"]`. Worse, `NegotiatedTerms` itself has **no version field at
 all** — the only `SWAP_RECORD_SCHEMA_VERSION` (`swap_state.py:62`) versions the *durable
@@ -696,8 +696,8 @@ On an ETH swap `t_btc` must still be supplied, must still be a `Timelock`, and `
 still exceed it (`swap_state.py:638-639, 705-709`) — but the real deadline is the absolute
 `eth_timeout_unix_s`, and the ETH leg **explicitly ignores** the relative timelock the coordinator
 passes to `refund` (`eth_leg.py:351-355`). The pre-fund ordering gate correctly routes ETH swaps to
-a different, cross-clock check (`swap_coordinator.py:2142-2146`; `_assert_eth_timelock_ordering`,
-`swap_coordinator.py:2875-2943`) rather than
+a different, cross-clock check (`swap_coordinator.py:2144-2148`; `_assert_eth_timelock_ordering`,
+`swap_coordinator.py:2877-2945`) rather than
 `assert_timelock_margin`.
 
 **Normative:** on an ETH swap, treat `t_btc` as a required placeholder with no on-chain meaning. Do
@@ -707,8 +707,8 @@ not derive a refund from it, and do not validate the ETH leg against it. Validat
 #### HZ-4b: The `derive==promised` gate is a tautology
 
 Step 4 of the pre-fund gate compares `derive_funding_scriptpubkey(terms)` with
-`promised_funding_scriptpubkey(terms)` (`swap_coordinator.py:2165-2166`), and the docstring calls
-this "maker-**promised** params match the locally re-derived BTC funding SPK" (`:2046`). On both
+`promised_funding_scriptpubkey(terms)` (`swap_coordinator.py:2167-2168`), and the docstring calls
+this "maker-**promised** params match the locally re-derived BTC funding SPK" (`:2048`). On both
 shipped legs the two methods call the same function on the same input:
 
 - BTC — `src/pyrxd/btc_wallet/htlc_leg.py:456` and `:466`, both return `self._htlc(terms).scriptpubkey`; the
@@ -724,7 +724,7 @@ omit the checks that actually bind.
 ### HZ-5: Network identity is carried but never checked
 
 `envelope` carries `btc_network`, `rxd_network` and (ETH) `eth_chain_id`
-(`scripts/btc_swap_two_host.py:871-872`, `scripts/eth_swap_two_host.py:873-874`), but no reader
+(`scripts/btc_swap_two_host.py:870-871`, `scripts/eth_swap_two_host.py:873-874`), but no reader
 compares them to its own configuration — the taker phases read `maker_pkh_hex`,
 `covenant_spk_hex` and the payout fields and nothing else. `terms` carries no network at all, and
 `BtcHtlcLocator.network` defaults to `"bc"` (`taproot.py:629`).
@@ -769,7 +769,7 @@ say "I will require 6 confirmations", and no message with which to renegotiate.
 
 `RadiantCovenantLeg(min_confirmations=1)` is the constructor default (`radiant_leg.py:1509`). The
 harness threads an operator flag into it and defaults that to 1 as well, with the flag's own help
-text warning that real value must set it deep (`scripts/btc_swap_two_host.py:1718-1725`). A
+text warning that real value must set it deep (`scripts/btc_swap_two_host.py:1719-1726`). A
 shallow or mempool-only covenant funding is replaceable/reorgable: a maker who double-spends it
 after the taker has locked strands the taker's counter leg.
 
@@ -917,13 +917,13 @@ Notes a second implementation needs:
 
 - The reorg gate's `WAIT` verdict is **not** a transition. The record stays `SECRET_REVEALED` and
   the caller retries; no state is stranded because the gate runs before any advance
-  (`swap_coordinator.py:4276-4282`).
+  (`swap_coordinator.py:4278-4284`).
 - `ASSET_REFUNDED_TAKER_ACTS` is reached by a **maker-only** primitive. The covenant's CSV refund
   pays the *maker* in both directions, so a taker that runs it gifts the asset back and destroys
   its only recourse; the coordinator forbids it for a `TAKER`-role instance
-  (`swap_coordinator.py:4454-4459`). **The taker's stall recovery is `mutual_refund`.**
+  (`swap_coordinator.py:4456-4461`). **The taker's stall recovery is `mutual_refund`.**
 - Durable state MUST be persisted before an awaited broadcast and the post-broadcast write
-  shielded from cancellation, or a retry double-funds (`swap_coordinator.py:3024-3027, 3370-3372`).
+  shielded from cancellation, or a retry double-funds (`swap_coordinator.py:3026-3029, 3372-3374`).
 
 ## Known residuals
 

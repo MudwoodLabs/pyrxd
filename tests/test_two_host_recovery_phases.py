@@ -77,6 +77,9 @@ class _FakeChainIO:
     async def confirmations(self, txid: str) -> int:
         return self.confs
 
+    async def find_covenant_utxo(self, spk, *, expected_value=None, pin_outpoint=None):
+        return pin_outpoint, int(expected_value or 0), 1
+
 
 class _FakeRadiantLeg:
     """A RadiantCovenantLeg stand-in. ``network='bcrt'`` keeps it non-value-bearing, so the

@@ -25,6 +25,7 @@ Usage
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 from collections.abc import Sequence
@@ -122,6 +123,9 @@ _MAX_RESPONSE_BYTES: int = 10 * 1024 * 1024  # 10 MB
 
 _OVERSIZED_RESPONSE: str = "ElectrumX response exceeds maximum allowed size"
 
+#: How long a closing connection waits for the server before the socket is dropped.
+_CLOSE_TIMEOUT_S: float = 2.0
+
 #: The websocket close code for a message over the receiver's limit (RFC 6455).
 _CLOSE_MESSAGE_TOO_BIG: int = 1009
 
@@ -130,6 +134,31 @@ def _refused_as_too_big(exc: ConnectionClosed) -> bool:
     """Whether this side closed the connection because a message was over the library's limit."""
     sent = exc.sent
     return sent is not None and sent.code == _CLOSE_MESSAGE_TOO_BIG and not exc.rcvd_then_sent
+
+
+@functools.cache
+def _connection_class() -> type:
+    """A client connection that drops its socket ``close_timeout`` after it starts closing.
+
+    The library's ``close_timeout`` is applied by whoever next writes to the connection. After the
+    library refuses an oversized reply, nothing writes until the next keepalive ping, so a server that
+    ignores the close would hold the waiting call until then.
+
+    Built at the first connect, so that importing this module does not import the library's
+    connection code (the playground imports it with ``websockets`` stubbed).
+    """
+    from websockets.asyncio.client import ClientConnection
+    from websockets.protocol import State
+
+    class _Connection(ClientConnection):
+        _drop: asyncio.TimerHandle | None = None
+
+        def data_received(self, data: bytes) -> None:
+            super().data_received(data)
+            if self._drop is None and self.state is State.CLOSING and self.close_timeout is not None:
+                self._drop = self.loop.call_later(self.close_timeout, self.transport.abort)
+
+    return _Connection
 
 
 # ---------------------------------------------------------------------------
@@ -1059,7 +1088,12 @@ class ElectrumXClient:
 
         async def _try(url: str) -> Any:
             try:
-                ws = await websockets.connect(url, max_size=_MAX_RESPONSE_BYTES)
+                ws = await websockets.connect(
+                    url,
+                    max_size=_MAX_RESPONSE_BYTES,
+                    close_timeout=_CLOSE_TIMEOUT_S,
+                    create_connection=_connection_class(),
+                )
             except Exception as exc:
                 # A library error can quote the WHOLE URL, credential and all (websockets' InvalidURI
                 # does, for a key-as-username URL), and a chained cause is printed in full by

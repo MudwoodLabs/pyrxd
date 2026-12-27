@@ -268,10 +268,7 @@ _EXEMPT = {
     # Re-sends a held claim's bytes through the leg's RadiantChainIO (#937), the site listed above.
     ("gravity/watch/claim_executor.py", "ClaimExecutor._resend_held"): "injected Radiant client (via RadiantChainIO)",
     # Re-send refused or unconfirmed claim bytes through the same RadiantChainIO.
-    (
-        "gravity/watch/claim_executor.py",
-        "ClaimExecutor._resend_refused",
-    ): "injected Radiant client (via RadiantChainIO)",
+    ("gravity/watch/claim_executor.py", "ClaimExecutor._send_unlisted"): "injected Radiant client (via RadiantChainIO)",
     ("gravity/swap_coordinator.py", "SwapCoordinator._resend_claim"): "injected Radiant client (via RadiantChainIO)",
     # GlyphMinter compares the echo inline with its own post-broadcast policy (a commit record is
     # filed under both keys; a reveal waits on the local txid). With a pyrxd client the funnel

@@ -106,8 +106,9 @@ MAINNET_DUST_CEILING_PHOTONS = 10_000
 #: claim is also rebuilt once per new block (``ClaimExecutor._near_deadline``).
 SECOND_OPINION_RESEND_TICKS = 10
 
-#: Refusals in a row of claims built while the covenant's listing failed, after which no further fee
-#: input is taken for that outpoint: the last refused bytes are re-sent until a listing answers. Two,
+#: Refusals in a row of claims built while the covenant's listing failed, after which a new fee input
+#: is taken for that outpoint only near the deadline, at most once per new block. Otherwise the held
+#: claim and the last refused one are re-sent until one is accepted or a listing answers. Two,
 #: because the first refusal may have been caused by the fee input itself.
 UNLISTED_REFUSAL_LIMIT = 2
 
@@ -661,12 +662,13 @@ class ClaimExecutor:
         held = self._held.get(outpoint)
         built = self._built_at.get(outpoint)
         new_block = built is None or (low_rxd > built[0] and now_rxd > built[1])
+        # Past the refusal limit (UNLISTED_REFUSAL_LIMIT) a new fee input is taken only near the
+        # deadline, once per new block; otherwise the bytes already built are re-sent.
+        if self._over_unlisted_limit(outpoint) and not (near and new_block):
+            return await self._resend_unlisted(swap_id, outpoint, leg)
         # A hold whose re-sends ran out (0 left) keeps its bytes but is due a rebuild.
         if held is not None and held[1] > 0 and (not near or not new_block):
             return await self._resend_held(swap_id, outpoint, held, leg)
-        refused = self._unlisted_refused.get(outpoint)
-        if refused is not None and refused[0] >= UNLISTED_REFUSAL_LIMIT:
-            return await self._resend_refused(swap_id, outpoint, refused[1], leg)
         from pyrxd.gravity.radiant_leg import RadiantEchoMismatch
 
         # Kept until a rebuild is sent: when the pool cannot fund one, these bytes are re-sent instead.
@@ -762,7 +764,7 @@ class ClaimExecutor:
             # claim page (PAGE_CLAIM) fires either way and carries this outcome and reason (#935).
             logger.error(
                 "autonomous claim swap %s: node rejected the covenant claim on a consensus rule (%s) — "
-                "retrying with a new fee input; operator must check the claim before the deadline",
+                "retrying; operator must check the claim before the deadline",
                 swap_id,
                 exc,
             )
@@ -912,36 +914,63 @@ class ClaimExecutor:
             "held_claim", "held claim now taken by the broadcast client — awaiting confirmation"
         )
 
-    async def _resend_refused(
-        self, swap_id: str, outpoint: str, raw: bytes, leg: Any
-    ) -> tuple[ExecOutcome | None, str | None]:
-        """Re-send the last refused claim of a covenant whose listing fails, taking no fee input."""
+    def _over_unlisted_limit(self, outpoint: str) -> bool:
+        """Whether :data:`UNLISTED_REFUSAL_LIMIT` claims in a row were refused for *outpoint* while its
+        listing failed."""
+        return self._unlisted_refused.get(outpoint, (0, b""))[0] >= UNLISTED_REFUSAL_LIMIT
+
+    async def _resend_unlisted(self, swap_id: str, outpoint: str, leg: Any) -> tuple[ExecOutcome | None, str | None]:
+        """Past the refusal limit: re-send the held claim, then the last refused one, stopping at the
+        first that is accepted. Takes no fee input, and keeps both until one is accepted."""
+        accepted, said = await self._send_unlisted(swap_id, outpoint, leg)
+        if accepted:
+            return ExecOutcome.BROADCAST, _why("broadcast", said)
+        return ExecOutcome.FAILED, _why("unlisted_claim_refused", said + _NOT_SHOWN_UNSPENT)
+
+    async def _send_unlisted(self, swap_id: str, outpoint: str, leg: Any) -> tuple[bool, str]:
+        """The sends behind :meth:`_resend_unlisted`: whether one was accepted, and what to report."""
         from pyrxd.gravity.radiant_leg import SecondOpinionTxid, _AlreadyKnown
 
-        try:
-            txid = await leg.chain_io.broadcast(raw)
-        except _AlreadyKnown:
-            txid = None
-        except (NetworkError, BroadcastEchoMismatch) as exc:
-            return ExecOutcome.FAILED, _why(
-                "unlisted_claim_refused",
-                f"the last refused claim was re-sent with no new fee input and not accepted: {exc}"
-                + _NOT_SHOWN_UNSPENT,
+        held = self._held.get(outpoint)
+        refused = self._unlisted_refused[outpoint][1]
+        claims = [("held claim", held[0])] if held is not None else []
+        if held is None or held[0] != refused:
+            claims.append(("last refused claim", refused))
+        failures: list[str] = []
+        for what, raw in claims:
+            try:
+                txid = await leg.chain_io.broadcast(raw)
+            except _AlreadyKnown:
+                txid = None
+            except (NetworkError, BroadcastEchoMismatch) as exc:
+                failures.append(str(exc) if len(claims) == 1 else f"{what}: {exc}")
+                continue
+            self._unlisted_refused.pop(outpoint, None)
+            if isinstance(txid, SecondOpinionTxid):
+                self._held[outpoint] = (txid.raw, self._resend_ticks)
+            else:
+                self._held.pop(outpoint, None)
+                if self._seen is not None:
+                    await _maybe_await(self._seen.mark_seen, f"claim:{outpoint}".encode())
+            said = (
+                f"covenant claim re-sent and accepted, txid {txid}"
+                if txid is not None
+                else "covenant claim re-sent; the broadcast server already has it"
             )
-        self._unlisted_refused.pop(outpoint, None)
-        if isinstance(txid, SecondOpinionTxid):
-            self._held[outpoint] = (txid.raw, self._resend_ticks)
-        elif self._seen is not None:
-            await _maybe_await(self._seen.mark_seen, f"claim:{outpoint}".encode())
-        logger.warning(
-            "autonomous claim swap %s: the re-sent claim was accepted (%s)", swap_id, txid or "already known"
-        )
-        return ExecOutcome.BROADCAST, _why("broadcast", f"covenant claim re-sent and accepted, txid {txid}")
+            logger.warning("autonomous claim swap %s: %s (the %s)", swap_id, said, what)
+            return True, said
+        sent = " and ".join(f"the {what}" for what, _raw in claims)
+        verb = "was" if len(claims) == 1 else "were"
+        return False, f"{sent} {verb} re-sent with no new fee input and not accepted: {'; '.join(failures)}"
 
     async def _resend_prior(self, swap_id: str, outpoint: str, prior: tuple[bytes, int] | None, leg: Any) -> str:
         """Re-send the held claim *prior* when the pool could not fund its rebuild, and say so for the
-        reason text; ``""`` when nothing was held. Without this, near the deadline a pool that cannot
-        fund a rebuild left nothing on the network at all (Mythos pass on #986, F2.1)."""
+        reason text; ``""`` when nothing was held. Past the refusal limit the last refused claim is
+        re-sent too. Without this, near the deadline a pool that cannot fund a rebuild left nothing on
+        the network at all (Mythos pass on #986, F2.1)."""
+        if self._over_unlisted_limit(outpoint):
+            _accepted, said = await self._send_unlisted(swap_id, outpoint, leg)
+            return f"; earlier claim bytes were re-sent instead ({said})"
         if prior is None:
             return ""
         _outcome, said = await self._resend_held(swap_id, outpoint, prior, leg)
@@ -984,6 +1013,9 @@ class ClaimExecutor:
         ``second_opinion_resend_ticks`` ticks when blocks are slower than that). A rebuild takes a new
         fee input; at the default fee policy it pays no urgency premium, since the premium starts
         inside the horizon where :meth:`MarginPolicy.estimated` already reads SQUEEZED.
+
+        The same test lets an outpoint past :data:`UNLISTED_REFUSAL_LIMIT` take a new fee input, once
+        per new block.
 
         With :meth:`MarginPolicy.estimated` (6-block burial) and the default 6-block horizon, this
         reads True from 12 blocks left down to 7 (6 declines), and False at 13, as
