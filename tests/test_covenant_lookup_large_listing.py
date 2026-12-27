@@ -174,6 +174,21 @@ async def test_a_reply_over_the_limit_fails_cleanly_and_the_next_call_works(size
                 await asyncio.sleep(0.01)
 
 
+async def test_a_server_that_closes_with_1009_is_a_lost_connection() -> None:
+    async def _close(ws) -> None:
+        await ws.recv()
+        await ws.close(1009)
+
+    async with websockets.serve(_close, "127.0.0.1", 0) as server:
+        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        client = ElectrumXClient([url], allow_insecure=True, timeout=20.0)
+        try:
+            with pytest.raises(TransportError, match="connection lost"):
+                await client.call_extension("test.ping")
+        finally:
+            await client.close()
+
+
 # --------------------------------------------------------------------------- finding the covenant
 
 
