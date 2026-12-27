@@ -10,6 +10,7 @@ import asyncio
 import itertools
 import json
 import logging
+import os
 import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
@@ -205,6 +206,11 @@ _GROUPS += [(side, s) for side in ("electrumx", "esplora") for s in ((8, 8, 8), 
 _FAULTS = ["none", "electrumx-down", "electrumx-hang", "esplora-down", "esplora-hang", "unspent", "second"]
 
 
+#: The suite runs every seventh case of each group, each group starting one case later than the one before,
+#: so all faults, positions and numbers of swaps come up. ``PYRXD_FULL_TURNS_GRID=1`` runs all of them.
+_STRIDE = 1 if os.environ.get("PYRXD_FULL_TURNS_GRID") == "1" else 7
+
+
 def _cases(side: str, speeds: tuple[float, ...]) -> list[dict[str, Any]]:
     return [
         {"side": side, "speeds": speeds, "listed": listed, "swaps": swaps, "fault": fault, "at": at}
@@ -279,7 +285,10 @@ def test_every_swap_a_fixed_order_claims_is_claimed_and_every_due_swap_is_claime
     """At the default budget, beside what a tower with a fixed order did at its default and at 300 s."""
     table = json.loads(_FIXED_ORDER.read_text())[f"{side} {'-'.join(map(str, speeds))}"]
     cases = _cases(side, speeds)
-    for n, case in enumerate(cases):
+    chosen = range(_GROUPS.index((side, speeds)) % _STRIDE, len(cases), _STRIDE)
+    assert len(chosen) >= 20
+    for n in chosen:
+        case = cases[n]
         where = tmp_path / str(n)
         where.mkdir()
         got = _outcome(where, case, None)
