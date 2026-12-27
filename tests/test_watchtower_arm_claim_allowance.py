@@ -10,18 +10,31 @@ import asyncio
 import contextlib
 import json
 import logging
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import websockets
 
 from pyrxd.btc_wallet import taproot as t
+from pyrxd.btc_wallet.disposition import (
+    BtcCounterDisposition,
+    BtcDispositionKind,
+    BtcSpender,
+    SpendPath,
+    spend_signature_verifies,
+)
 from pyrxd.gravity.watch import adapters
 from pyrxd.gravity.watch import run as w
+from pyrxd.gravity.watch.claim_arming import CLAIM_CLIENT_TIMEOUT_S
+from pyrxd.gravity.watch.quorum import BtcClaimStatus, ChainObserver
+from pyrxd.gravity.watch.source_allowance import AllowanceExhausted, BoundedSource, SourceAllowances
+from pyrxd.network.bitcoin import MultiSourceBtcFundingReader
 from pyrxd.network.electrumx import ElectrumXClient, verified_broadcast_txid
 from pyrxd.network.source_identity import source_key
 from pyrxd.security.errors import NetworkError, TransportError
 from pyrxd.transaction.transaction import Transaction
+from tests._fake_btc_chain import FakeBtcChain
 
 from test_watchtower_arm_claim import (  # isort: skip
     _ESPLORAS,
@@ -49,6 +62,23 @@ def _waiting(real: Any, wait: float, requests: int = 1) -> Any:
     return call
 
 
+def _waiting_esplora(real: Any, wait: float, requests: int = 1) -> Any:
+    """As :func:`_waiting`, with the 10 s limit the armed tower gives each HTTP request."""
+
+    async def call(*args: Any, **kwargs: Any) -> Any:
+        for _ in range(requests):
+            await _request(wait)
+        return await real(*args, **kwargs)
+
+    return call
+
+
+async def _request(wait: float) -> None:
+    await asyncio.sleep(min(wait, CLAIM_CLIENT_TIMEOUT_S))
+    if wait >= CLAIM_CLIENT_TIMEOUT_S:
+        raise NetworkError("timed out")
+
+
 def _slow_electrumx(p: _Partial, monkeypatch, at: int, wait: float, methods: tuple[str, ...] = _METHODS) -> None:
     make = w.ElectrumXClient
 
@@ -74,18 +104,22 @@ def _second_claim(chain: Any) -> tuple[str, bytes]:
         fee += 1
 
 
-def _slow_esplora(p: _Partial, monkeypatch, at: int, wait: float, *, second: bool = False) -> None:
-    """Make Esplora *at* slow. Call after the swaps are set up."""
+def _slow_esplora(p: _Partial, monkeypatch, at: int, wait: float, *, second: bool = False, known: bool = False) -> None:
+    """Make Esplora *at* slow. Call after the swaps are set up. With *second* it names a second claim of
+    each outpoint; with *known* every Esplora holds that one too, unmined."""
     world = p.world
     claimed = [c for c in world.chains if c.confirmed_spender() is not None]
     seconds = {chain.funding_txid: _second_claim(chain) for chain in claimed} if second else {}
     by_txid = dict(seconds.values())
+    if known:
+        for chain in claimed:
+            chain.raws.update([seconds[chain.funding_txid]])
     outspend, tx_hex = w.mempool_space_outspend, adapters.mempool_space_tx_hex
 
     async def slow_outspend(session: Any, base_url: str, txid: str, vout: int, **kw: Any) -> Any:
         if base_url != _ESPLORAS[at]:
             return await outspend(session, base_url, txid, vout, **kw)
-        await asyncio.sleep(wait)
+        await _request(wait)
         if txid in seconds:
             return True, seconds[txid][0]
         return await outspend(session, base_url, txid, vout, **kw)
@@ -93,7 +127,7 @@ def _slow_esplora(p: _Partial, monkeypatch, at: int, wait: float, *, second: boo
     async def slow_tx_hex(session: Any, base_url: str, txid: str, **kw: Any) -> Any:
         if base_url != _ESPLORAS[at]:
             return await tx_hex(session, base_url, txid, **kw)
-        await asyncio.sleep(wait)
+        await _request(wait)
         return by_txid.get(txid) or await tx_hex(session, base_url, txid, **kw)
 
     monkeypatch.setattr(w, "mempool_space_outspend", slow_outspend)
@@ -103,9 +137,9 @@ def _slow_esplora(p: _Partial, monkeypatch, at: int, wait: float, *, second: boo
         if second:
             spender = _naming(seconds, spender)
         # The real reader: /outspend then /hex; /status then /blocks/tip/height.
-        source.outpoint_spender = _waiting(spender, wait, 2)
-        source.confirmations = _waiting(source.confirmations, wait, 2)
-        source.tx_block = _waiting(source.tx_block, wait)
+        source.outpoint_spender = _waiting_esplora(spender, wait, 2)
+        source.confirmations = _waiting_esplora(source.confirmations, wait, 2)
+        source.tx_block = _waiting_esplora(source.tx_block, wait)
 
 
 def _naming(seconds: dict[str, tuple[str, bytes]], honest: Any) -> Any:
@@ -286,16 +320,27 @@ def test_every_source_the_armed_tower_builds_spends_an_allowance(tmp_path, monke
     assert len({id(s._allowance) for s in sources}) == 3 + 1 + 3, [s._allowance.name for s in sources]
 
 
+async def _beside_two_that_answer_at_once(allowances: SourceAllowances) -> None:
+    """A source is cut only beside two others called in the same tick."""
+
+    async def quick() -> None:
+        return None
+
+    for name in ("quick-one", "quick-two"):
+        key = source_key(f"wss://electrum.{name}.example")
+        await BoundedSource(quick, allowances.for_source("ElectrumX", key))()
+
+
 async def test_overlapping_calls_spend_the_allowance_once() -> None:
-    from pyrxd.gravity.watch.source_allowance import AllowanceExhausted, BoundedSource, SourceAllowance
 
     class _Source:
         async def read(self, seconds: float) -> str:
             await asyncio.sleep(seconds)
             return "read"
 
-    allowance = SourceAllowance("source", 0.3)
-    source = BoundedSource(_Source(), allowance)
+    allowances = SourceAllowances(0.3)
+    source = BoundedSource(_Source(), allowances.for_source("ElectrumX", source_key("wss://electrum.alpha.example")))
+    await _beside_two_that_answer_at_once(allowances)
     loop = asyncio.get_running_loop()
     # Twenty calls side by side, then one more: about 0.1 s used, not 2 s.
     assert await asyncio.gather(*(source.read(0.1) for _ in range(20))) == ["read"] * 20
@@ -307,7 +352,7 @@ async def test_overlapping_calls_spend_the_allowance_once() -> None:
     with pytest.raises(AllowanceExhausted):
         await source.read(0)
     assert loop.time() - started < 0.05
-    allowance.new_tick()
+    allowances.new_tick()
     assert await source.read(0.05) == "read"
 
     # A task's own cancellation is not turned into the source's failure.
@@ -319,8 +364,6 @@ async def test_overlapping_calls_spend_the_allowance_once() -> None:
 
 
 async def test_a_source_whose_allowance_ran_out_casts_no_absent_vote() -> None:
-    from pyrxd.gravity.watch.source_allowance import BoundedSource, SourceAllowance
-
     class _Client:
         def __init__(self, name: str, wait: float) -> None:
             self.source_key = source_key(f"wss://electrum.{name}.example")
@@ -333,7 +376,10 @@ async def test_a_source_whose_allowance_ran_out_casts_no_absent_vote() -> None:
             await asyncio.sleep(self.wait)
             raise NetworkError("not found")
 
-    spent = BoundedSource(_Client("alpha", 10), SourceAllowance("alpha", 0.05))
+    allowances = SourceAllowances(0.05)
+    alpha = _Client("alpha", 10)
+    spent = BoundedSource(alpha, allowances.for_source("ElectrumX", alpha.source_key))
+    await _beside_two_that_answer_at_once(allowances)
     chain = adapters.MultiSourceRxdChainSource(
         [adapters.ElectrumRxdChainSource(c) for c in (spent, _Client("beta", 0))], quorum=2
     )
@@ -489,6 +535,216 @@ async def test_a_claim_no_quorum_confirms_is_not_sent(tmp_path, monkeypatch, at)
     assert not p.world.rxd.sent, p.world.said("swap-0")
 
 
+@_AT
+@pytest.mark.parametrize("known", [False, True], ids=["others-do-not-know-it", "others-hold-it-unmined"])
+async def test_a_verified_second_claim_does_not_hide_a_mined_claim_with_two_inputs(
+    tmp_path, monkeypatch, at, known
+) -> None:
+    """The mined claim has two inputs, so its signature is not checked. One Esplora names another claim
+    signed by the maker, whose signature is."""
+    p = _Partial(tmp_path, monkeypatch)
+    _due_by_a_two_input_claim(p)
+    _slow_esplora(p, monkeypatch, at, 0, second=True, known=known)
+    assert await w._amain(p.world.argv()) == 0
+    _claimed(p, 1)
+    assert "reconcile" not in p.world.said("swap-0").lower(), p.world.said("swap-0")
+
+
+async def test_a_mined_claim_with_two_inputs_is_claimed_with_every_esplora_honest(tmp_path, monkeypatch) -> None:
+    p = _Partial(tmp_path, monkeypatch)
+    _due_by_a_two_input_claim(p)
+    assert await w._amain(p.world.argv()) == 0
+    _claimed(p, 1)
+
+
+def _due_by_a_two_input_claim(p: _Partial) -> None:
+    p.world.swap("swap-0", claimed=False)
+    p.world.fund_fee_wallet()
+    (chain,) = p.world.chains
+    raw = chain.two_input_claim_tx()
+    assert spend_signature_verifies(raw, chain.locator) is None
+    chain.submit(raw)
+    chain.mine(20)
+
+
+@_AT
+@pytest.mark.parametrize("served", [False, True], ids=["name-only", "with-its-bytes"])
+async def test_an_unrelated_mined_transaction_one_esplora_names_is_no_claim(tmp_path, monkeypatch, at, served) -> None:
+    """Every Esplora reads the transaction 100 deep. The swap's own BTC is unspent."""
+    p = _Partial(tmp_path, monkeypatch)
+    p.world.swap("swap-0", claimed=False)
+    p.world.fund_fee_wallet()
+    other = FakeBtcChain()
+    raw = other.claim_tx()
+    txid = t.btc_txid_from_raw(raw)
+    outspend = w.mempool_space_outspend
+
+    async def names_it(session: Any, base_url: str, *args: Any, **kw: Any) -> Any:
+        return (True, txid) if base_url == _ESPLORAS[at] else await outspend(session, base_url, *args, **kw)
+
+    monkeypatch.setattr(w, "mempool_space_outspend", names_it)
+    monkeypatch.setattr(adapters, "mempool_space_tx_hex", _returns(raw))
+    asked: list[str] = []
+    for i, sources in enumerate(p.world.esplora_sources):
+        real = sources[0].confirmations
+
+        async def confirmations(asked_txid: str, real: Any = real) -> int:
+            asked.append(asked_txid)
+            return 100 if asked_txid == txid else await real(asked_txid)
+
+        sources[0].confirmations = confirmations
+        if served and i == at:
+            sources[0].forge_spender = raw
+    assert await w._amain(p.world.argv()) == 0
+    assert txid in asked  # its depth was read, and is not taken as a claim's
+    assert not p.attempts and not p.world.rxd.sent
+    said = p.world.said("swap-0")
+    assert "finality un-assessable" in said and "reorg-safe" not in said, said
+
+
+def _returns(value: Any) -> Any:
+    async def call(*_a: Any, **_kw: Any) -> Any:
+        return value
+
+    return call
+
+
+class _Depths:
+    """A claim source that only knows depths, and what it was asked."""
+
+    def __init__(self, depths: dict[str, int | Exception]) -> None:
+        self.depths = depths
+        self.asked: list[str] = []
+
+    async def confirmations(self, txid: str) -> int:
+        self.asked.append(txid)
+        depth = self.depths[txid]
+        if isinstance(depth, Exception):
+            raise depth
+        return depth
+
+
+async def test_the_deepest_of_at_most_eight_claims_is_used() -> None:
+    down = NetworkError("no quorum")
+    depths: dict[str, Any] = {"a": 1, "b": down, "c": 0, "d": 2, "e": 2, "f": 2, "g": 2, "h": 9, "i": 50}
+    observer = object.__new__(ChainObserver)
+    observer._btc = source = _Depths(depths)
+    assert await observer._deepest_btc_claim_depth(list("abcdefgh")) == 9
+    assert await observer._deepest_btc_claim_depth(list("habc")) == 9
+    source.asked.clear()
+    assert await observer._deepest_btc_claim_depth(list(depths)) == 9
+    assert source.asked == list("abcdefgh")
+    with pytest.raises(NetworkError, match="no quorum"):
+        await observer._deepest_btc_claim_depth(["b"])
+
+
+def _seen(txid: str, path: SpendPath, *, verified: bool = True, claim_raw: bytes | None = None) -> BtcSpender:
+    return BtcSpender(txid, path, b"raw", ("one",), 9, None, verified=verified, claim_raw=claim_raw)
+
+
+async def _classified(*spenders: BtcSpender) -> tuple[bool, list[str]]:
+    """What the observer takes as claims, and in which order, from a read that saw *spenders*."""
+    chain = FakeBtcChain()
+
+    class _Btc:
+        async def spend_disposition(self, *_a: Any, **_kw: Any) -> BtcCounterDisposition:
+            return BtcCounterDisposition(BtcDispositionKind.CLAIM_SEEN, "a read", spenders=spenders)
+
+    observer = object.__new__(ChainObserver)
+    observer._btc, observer._btc_burial_blocks = _Btc(), 6
+    record = SimpleNamespace(terms=SimpleNamespace(hashlock=chain.hashlock))
+    claimed, txids, _fields = await observer._classify_btc_spend(record, chain.locator, BtcClaimStatus(claimed=False))
+    return claimed, txids
+
+
+async def test_verified_claims_are_read_before_the_others() -> None:
+    others = [_seen(f"other-{n}", SpendPath.CLAIM, verified=False) for n in range(8)]
+    claimed, txids = await _classified(*others, _seen("verified", SpendPath.CLAIM))
+    assert claimed and txids == ["verified", *(s.txid for s in others)]
+
+
+async def test_the_depth_of_a_refund_served_with_a_claim_witness_is_not_a_claims() -> None:
+    refund = _seen("refund", SpendPath.REFUND, claim_raw=b"with p")
+    assert await _classified(refund) == (True, [])  # p is public, so it is still a claim seen
+    assert await _classified(refund, _seen("claim", SpendPath.CLAIM, verified=False)) == (True, ["claim"])
+
+
+# --------------------------------------------------------------------------- what the wrapped parts keep
+
+
+def test_a_hook_that_raises_does_not_stop_the_allowances_starting_again(tmp_path, monkeypatch) -> None:
+    p = _Partial(tmp_path, monkeypatch)
+    p.swap("swap-0")
+    p.world.fund_fee_wallet()
+    started: list[int] = []
+    monkeypatch.setattr(w.SourceAllowances, "new_tick", lambda self: started.append(1))
+
+    def fails(*_a: Any) -> None:
+        raise RuntimeError("a hook failed")
+
+    monkeypatch.setattr(w, "warn_missing_contexts", fails)
+    monkeypatch.setattr(w.FileAckInbox, "drain", fails)
+    monkeypatch.setattr(w, "_require_acking_alerter", lambda alerter, _path: alerter)
+    _ticks(monkeypatch, 3, before=lambda n: None)
+    loop_hooks: list[str] = []
+    real = w.run_loop
+
+    async def run_loop(reconciler: Any, **kw: Any) -> int:
+        hook = kw["on_tick_start"]
+
+        def guarded() -> None:
+            try:
+                hook()
+            except RuntimeError as exc:
+                loop_hooks.append(str(exc))
+
+        return await real(reconciler, **{**kw, "on_tick_start": guarded})
+
+    monkeypatch.setattr(w, "run_loop", run_loop)
+    assert _warp(w._amain(_argv(p, "--ack-inbox", str(tmp_path / "acks")))) == 0
+    assert loop_hooks == ["a hook failed"] * 3 and len(started) == 3
+
+
+async def test_a_wrapped_reader_keeps_the_quorum_and_the_dust_cap() -> None:
+    class _Reader:
+        def __init__(self, name: str, depth: int | None) -> None:
+            self.source_key = source_key(f"https://{name}.example")
+            self.depth = depth
+
+        async def confirmations(self, txid: str) -> int:
+            if self.depth is None:
+                raise NetworkError("down")
+            return self.depth
+
+    readers = [_Reader("one", 7), _Reader("two", None), _Reader("three", None)]
+    reader = MultiSourceBtcFundingReader(readers, quorum=2, dust_cap_sats=25_000).wrapped(lambda r: r)
+    assert await reader.confirmations("ab" * 32, value_sats=25_000) == 7
+    for value in (25_001, None):
+        with pytest.raises(NetworkError, match="corroborated by only 1"):
+            await reader.confirmations("ab" * 32, value_sats=value)
+    readers[1].depth = 5
+    assert await reader.confirmations("ab" * 32) == 5
+
+
+async def test_closing_the_client_closes_the_socket_with_a_handshake() -> None:
+    codes: list[int | None] = []
+
+    async def handle(connection: Any) -> None:
+        async for message in connection:
+            await connection.send(json.dumps({"id": json.loads(message)["id"], "result": {"height": 5, "hex": ""}}))
+        codes.append(connection.close_code)
+
+    async with websockets.serve(handle, "127.0.0.1", 0) as server:
+        client = ElectrumXClient([f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"], allow_insecure=True)
+        await client.get_tip_height()
+        await client.close()
+        for _ in range(100):
+            if codes:
+                break
+            await asyncio.sleep(0.02)
+    assert codes == [1000]
+
+
 # --------------------------------------------------------------------------- the fee cap with two live swaps
 
 
@@ -516,3 +772,71 @@ def test_the_fee_cap_counts_one_input_for_each_live_swap(tmp_path, monkeypatch, 
     holders = [p.world.covenants[s].taker_holder_script for s in ("swap-2", "swap-3")]
     sent = {Transaction.from_hex(raw).outputs[0].locking_script.serialize() for raw in p.world.rxd.sent}
     assert all(h in sent for h in holders) is both, (p.world.said("swap-2"), p.world.said("swap-3"))
+
+
+@_AT
+@pytest.mark.parametrize("depth", [10, 134], ids=["far", "near-the-deadline"])
+@pytest.mark.parametrize(("settled", "stale"), [(0, 0), (1, 1)])
+@pytest.mark.parametrize("live", [1, 2, 3])
+def test_the_fee_cap_rule_claims_every_live_swap_beside_one_bad_server(
+    tmp_path, monkeypatch, live, settled, stale, depth, at
+) -> None:
+    """Three inputs for each live swap, two for each settled swap whose record is open, and each named
+    output that is already spent. One server refuses every claim and keeps listing each covenant after
+    it is spent. The swaps fall due one after another and each claim is mined in the next block."""
+    claimed, used = _claims_beside_a_bad_server(
+        tmp_path, monkeypatch, at, live=live, settled=settled, stale=stale, depth=depth, inputs=3 * live + 2 * settled
+    )
+    assert claimed == live, used
+    # Not vacuous: as the broadcast client, the first server, the bad one costs a swap all three.
+    assert max(used) >= (3 if at == 0 else 1) and sum(used) <= 3 * live + stale, used
+
+
+def test_one_fee_input_for_each_live_swap_is_too_few_beside_one_bad_server(tmp_path, monkeypatch) -> None:
+    claimed, used = _claims_beside_a_bad_server(
+        tmp_path, monkeypatch, 0, live=2, settled=0, stale=0, depth=10, inputs=2
+    )
+    assert claimed == 1, used
+
+
+def _claims_beside_a_bad_server(
+    tmp_path: Any, monkeypatch, at: int, *, live: int, settled: int, stale: int, depth: int, inputs: int
+) -> tuple[int, list[int]]:
+    """How many live swaps are claimed, and the fee inputs each of them used."""
+    p = _Partial(tmp_path, monkeypatch)
+    p.ops[at].lies.add("refuse")
+    due_at: dict[str, int] = {}
+    funded: dict[str, str] = {}
+    mined: set[str] = set()
+
+    def due(swap_id: str, n: int) -> None:
+        funded[swap_id] = p.swap(swap_id)
+        due_at[swap_id] = n
+        p.set_listing(at, "lists", swap_id)
+
+    for n in range(settled):
+        due(f"old-{n}", 0)
+        p.spend(funded[f"old-{n}"], f"old-{n}")
+    for _ in range(stale):
+        p.world.rxd.spent.add((p.world.fund_fee_wallet(), 0))
+    for _ in range(inputs):
+        p.world.fund_fee_wallet()
+    due("swap-0", 1)
+
+    def claimed() -> set[str]:
+        sent = {Transaction.from_hex(raw).outputs[0].locking_script.serialize() for raw in p.world.rxd.sent}
+        return {s for s in due_at if p.world.covenants[s].taker_holder_script in sent and s.startswith("swap")}
+
+    def block(n: int) -> None:
+        for swap_id in claimed() - mined:
+            p.spend(funded[swap_id], swap_id)
+            mined.add(swap_id)
+        if n % 8 == 1 and 1 < n < 8 * live:
+            due(f"swap-{n // 8}", n)
+        for swap_id, txid in funded.items():
+            p.world.rxd.confs[txid] = min(depth + n - due_at[swap_id], 143)
+
+    _ticks(monkeypatch, 8 * live, before=block)
+    assert _warp(w._amain(_argv(p))) == 0
+    assert len(due_at) == live + settled
+    return len(claimed()), [len(p.inputs_for(txid)) for s, txid in funded.items() if s.startswith("swap")]

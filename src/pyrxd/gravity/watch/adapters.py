@@ -40,9 +40,8 @@ from pyrxd.gravity.swap_state import AbortReason, RecordFromNewerPyrxd, RecordRo
 from pyrxd.gravity.watch.alerts import Page, Severity
 from pyrxd.gravity.watch.decide import LEGACY_TERMINAL_STATES
 from pyrxd.gravity.watch.quorum import BtcClaimStatus
-from pyrxd.gravity.watch.source_allowance import AllowanceExhausted
 from pyrxd.network.source_identity import SourceKey, require_distinct_sources
-from pyrxd.security.errors import NetworkError, ValidationError
+from pyrxd.security.errors import NetworkError, ValidationError, is_transport_failure
 from pyrxd.security.units import ChainHeight, Confirmations
 
 logger = logging.getLogger(__name__)
@@ -212,6 +211,12 @@ class JsonDirRecordStore:
         return chosen
 
 
+def _gave_no_answer(exc: BaseException) -> bool:
+    """Whether a read failed without a usable reply (timed out, connection lost, source cut for the
+    tick), so it says nothing about what was asked."""
+    return isinstance(exc, TimeoutError) or is_transport_failure(exc)
+
+
 class ElectrumRxdChainSource:
     """``RxdChainSource`` over a client with ``get_tip_height()`` +
     ``get_transaction_verbose(txid) -> dict`` (with a ``confirmations`` field)."""
@@ -231,12 +236,11 @@ class ElectrumRxdChainSource:
         txid = outpoint.split(":", 1)[0]
         try:
             verbose = await self._c.get_transaction_verbose(txid)
-        except AllowanceExhausted:
-            raise  # the source failed: it has not said the covenant is absent
-        except Exception:
-            # tip_height (called first in observe) already surfaced a down node; reaching
-            # here with a lookup failure means the covenant tx is not resolvable yet
-            # (unmined) → None (no lock height), which the gate treats fail-closed.
+        except Exception as exc:
+            if _gave_no_answer(exc):
+                raise  # it has not said the covenant is absent
+            # The server answered, without the transaction: it is not resolvable yet (unmined)
+            # → None (no lock height), which the gate treats fail-closed.
             logger.debug("covenant tx %s not resolvable yet", txid, exc_info=True)
             return None
         confs = verbose.get("confirmations")
@@ -283,10 +287,10 @@ class MultiSourceRxdChainSource:
           succeeded) AND none saw the covenant — a corroborated absence.
         - otherwise (too few reachable sources to corroborate absence) it raises
           :class:`NetworkError`, which the reconciler turns into a PAGE, never a refund.
-      The reachability gate closes the absent-vs-unreachable trap: the underlying adapters
+      The reachability gate closes the absent-vs-unreachable trap: an underlying adapter may
       map both "unmined" and "unreachable" to ``None``, so a down source could otherwise
       masquerade as "the asset is not locked" → a wrongful autonomous refund. Only a source
-      that proved reachable (tip read OK) may cast an "absent" vote.
+      that proved reachable (tip read OK) and then answered the covenant read may cast an "absent" vote.
 
     A failing source is dropped from each read; if that drops the responding/reachable count
     below quorum, the read fails closed as above.
@@ -337,9 +341,9 @@ class MultiSourceRxdChainSource:
             return (False, None)  # unreachable → no vote on covenant presence/absence
         try:
             depth = await src.covenant_confirmations(outpoint)
-        except AllowanceExhausted:
-            return (False, None)  # it used its time for this tick → no vote either way
-        except Exception:
+        except Exception as exc:
+            if _gave_no_answer(exc):
+                return (False, None)  # reachable a moment ago, silent now → no vote either way
             depth = None
         if depth is not None and (not isinstance(depth, int) or isinstance(depth, bool) or depth < 1):
             depth = None

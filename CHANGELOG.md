@@ -19,11 +19,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   outpoint's transaction. It refuses a testnet-encoded fee WIF on mainnet. With `--arm-claim` and no
   `--tick-timeout-s`, the tick budget is 4 x the poll interval or 160 s, whichever is greater. Each
   ElectrumX call, connecting included, ends within 10 s, and txids are compared without regard to
-  case. Each source (each ElectrumX operator, each Esplora, the node over ssh) may keep calls waiting
-  for at most 0.75 of the tick budget in one tick; past that its calls fail until the next tick, and
-  the log names it. The tower warns when the budget is below 68 s for each active swap plus 16 s for
-  each ended record it still reads (at most 5). An ElectrumX server that cannot be connected at start does not stop an armed tower from
-  starting; it is tried again on each call. Run
+  case. A source that has kept calls waiting for 0.75 of the tick budget is cut for the rest of the
+  tick when at least two others of its group (the Radiant sources, or the Esploras) were called in
+  that tick and its mean wait per call is more than twice the largest of theirs; its calls then fail
+  until the next tick, and the log names it. When all are slow, or a group has only two sources, none
+  is cut: the tick budget cuts the tick short, no heartbeat comes, and the dead-man's-switch pages.
+  The tower warns when the budget is below 68 s for each active swap plus 16 s for each ended record
+  it still reads (at most 5); with only two Radiant sources the figures are 160 s and 35 s, and with
+  only two Esploras 250 s and 35 s. An ElectrumX server that cannot be connected at start does not
+  stop an armed tower from starting; it is tried again on each call. Run
   the dead-man's-switch with a longer `--max-silence-s` to match (the runbook says 240).
   The swap stack has had no external audit, and this path has not been shown to work on mainnet. See
   `docs/runbooks/watchtower-operations.md`, "Arming the autonomous claim".
@@ -55,10 +59,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **One server can no longer block the autonomous claim.** With a status source that has
   `spend_disposition`, `ClaimExecutor` takes its claim candidates from that read as well as from
-  `claim_status`, checks each on its own, and uses the depth of the deepest one that passes. The observer reads the
-  depth of each verified claim the same way, so a second claim one Esplora names does not stop the
-  claim with a reconcile error. New and
-  off by default: `corroborate_acceptance` on `RadiantChainIO.with_second_opinion`,
+  `claim_status`, checks each on its own, and uses the depth of the deepest one that passes. The
+  observer reads the depth of each claim seen the same way (at most 8, those whose signature verifies
+  first), so a second claim one Esplora names no longer hides the depth of the mined one, also when
+  the mined one has two inputs and its signature cannot be checked. New and off by default: `corroborate_acceptance` on `RadiantChainIO.with_second_opinion`,
   `make_radiant_claim_leg` and `sidecar_leg_resolver` sends a claim the broadcast client took to the
   second opinions too, and the executor marks it seen only when one of them takes it. It also sends
   them a claim the broadcast client gave no usable reply about (unreachable or timed out); if one
@@ -72,6 +76,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   deeply, a number too long to parse, or any other unexpected error in reading one now fails the
   pending calls at once and drops the socket. Before, the socket stayed open while the next call
   opened another, and some of these calls waited out their timeout.
+- **The watchtower no longer reads a covenant as absent from a server that did not answer.** A
+  covenant read that timed out or lost its connection counted as "not locked" from a server whose tip
+  read had worked. It now counts as no answer: `MultiSourceRxdChainSource` raises below its quorum, and
+  `ElectrumRxdChainSource.covenant_confirmations` raises instead of returning `None`. `SshTrRxdReader`
+  raises `TransportError` when ssh times out or fails.
+- **The watchtower no longer reads an unproven transaction's depth as the BTC claim's.** When a source
+  names a spender of the HTLC and none serves bytes that spend it, the page says the claim cannot be
+  assessed. Before, an unrelated mined transaction could be reported as a claim that is reorg-safe.
 - **A covenant with a large UTXO listing is still found.** `ElectrumXClient` accepts replies up to
   its own 10 MB limit (the websocket library's 1 MiB default applied before), counts that limit in
   bytes, and refuses a larger reply with "exceeds maximum allowed size". When the listing for a
@@ -94,8 +106,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ends when a listing shows the outpoint from two operators or the broadcast client accepts (or
   already has) a claim. An attempt that builds no claim (an exhausted pool, a fee input below
   the relay floor, a failed covenant read) is not counted. A settled swap whose covenant one server
-  still lists can still use two fee inputs, so size the fee cap for one input per live swap and two
-  per settled swap whose record is still open; a swap claimed during the run can use three, counting the real claim. Two operators
+  still lists can still use two fee inputs, and a swap claimed during the run three, counting the real
+  claim, so size the fee cap for three inputs per live swap, two per settled swap whose record is still
+  open, and every named output that may already be spent. A claim that stays unmined near the deadline
+  can use one more for each block. Two operators
   wrong at once about a live covenant can stop new fee inputs for it after two untaken claims.
   The page says the covenant was not shown
   unspent and may already be spent. The count is in memory, so a restart starts it again.

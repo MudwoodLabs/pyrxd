@@ -37,13 +37,16 @@ import shlex
 import subprocess  # nosec B404  # read-only; every call site below is a fixed, shlex-quoted argv
 
 from ...network.source_identity import SourceKey, source_key
-from ...security.errors import ValidationError
+from ...security.errors import TransportError, ValidationError
 
 __all__ = ["SshTrRxdReader"]
 
 # Hostnames, [user@]host, and docker container/ID names all fit this set. Deliberately strict:
 # anything outside it is far more likely an injection attempt than a legitimate name.
 _ARGV_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._@:-]*\Z")
+
+#: The exit status ssh keeps for its own failures: the command gave no answer.
+_SSH_FAILED = 255
 
 
 def _validate_argv_token(value: str, field: str) -> str:
@@ -103,9 +106,14 @@ class SshTrRxdReader:
     def _run_sync(self, *cli_args: str) -> object:
         # controlled list-form argv (own method names / txids, no shell=True) — see the module
         # docstring's Safety section
-        r = subprocess.run(  # nosec B603
-            self._cli_argv(*cli_args), capture_output=True, text=True, timeout=self._timeout
-        )
+        try:
+            r = subprocess.run(  # nosec B603
+                self._cli_argv(*cli_args), capture_output=True, text=True, timeout=self._timeout
+            )
+        except subprocess.TimeoutExpired:
+            raise TransportError(f"ssh radiant-cli {cli_args[:1]} timed out") from None
+        if r.returncode == _SSH_FAILED:
+            raise TransportError(f"ssh for radiant-cli {cli_args[:1]} failed: {r.stderr.strip()[:200]}")
         if r.returncode != 0:
             raise RuntimeError(f"ssh radiant-cli {cli_args[:1]} failed: {r.stderr.strip()[:200]}")
         out = r.stdout.strip()

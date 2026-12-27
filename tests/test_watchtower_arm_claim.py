@@ -1321,9 +1321,38 @@ def _budget_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 @pytest.mark.parametrize(("budget", "warns"), [("67", True), ("68", False)])
-async def test_a_tick_budget_too_small_for_one_swap_is_warned_about(world, caplog, budget, warns) -> None:
+async def test_a_tick_budget_too_small_for_one_swap_is_warned_about(three, caplog, budget, warns) -> None:
+    three.swap()
+    assert await w._amain(three.argv("--tick-timeout-s", budget)) == 0
+    assert bool(_budget_warnings(caplog)) is warns
+
+
+@pytest.mark.parametrize(("budget", "warns"), [("194", True), ("195", False)])
+async def test_with_two_electrumx_operators_the_budget_covers_the_slow_one_on_every_call(
+    world, caplog, budget, warns
+) -> None:
+    """Neither of two is ever cut, so the figure is larger: 160 s for the swap, 35 s for the ended record."""
     world.swap()
+    _legacy(world, "old")
     assert await w._amain(world.argv("--tick-timeout-s", budget)) == 0
+    assert bool(_budget_warnings(caplog)) is warns
+
+
+@pytest.mark.parametrize(("budget", "warns"), [("249", True), ("250", False)])
+async def test_with_two_esploras_the_budget_covers_the_slow_one_on_every_call(
+    three, monkeypatch, caplog, budget, warns
+) -> None:
+    build = w._build_funding_reader
+
+    def two(*args: Any, **kw: Any) -> Any:
+        return MultiSourceBtcFundingReader(list(build(*args, **kw).panel()[0][:2]), quorum=2)
+
+    monkeypatch.setattr(w, "_build_funding_reader", two)
+    three.swap()
+    argv = three.argv("--tick-timeout-s", budget)
+    at = argv.index(_ESPLORAS[2])
+    del argv[at - 1 : at + 1]
+    assert await w._amain(argv) == 0
     assert bool(_budget_warnings(caplog)) is warns
 
 
@@ -1355,16 +1384,16 @@ def test_a_hanging_esplora_does_not_add_its_delay_once_for_each_swap(
     assert bool(_budget_warnings(caplog)) is (swaps == 3)
 
 
-def test_the_tick_budget_warning_follows_the_number_of_active_swaps(world, monkeypatch, caplog) -> None:
-    world.swap("swap-1", claimed=False)
+def test_the_tick_budget_warning_follows_the_number_of_active_swaps(three, monkeypatch, caplog) -> None:
+    three.swap("swap-1", claimed=False)
 
     def before(n: int) -> None:
         if n == 3:
-            world.swap("swap-2", claimed=False)
-            world.swap("swap-3", claimed=False, state=SwapState.COMPLETED)
+            three.swap("swap-2", claimed=False)
+            three.swap("swap-3", claimed=False, state=SwapState.COMPLETED)
 
     _ticks(monkeypatch, 5, before)
-    assert _warp(w._amain(world.argv("--tick-timeout-s", "100", drop=("--once",)))) == 0
+    assert _warp(w._amain(three.argv("--tick-timeout-s", "100", drop=("--once",)))) == 0
     (said,) = _budget_warnings(caplog)
     assert "136 s" in said and "2 active swap(s)" in said, said
 

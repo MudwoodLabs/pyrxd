@@ -24,6 +24,7 @@ import watchtower_sshtr
 from watchtower_sshtr import SshTrRxdReader
 
 from pyrxd.gravity.watch import ElectrumRxdChainSource
+from pyrxd.security.errors import TransportError
 
 
 def _patch_run(monkeypatch, *, stdout="", returncode=0, stderr=""):
@@ -169,3 +170,27 @@ def test_argv_uses_end_of_options_terminator():
     argv = SshTrRxdReader(ssh_host="node.example.com", container="radiant-node")._cli_argv("getblockcount")
     assert "--" in argv
     assert argv.index("--") < argv.index("node.example.com")
+
+
+@pytest.mark.parametrize("how", ["timeout", "ssh-failed"])
+async def test_a_node_that_gives_no_answer_is_a_transport_error(monkeypatch, how):
+    """ssh keeps exit status 255 for its own failures. Neither says the covenant is absent."""
+    if how == "timeout":
+
+        def run(argv, **kw):
+            raise watchtower_sshtr.subprocess.TimeoutExpired(argv, kw["timeout"])
+
+        monkeypatch.setattr(watchtower_sshtr.subprocess, "run", run)
+    else:
+        _patch_run(monkeypatch, returncode=255, stderr="ssh: connect to host: Connection timed out")
+    reader = SshTrRxdReader(ssh_host=_HOST, container=_CONTAINER)
+    with pytest.raises(TransportError):
+        await reader.get_tip_height()
+    with pytest.raises(TransportError):
+        await ElectrumRxdChainSource(reader).covenant_confirmations("cd" * 32 + ":0")
+
+
+async def test_a_node_that_does_not_know_the_covenant_reads_absent(monkeypatch):
+    _patch_run(monkeypatch, returncode=5, stderr="error code: -5 No such mempool or blockchain transaction")
+    reader = SshTrRxdReader(ssh_host=_HOST, container=_CONTAINER)
+    assert await ElectrumRxdChainSource(reader).covenant_confirmations("cd" * 32 + ":0") is None

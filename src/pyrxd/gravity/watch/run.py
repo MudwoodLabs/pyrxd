@@ -1436,7 +1436,8 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
     # An armed claim reads and sends inside one tick, so one source that hangs must cost less there.
     btc_timeout_s = CLAIM_CLIENT_TIMEOUT_S if args.arm_claim else None
     reader = _build_funding_reader(args.network, esploras, args.quorum, timeout_s=btc_timeout_s)
-    # A limit on each call does not limit a tick, so there each source also has a share of the budget.
+    # A limit on each call does not limit a tick: a source far slower than the others is also cut for
+    # the rest of the tick once it has used its share of the budget.
     allowances = None
     if args.arm_claim:
         allowances = SourceAllowances(SOURCE_ALLOWANCE_SHARE * effective_tick_timeout)
@@ -1445,6 +1446,8 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
         http_session = await stack.enter_async_context(aiohttp.ClientSession())
         electrumx_clients: list = []
         rxd_source, rxd_corroborated = await _build_rxd_source(args, stack, electrumx_clients, allowances)
+        # Before the refund's own Esplora, which a tick asks only to send a refund, can join a group.
+        never_cut = () if allowances is None else allowances.groups_never_cut()
         eth_source = await _build_eth_source(args, stack)
         refunder = _build_executor(args, stack, allowances)  # None unless --refund-spk
         claimer: ArmedClaimExecutor | None = None
@@ -1468,7 +1471,7 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
                 rxd_depth_corroborator=rxd_source if isinstance(rxd_source, MultiSourceRxdChainSource) else None,
             )
             claimer = ArmedClaimExecutor(arm, arm_timeout_s=min(ARM_TIMEOUT_S, 0.75 * tick_budget))
-            budget_warning = TickBudgetWarning(args.records_dir, tick_budget)
+            budget_warning = TickBudgetWarning(args.records_dir, tick_budget, never_cut)
             budget_warning.check()
             await claimer.try_arm(startup=True)
         executor: Executor | None = refunder

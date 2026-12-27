@@ -465,6 +465,12 @@ class ChainObserver(Observer):
                     if not unrecorded:
                         raise
                     logger.info("claim depth unread for an unrecorded BTC fund (%s)", exc)
+                if spend and not spend["btc_claim_witness_seen"]:
+                    # No source served this spender's bytes, so nothing shows that it spends our outpoint:
+                    # an unrelated transaction that is really mined has a depth every source agrees on.
+                    # The read above still raises for a txid no quorum knows; its value is not a claim's
+                    # depth, and decide() pages the finality as unassessable.
+                    btc_confs = None
             # BTC-refund maturity: read the FUNDING outpoint depth ONLY when heading toward a BTC refund
             # (avoids a per-tick quorum round-trip for every swap on every tick). decide() gates the
             # autonomous refund on funding >= t_btc; a None here keeps decide() fail-closed. At
@@ -482,7 +488,7 @@ class ChainObserver(Observer):
         }
 
     async def _deepest_btc_claim_depth(self, claim_txids: list[str]) -> Confirmations:
-        """The greatest depth a quorum gives for any of *claim_txids* (at most
+        """The greatest depth a quorum gives for any of *claim_txids* (at most the first
         :data:`_MAX_BTC_CLAIM_DEPTH_READS`). A claim whose read raises is left out; when every read
         raises, the first error is raised. The maker can sign a second claim of the same outpoint, so
         one source that names it must not decide which claim's depth is read."""
@@ -514,9 +520,13 @@ class ChainObserver(Observer):
         claims = disposition.claims_seen
         refunds = {s.txid for s in disposition.refunds_seen}
         if claims:
-            # Every verified claim; with none verified, every claim seen.
-            verified = [c for c in claims if c.verified] or claims
-            claimed, claim_txids = True, list(dict.fromkeys(c.txid for c in verified))
+            # Every claim seen, verified first: a claim with two inputs is valid on chain and is not
+            # verified here. The reader computed each txid from bytes that spend our outpoint and
+            # carry p, so an unrelated transaction is not among them. A txid that is also a refund's
+            # is left out: its depth is the refund's.
+            claimed = True
+            ordered = sorted(claims, key=lambda c: not c.verified)
+            claim_txids = list(dict.fromkeys(c.txid for c in ordered if c.txid not in refunds))
         elif status.claimed and status.claim_txid not in refunds:
             # A spend the read could not prove is ours.
             claimed, claim_txids = True, [] if status.claim_txid is None else [status.claim_txid]

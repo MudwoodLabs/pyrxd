@@ -37,6 +37,8 @@ __all__ = [
     "CLAIM_TICK_DEFAULT_S",
     "CLAIM_TICK_WORST_CASE_S",
     "ENDED_RECORD_WORST_CASE_S",
+    "UNCUT_ENDED_RECORD_S",
+    "UNCUT_SWAP_S",
     "ArmedClaimExecutor",
     "ChainProvenClient",
     "TickBudgetWarning",
@@ -61,12 +63,18 @@ CLAIM_TICK_DEFAULT_S = 160.0
 #: 0.5 s is an assumption, not a time measured on real servers.
 _SWAP_TICK_S = 17.0
 _ENDED_RECORD_TICK_S = 4.0
-#: The budget advised for each active swap, and for each ended record a tick reads. One source that
-#: is slow or hanging takes at most :data:`~pyrxd.gravity.watch.source_allowance.SOURCE_ALLOWANCE_SHARE`
-#: of the budget however many swaps there are; the rest of the budget has to hold the tick's time
-#: with no source failing.
+#: The budget advised for each active swap, and for each ended record a tick reads. Where a group has
+#: three sources or more, one that is slow or hanging while the others are not is cut for the tick at
+#: :data:`~pyrxd.gravity.watch.source_allowance.SOURCE_ALLOWANCE_SHARE` of the budget, however many
+#: swaps there are; the rest of the budget has to hold the tick's time with no source failing.
 CLAIM_TICK_WORST_CASE_S = _SWAP_TICK_S / (1 - SOURCE_ALLOWANCE_SHARE)
 ENDED_RECORD_WORST_CASE_S = _ENDED_RECORD_TICK_S / (1 - SOURCE_ALLOWANCE_SHARE)
+#: The budget advised for each active swap when a group has only two sources, so that neither is ever
+#: cut and the tick has to hold the slow one's time on every call. Measured with fakes, one source
+#: taking just under 10 s a request and the others 0.5 s, for one to three swaps: up to 150 s a swap
+#: with two ElectrumX servers and 249 s with two Esploras, and 33 s for each ended record.
+UNCUT_SWAP_S = {"Radiant": 160.0, "Esplora": 250.0}
+UNCUT_ENDED_RECORD_S = 35.0
 
 
 class WrongChainError(ValidationError):
@@ -308,11 +316,14 @@ def _tick_reads(records_dir: str | Path) -> tuple[int, int]:
 class TickBudgetWarning:
     """Warns when the tick budget is below :data:`CLAIM_TICK_WORST_CASE_S` for each active swap (at
     least one) plus :data:`ENDED_RECORD_WORST_CASE_S` for each ended record a tick reads, once for
-    each change of those numbers."""
+    each change of those numbers. With *never_cut* (the groups of only two sources) the figures are
+    :data:`UNCUT_SWAP_S` and :data:`UNCUT_ENDED_RECORD_S`."""
 
-    def __init__(self, records_dir: str | Path, budget_s: float) -> None:
+    def __init__(self, records_dir: str | Path, budget_s: float, never_cut: Sequence[str] = ()) -> None:
         self._records_dir = records_dir
         self._budget_s = budget_s
+        self._per_swap = max((UNCUT_SWAP_S[group] for group in never_cut), default=CLAIM_TICK_WORST_CASE_S)
+        self._per_ended = UNCUT_ENDED_RECORD_S if never_cut else ENDED_RECORD_WORST_CASE_S
         self._counted: tuple[int, int] | None = None
 
     def check(self) -> None:
@@ -326,7 +337,7 @@ class TickBudgetWarning:
         if (swaps, ended) == self._counted:
             return
         self._counted = (swaps, ended)
-        needed = swaps * CLAIM_TICK_WORST_CASE_S + ended * ENDED_RECORD_WORST_CASE_S
+        needed = swaps * self._per_swap + ended * self._per_ended
         if self._budget_s < needed:
             logger.warning(
                 "tick budget %.0f s is below the %.0f s advised for an armed claim tick with %d active "
