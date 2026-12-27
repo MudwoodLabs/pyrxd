@@ -51,7 +51,7 @@ re-derive from it.
 | BTC counter-leg funding derivation | `src/pyrxd/btc_wallet/htlc_leg.py:446-466` (`BitcoinTaprootLeg._htlc`, `derive_funding_scriptpubkey` and `promised_funding_scriptpubkey`) |
 | ETH counter-leg binding | `src/pyrxd/gravity/eth_leg.py:121-213` (`EthLeg.fund`), `src/pyrxd/gravity/eth_leg.py:276-346` (`EthLeg.verify_counterparty_funded`), `src/pyrxd/eth_wallet/locator.py:126-227` (`EthHtlcLocator`) |
 | Counter-leg locators (durable, JSON) | `src/pyrxd/btc_wallet/taproot.py:615-690` (`BtcHtlcLocator`), `src/pyrxd/eth_wallet/locator.py:126-227` (`EthHtlcLocator`) |
-| The two shipped reference harnesses (the *de facto* handshake) | `scripts/btc_swap_two_host.py:42-50` (the exchanged files), `scripts/btc_swap_two_host.py:575-958` (the five phases, `taker_phase_intro` through `maker_phase_lock_claim`), `scripts/eth_swap_two_host.py:506-958` (the same five) |
+| The two shipped reference harnesses (the *de facto* handshake) | `scripts/btc_swap_two_host.py:42-50` (the exchanged files), `scripts/btc_swap_two_host.py:578-961` (the five phases, `taker_phase_intro` through `maker_phase_lock_claim`), `scripts/eth_swap_two_host.py:509-961` (the same five) |
 | Conformance vectors | `conformance/htlc-handshake-vectors.json`, guarded by `tests/test_htlc_handshake_conformance_vectors.py` |
 
 ## Roles, and the one invariant everything rests on
@@ -100,8 +100,8 @@ Every message is a JSON object carrying a `schema` string:
 
 | Value | Meaning |
 |---|---|
-| `btc_rxd_two_host_envelope_v1` | BTC counter leg (`scripts/btc_swap_two_host.py:866`) |
-| `eth_rxd_two_host_envelope_v1` | ETH counter leg (`scripts/eth_swap_two_host.py:868`) |
+| `btc_rxd_two_host_envelope_v1` | BTC counter leg (`scripts/btc_swap_two_host.py:869`) |
+| `eth_rxd_two_host_envelope_v1` | ETH counter leg (`scripts/eth_swap_two_host.py:871`) |
 
 **A conforming implementation MUST read `schema` and MUST refuse an unrecognised value**, exactly
 as `gravity/watch/escalation.py:235-239` does for the watchtower heartbeat's `schema_version`
@@ -123,8 +123,8 @@ The taker's public key material, so the maker can build the covenant and the tap
 | `taker_btc_refund_xonly_hex` | 64-hex | BTC only | Taker's x-only key for the BTC refund leaf. |
 | `eth_taker_refund_addr` | `0x`+40-hex | ETH only | Taker's address; becomes the contract's immutable `refundee`. |
 
-Source: `scripts/btc_swap_two_host.py:594-598`, `scripts/eth_swap_two_host.py:527-535`. The ETH harness
-also writes `eth_maker_claim_addr` (`scripts/eth_swap_two_host.py:533`) into `taker_intro`; the maker
+Source: `scripts/btc_swap_two_host.py:597-601`, `scripts/eth_swap_two_host.py:530-538`. The ETH harness
+also writes `eth_maker_claim_addr` (`scripts/eth_swap_two_host.py:536`) into `taker_intro`; the maker
 ignores it and puts its own `--eth-maker-addr` in the envelope.
 
 ### 2. `envelope` (maker → taker)
@@ -143,12 +143,12 @@ The core message. Carries `H` — never `p`.
 | `eth_chain_id` | int | ETH only | **not validated** | EIP-155 chain id. See **HZ-5**. |
 | `btc_network` / `rxd_network` | string | yes | **not validated** | Network tags. See **HZ-5**. |
 
-Source: `scripts/btc_swap_two_host.py:862-874`, `scripts/eth_swap_two_host.py:867-876`. The ETH envelope
+Source: `scripts/btc_swap_two_host.py:865-877`, `scripts/eth_swap_two_host.py:870-879`. The ETH envelope
 carries `rxd_network` and `eth_chain_id` but no `btc_network`.
 
 The maker MUST NOT place a private key, WIF, seed, or the preimage in this document. The harnesses
 enforce this with a recursive key-name and WIF-shape scan before every write
-(`scripts/btc_swap_two_host.py:144-186`: `_SECRET_FORBIDDEN_KEYS`, `_looks_like_wif`,
+(`scripts/btc_swap_two_host.py:147-189`: `_SECRET_FORBIDDEN_KEYS`, `_looks_like_wif`,
 `_assert_public_only`); a conforming implementation SHOULD do the same, because
 the failure mode is unrecoverable and silent.
 
@@ -221,7 +221,7 @@ The maker's counter-chain claim, which reveals `p` on chain.
 | `btc_claim_tx_hex` | hex | BTC — the raw claim transaction |
 | `eth_claim_tx_hash` | `0x`-hex | ETH — the claim transaction hash |
 
-Source: `scripts/btc_swap_two_host.py:955`, `scripts/eth_swap_two_host.py:955`.
+Source: `scripts/btc_swap_two_host.py:958`, `scripts/eth_swap_two_host.py:958`.
 
 This message is a **convenience pointer, not a channel**. `p` is public on chain the moment the
 claim confirms; the taker can and should find it by watching the counter chain. A conforming taker
@@ -401,7 +401,7 @@ the block-denominated form, re-derive against the wall-clock relation.**
 
 **Margin floor.** There is no protocol-mandated minimum. `margin` is **each party's own policy**,
 not a negotiated field — the taker checks the maker's `terms` against the *taker's* margin and
-refuses on failure (`scripts/btc_swap_two_host.py:617-620`). The shipped default is
+refuses on failure (`scripts/btc_swap_two_host.py:620-623`). The shipped default is
 `ESTIMATED_DEFAULT_MARGIN_BLOCKS = 36` (`swap_coordinator.py:218`), which is **labelled ESTIMATED
 and is test-only**: a policy constructed with `require_measured=True` refuses to use it
 (`:525-529`). A real-value swap MUST supply a margin measured from real block data
@@ -529,12 +529,12 @@ HZ-1 and reads the same way. Neither is the order value reaches the chains. The 
 **maker-locks-first**, and the code now says so where those names live: the comment on that edge
 (`swap_state.py:355-364`) and the invariant's own text (`swap_coordinator.py:179-182`, with the note
 on its name at `:192-194`). The shipped BTC runbook follows it: the maker funds the Radiant covenant
-right after publishing the envelope (`scripts/btc_swap_two_host.py:876`), and the taker verifies
-that funding is on chain **and buried** before locking any BTC (`:657-669`). An earlier revision of
+right after publishing the envelope (`scripts/btc_swap_two_host.py:879`), and the taker verifies
+that funding is on chain **and buried** before locking any BTC (`:660-672`). An earlier revision of
 both the comment and the invariant described the opposite order; that disagreement is what this
 hazard was first written about.
 
-The harness states its own reason (`scripts/btc_swap_two_host.py:657-661`): *"a hostile maker who never locks RXD can wait for
+The harness states its own reason (`scripts/btc_swap_two_host.py:660-664`): *"a hostile maker who never locks RXD can wait for
 our BTC HTLC and claim it with p → one-sided taker loss."* That is a correct reading of the scripts
 — the BTC claim leaf is `<H> … <makerClaimPk> OP_CHECKSIG` with no precondition that the asset was
 ever locked, and the maker holds both `p` and the claim key from the moment the envelope is
@@ -601,7 +601,7 @@ funds the agreed covenant but misreports its scriptPubKey. See the CHANGELOG ent
 ### HZ-2: The version tag is written but never read
 
 The two envelope schema strings appear at exactly four sites, all of them **writes**
-(`scripts/btc_swap_two_host.py:866, 1572`; `scripts/eth_swap_two_host.py:868, 1848` — the second of
+(`scripts/btc_swap_two_host.py:869, 1606`; `scripts/eth_swap_two_host.py:871, 1882` — the second of
 each pair is the offline self-check fixture). No code path reads or validates the field: the taker
 phases go straight to `env["terms"]`. Worse, `NegotiatedTerms` itself has **no version field at
 all** — the only `SWAP_RECORD_SCHEMA_VERSION` (`swap_state.py:62`) versions the *durable
@@ -724,7 +724,7 @@ omit the checks that actually bind.
 ### HZ-5: Network identity is carried but never checked
 
 `envelope` carries `btc_network`, `rxd_network` and (ETH) `eth_chain_id`
-(`scripts/btc_swap_two_host.py:870-871`, `scripts/eth_swap_two_host.py:873-874`), but no reader
+(`scripts/btc_swap_two_host.py:873-874`, `scripts/eth_swap_two_host.py:876-877`), but no reader
 compares them to its own configuration — the taker phases read `maker_pkh_hex`,
 `covenant_spk_hex` and the payout fields and nothing else. `terms` carries no network at all, and
 `BtcHtlcLocator.network` defaults to `"bc"` (`taproot.py:629`).
@@ -769,7 +769,7 @@ say "I will require 6 confirmations", and no message with which to renegotiate.
 
 `RadiantCovenantLeg(min_confirmations=1)` is the constructor default (`radiant_leg.py:1685`). The
 harness threads an operator flag into it and defaults that to 1 as well, with the flag's own help
-text warning that real value must set it deep (`scripts/btc_swap_two_host.py:1719-1726`). A
+text warning that real value must set it deep (`scripts/btc_swap_two_host.py:1753-1760`). A
 shallow or mempool-only covenant funding is replaceable/reorgable: a maker who double-spends it
 after the taker has locked strands the taker's counter leg.
 

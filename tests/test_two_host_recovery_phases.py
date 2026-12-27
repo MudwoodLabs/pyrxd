@@ -71,14 +71,17 @@ def btc_mod():
 
 
 class _FakeChainIO:
-    def __init__(self, confs: int) -> None:
+    def __init__(self, confs: int, *, funded: bool = True) -> None:
         self.confs = confs
+        self._funded = funded
 
     async def confirmations(self, txid: str) -> int:
         return self.confs
 
     async def find_covenant_utxo(self, spk, *, expected_value=None, pin_outpoint=None):
-        return pin_outpoint, int(expected_value or 0), 1
+        if not self._funded:
+            raise NetworkError("no UTXO found for the covenant scriptPubKey (not yet funded / wrong SPK)")
+        return pin_outpoint or "cc" * 32 + ":0", int(expected_value or 0), 1
 
 
 class _FakeRadiantLeg:
@@ -89,7 +92,7 @@ class _FakeRadiantLeg:
 
     def __init__(self, *, fee_source, confs: int = 10_000, funded: bool = True) -> None:
         self.fee_source = fee_source
-        self.chain_io = _FakeChainIO(confs)
+        self.chain_io = _FakeChainIO(confs, funded=funded)
         self._confs = confs
         self._funded = funded
         self.refund_calls: list[object] = []
@@ -122,11 +125,6 @@ class _FakeRadiantLeg:
     REFUND_TXID = "ad" * 32
     #: A covenant refunded by an EARLIER run (each phase builds a fresh leg).
     already_refunded = False
-
-    async def find_covenant_utxo(self, spk, *, expected_value=None, pin_outpoint=None):
-        if not self._funded:
-            raise NetworkError("no UTXO found for the covenant scriptPubKey (not yet funded / wrong SPK)")
-        return "cc" * 32 + ":0", int(expected_value or 0), 1
 
     async def refund_asset(self, record):
         # Two properties of the REAL leg that the phases under test are built around, kept here so
@@ -1622,7 +1620,7 @@ class TestBothRolesReDeriveTheSameCovenant:
 # review B1). These drive the RUNNER ENTRY POINTS: each run loads a fresh copy of the script module,
 # and the record is read back from disk through a new sink after every run.
 
-#: What the fake Radiant leg reports for the covenant (`_FakeRadiantLeg.find_covenant_utxo`).
+#: What the fake Radiant leg reports for the covenant (`_FakeChainIO.find_covenant_utxo`).
 _FAKE_COVENANT_OUTPOINT = "cc" * 32 + ":0"
 
 _OVERRIDE_STATEMENT = "single-operator depth accepted up to 5 RXD by user override (default 1 RXD)"
@@ -2352,6 +2350,8 @@ class TestADisagreementRefusesAndSendsNothing:
         seeded = _seeded_record(terms, io_dir, eth=False, state=SwapState.BOTH_LOCKED)
         await _seed(args, dataclasses.replace(seeded, radiant_covenant_outpoint="ee" * 32 + ":3"))
         built = _wire_btc(btc_mod, monkeypatch)
+        # Without the option the phase reads at the record's outpoint, so there is nothing to differ.
+        args.covenant_outpoint = _FAKE_COVENANT_OUTPOINT
         with pytest.raises(SystemExit, match="disagree on radiant_covenant_outpoint"):
             await btc_mod.taker_phase_refund(_with_fee(args))
         assert built["counter"].refund_calls == [] and built["rxd"].refund_calls == []

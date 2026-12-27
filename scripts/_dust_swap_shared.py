@@ -34,6 +34,7 @@ from typing import Any
 
 from pyrxd.gravity import funding_spv
 from pyrxd.gravity.funding_spv import DEFAULT_ELAPSED_BOUND_POLICY, ElapsedBoundPolicy, MakerFundingNotVerified
+from pyrxd.gravity.radiant_leg import UnlistedOutpoint
 from pyrxd.gravity.record_sink import MOVED_RECORD_MARKER, JsonFileRecordSink, swap_record_sink
 from pyrxd.gravity.reorg_cost import PHOTONS_PER_RXD
 from pyrxd.gravity.swap_coordinator import measure_margin_from_btc_block_times, taker_gate_early_bound
@@ -1471,6 +1472,34 @@ def _covenant_utxo(utxos: Any, expected_photons: int) -> Any:
 _COVENANT_OUTPOINT_RE = re.compile(r"[0-9a-fA-F]{64}:[0-9]+")
 
 
+class CovenantOutpointRefused(SystemExit):
+    """A refused ``--covenant-outpoint``. Uncaught it ends the phase; ``why`` is the reason alone."""
+
+    def __init__(self, why: str, hint: str = "") -> None:
+        super().__init__(f"{why} Nothing was sent or recorded.{hint}")
+        self.why = why
+
+
+async def _checked_covenant_outpoint(given: str, *, rxd_leg: Any, covenant_spk: bytes, expected_photons: int) -> str:
+    """*given* as records hold it (txid lower-cased), after reading that output from the chain."""
+    if not _COVENANT_OUTPOINT_RE.fullmatch(given) or int(given.partition(":")[2]) > 0xFFFFFFFF:
+        raise CovenantOutpointRefused(
+            f"--covenant-outpoint {given!r} is not TXID:VOUT (64 hex characters, ':', an output index)."
+        )
+    txid, _, vout = given.partition(":")
+    outpoint = f"{txid.lower()}:{int(vout)}"
+    try:
+        await rxd_leg.chain_io.find_covenant_utxo(
+            bytes(covenant_spk), expected_value=int(expected_photons), pin_outpoint=outpoint
+        )
+    except (NetworkError, ValidationError) as exc:
+        raise CovenantOutpointRefused(
+            f"--covenant-outpoint {outpoint} was not accepted: {exc}.",
+            " Leave the option out to use the outpoint in this host's record.",
+        ) from None
+    return outpoint
+
+
 async def with_checked_covenant_outpoint(record: Any, given: str, *, rxd_leg: Any, covenant_spk: bytes) -> Any:
     """*record* with ``--covenant-outpoint`` *given*, after reading that output from the chain.
 
@@ -1481,23 +1510,30 @@ async def with_checked_covenant_outpoint(record: Any, given: str, *, rxd_leg: An
     """
     if not given:
         return record
-    if not _COVENANT_OUTPOINT_RE.fullmatch(given) or int(given.partition(":")[2]) > 0xFFFFFFFF:
-        raise SystemExit(
-            f"--covenant-outpoint {given!r} is not TXID:VOUT (64 hex characters, ':', an output index). "
-            "Nothing was sent or recorded."
-        )
-    txid, _, vout = given.partition(":")
-    outpoint = f"{txid.lower()}:{int(vout)}"
-    try:
-        await rxd_leg.chain_io.find_covenant_utxo(
-            bytes(covenant_spk), expected_value=int(record.terms.radiant_amount), pin_outpoint=outpoint
-        )
-    except (NetworkError, ValidationError) as exc:
-        raise SystemExit(
-            f"--covenant-outpoint {outpoint} was not accepted: {exc}. Nothing was sent or recorded. Leave the "
-            "option out to use the outpoint in this host's record."
-        ) from None
+    outpoint = await _checked_covenant_outpoint(
+        given, rxd_leg=rxd_leg, covenant_spk=covenant_spk, expected_photons=record.terms.radiant_amount
+    )
     return dataclasses.replace(record, radiant_covenant_outpoint=outpoint)
+
+
+async def recovery_covenant_outpoint(
+    sink: Any, given: str, *, rxd_leg: Any, covenant_spk: bytes, expected_photons: int
+) -> str | None:
+    """The covenant outpoint a taker's recovery phase reads: ``--covenant-outpoint`` *given* (checked
+    on the chain; :class:`CovenantOutpointRefused` if refused), else the one in this host's record, else ``None``."""
+    if given:
+        return await _checked_covenant_outpoint(
+            given, rxd_leg=rxd_leg, covenant_spk=covenant_spk, expected_photons=expected_photons
+        )
+    persisted = sink.load_record()
+    return None if persisted is None else persisted.radiant_covenant_outpoint
+
+
+def unlisted_covenant_note(outpoint: str) -> str:
+    """What to add to a "funded at" line when the leg read *outpoint* after a failed listing."""
+    if not isinstance(outpoint, UnlistedOutpoint):
+        return ""
+    return " [the listing failed, so this was read from its transaction and is NOT shown to be unspent]"
 
 
 async def resolve_asset_locked_at_height(
@@ -1559,21 +1595,22 @@ async def wait_for_covenant_via_leg(
 ) -> Any:
     """Same contract as :func:`wait_for_covenant_funding`, driven through the RadiantCovenantLeg.
 
-    The two-host scripts hold a leg rather than a raw client, and `find_covenant_utxo` is the
-    PRODUCTION lookup the coordinator itself uses — including its fail-closed value match, so a
-    mis-funded covenant is rejected here instead of surfacing later as a confusing gate refusal.
+    The two-host scripts hold a leg rather than a raw client, and ``leg.chain_io.find_covenant_utxo``
+    is the lookup the leg itself uses — including its fail-closed value match, so a mis-funded
+    covenant is rejected here instead of surfacing later as a confusing gate refusal. A
+    ``NetworkError`` or ``ValidationError`` is retried; any other exception is raised.
     """
     print(f"\n  Fund the RXD covenant SPK as the maker ({expected_photons} photons):")
     print(f"    {bytes(covenant_spk).hex()}")
     print("  waiting for it to appear on chain (this run does NOT proceed until it does)...")
     while True:
         try:
-            outpoint, value, _height = await leg.find_covenant_utxo(
+            outpoint, value, _height = await leg.chain_io.find_covenant_utxo(
                 bytes(covenant_spk), expected_value=int(expected_photons)
             )
             print(f"  covenant funded: {outpoint} ({value} photons)")
             return outpoint, value
-        except Exception as exc:  # not funded yet, or funded with the wrong amount
+        except (NetworkError, ValidationError) as exc:  # not funded yet, or funded with the wrong amount
             print(f"  not yet: {str(exc)[:110]}")
         await asyncio.sleep(poll_s)
 
