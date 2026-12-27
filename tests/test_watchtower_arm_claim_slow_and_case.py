@@ -231,7 +231,7 @@ def test_a_budget_set_to_the_advice_is_not_cut_short_by_a_slow_server(
     tmp_path, monkeypatch, caplog, swaps, ended
 ) -> None:
     """The first server takes just under the per-call limit over every call and nothing lists the
-    covenant. The budget is exactly 160 s per swap plus 30 s per ended record."""
+    covenant. The budget is exactly the advised one: 68 s per swap plus 16 s per ended record."""
     p = _Partial(tmp_path, monkeypatch)
     make = w.ElectrumXClient
     names = ("assert_chain", "get_tip_height", "get_transaction_verbose", "get_utxos", "get_transaction", "broadcast")
@@ -263,14 +263,14 @@ def test_a_budget_set_to_the_advice_is_not_cut_short_by_a_slow_server(
         _legacy(p.world, f"old-{n}")
     for op in p.ops:
         op.lies.add("refuse")
-    budget = 160 * swaps + 30 * ended
+    budget = 68 * swaps + 16 * ended
     seconds = _ticks(monkeypatch, 4)
     argv = p.world.argv("--tick-timeout-s", str(budget), "--claim-fee-cap-photons", "100000000",
                         drop=("--once", "--claim-fee-cap-photons"))  # fmt: skip
     assert _warp(w._amain(argv)) == 0
     assert len(seconds) == 4, (seconds, budget)
     # Not vacuous: the slow server is what fills the tick.
-    assert max(seconds) > 0.9 * (150 * swaps + 30 * ended), (seconds, budget)
+    assert 0.7 * budget < max(seconds) <= 0.75 * budget + 1, (seconds, budget)
     # The tower asks for the same figure: one second less and it warns with it.
     caplog.clear()
     TickBudgetWarning(p.world.dir, budget - 1).check()

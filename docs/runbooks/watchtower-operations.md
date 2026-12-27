@@ -272,9 +272,10 @@ one that gets used costs one refused claim attempt and its value against the cap
 fewer than two operators list the good outputs while the tower arms (one is down or hides them, or the
 wallet's listing is too long to read), spent outputs can come first. A settled swap whose record is
 still open can also use two fee inputs in this run (see below). So **let the cap cover every named output
-that may already be spent, plus one good one, plus two for each settled swap whose record is still
-open.** For example, with one such swap whose covenant one server still lists, two named inputs both go
-to it and the next swap is not claimed; with three the next swap is claimed.
+that may already be spent, plus one good one for each live swap, plus two for each settled swap whose
+record is still open.** For example, with one settled swap whose covenant one server still lists, two
+named inputs both go to it: with three, one more swap is claimed, and two more live swaps need
+four.
 
 After a claim is mined the record still reads as open, so the tower keeps paging that the covenant is
 spent. An ACK holds that page for at most the safety window (`--safety-window-blocks` times
@@ -325,23 +326,37 @@ mined or still in a mempool. If it is not and the covenant is still unspent, **r
 it forgets the mark and sends a claim again.
 
 **Tick budget.** An armed tower gives each ElectrumX call (connecting included) and each Esplora
-request 10 s. Swaps are read one after another, and a tick over the budget is cancelled: no heartbeat,
-and swaps not yet reached get no claim and no page. Measured with fakes, the slowest case of the first
-ElectrumX server hanging or taking just under 10 s over each call, or the first Esplora hanging:
+request 10 s. Each source (each ElectrumX operator, each Esplora, your node over ssh) also has an
+**allowance** per tick: calls to it may be waiting for at most 0.75 of the tick budget in all (120 s
+of 160 s), overlapping calls counted once. Past that its calls fail until the next tick starts, and
+the log says so once, naming the source. Ethereum RPC calls have no allowance. Swaps are read one
+after another, and a tick over the budget is cancelled: no heartbeat, and swaps not yet reached get
+no claim and no page.
 
-| Active swaps | All due, listed | All due, no server lists it | Only the last due, listed | Only the last due, no server lists it |
+So **one source that is slow or hanging adds at most 0.75 of the budget to a tick, however many
+swaps there are, and the tick fits when the other quarter holds what it takes with no source
+failing.** Measured with fakes at 160 s, with one source hanging, taking 9.99 s a request, or also
+naming a second BTC claim:
+
+| Active swaps (all due) | Ended records read | Others answer at once | No source failing, others 0.5 s a request | One bad, others 0.5 s a request |
 |---|---|---|---|---|
-| 1 | 100 s | 150 s | 100 s | 150 s |
-| 2 | 200 s | 300 s | 130 s | 180 s |
-| 3 | 300 s | 450 s | 160 s | 210 s |
+| 1 | 0 | 120 s | 17 s | 137 s |
+| 1 | 5 | 120 s | 37 s | 154 s |
+| 2 | 0 | 120 s | 33 s | 153 s |
+| 2 | 5 | 120 s | 53 s | cut short |
+| 3 | 0 | 120 s | 50 s | cut short |
+| 3 | 5 | 120 s | 70 s | cut short |
 
-A tick also reads ended records that still wait for their one-time check (swaps an older pyrxd
-ended), at most 5 a tick; each added 30 s with the first ElectrumX server slow (one active swap and 5
-of them, no listing: 300 s). **Set `--tick-timeout-s` to at least 160 s for each active swap plus 30 s
-for each such record, counting at most 5.** The armed default is 4 x `--poll-interval-s` or 160 s,
-whichever is greater, which covers one swap with no such record by that rule. The tower counts both,
-at start and at each tick, and warns when the budget is below that figure. Two servers slow at once,
-or arming inside a tick, can exceed it.
+The figures with no server listing the covenant are given; with it listed they are lower. An ended
+record is one an older pyrxd ended that still waits for its one-time check, at most 5 a tick.
+
+**Set `--tick-timeout-s` to at least 68 s for each active swap plus 16 s for each such record,
+counting at most 5.** The armed default is 4 x `--poll-interval-s` or 160 s, whichever is greater:
+two swaps by that rule. The tower counts both, at start and at each tick, and warns when the budget
+is below that figure. The rule assumes 0.5 s a request from the sources that are not failing; that
+time has not been measured on real servers. With slower sources, or two bad at once, a tick can be
+cut short at that budget. With every ElectrumX server taking 7 s a call and one swap due, the
+default budget still claims.
 
 **Heartbeat age.** A tick's heartbeat comes when it ends, so two beats can be a tick budget plus a
 poll interval apart: 190 s at the armed defaults, over the 180 s used in the commands below. For an

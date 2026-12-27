@@ -255,6 +255,8 @@ _EXEMPT = {
     ("btc_wallet/htlc_leg.py", "BitcoinTaprootLeg.claim"): "BTC broadcaster",
     ("btc_wallet/htlc_leg.py", "BitcoinTaprootLeg.broadcast_refund"): "BTC broadcaster",
     ("gravity/watch/executor.py", "RefundExecutor.execute"): "BtcBroadcaster (isinstance-checked in __init__)",
+    # Passes on the reply of the BtcBroadcaster it wraps, for the armed tower's per-source limit.
+    ("gravity/watch/source_allowance.py", "BoundedBroadcaster.broadcast"): "BTC broadcaster",
     # An injected, duck-typed Radiant client. When it is a pyrxd ElectrumX client the funnel
     # checks it; any other client is not checked here.
     ("gravity/maker.py", "GravityMakerSession.create_offer"): "injected Radiant client",

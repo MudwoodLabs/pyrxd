@@ -1890,6 +1890,11 @@ class MultiSourceBtcFundingReader:
             cls.DEFAULT_MAINNET_ENDPOINTS, quorum=quorum, dust_cap_sats=dust_cap_sats, timeout_s=timeout_s
         )
 
+    def wrapped(self, wrap: Callable[[Any], Any]) -> MultiSourceBtcFundingReader:
+        """The same quorum and dust cap over ``wrap(reader)`` of each source's reader."""
+        readers = [wrap(r) for r in self._readers]
+        return type(self)(readers, quorum=self._quorum, dust_cap_sats=self._dust_cap_sats)
+
     def panel(self) -> tuple[tuple[Any, ...], int]:
         """``(readers, quorum)``: the per-source readers and how many must agree, for a read that
         asks each source itself (the BTC disposition reader, #850 PR 9a). One reader per source,

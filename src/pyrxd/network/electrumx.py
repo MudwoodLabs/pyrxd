@@ -161,6 +161,13 @@ def _connection_class() -> type:
     return _Connection
 
 
+def _abort(ws: Any) -> None:
+    """Drop *ws*'s socket at once: no close handshake, so nothing waits for the server."""
+    transport = getattr(ws, "transport", None)
+    if transport is not None:
+        transport.abort()
+
+
 # ---------------------------------------------------------------------------
 # RPC-error classification
 # ---------------------------------------------------------------------------
@@ -499,7 +506,7 @@ def verified_broadcast_txid(raw_tx: bytes, echoed: object) -> Txid:
     txid so the caller can check whether the transaction relayed anyway.
     """
     local = Txid(hash256(bytes(raw_tx))[::-1].hex())
-    if str(echoed) != str(local):
+    if str(echoed).lower() != str(local):
         raise BroadcastEchoMismatch(str(local), echoed)
     return local
 
@@ -810,7 +817,7 @@ class ElectrumXClient:
         if not isinstance(result, str):
             raise NetworkError("Unexpected response type for broadcast result")
         try:
-            echoed = Txid(result)
+            echoed = Txid(result.lower())  # the same txid, however the server cased it
         except ValidationError as exc:
             raise NetworkError("Server returned invalid txid after broadcast") from exc
         return verified_broadcast_txid(bytes(validated), echoed)
@@ -1196,11 +1203,12 @@ class ElectrumXClient:
         and trying to "guess" the right caller would re-introduce the
         very swap-bug this design eliminates.
         """
+        ws = self._ws
         try:
             while True:
-                if self._ws is None:
+                if ws is None:
                     return
-                raw = await self._ws.recv()
+                raw = await ws.recv()
                 # The websocket library refuses a reply over ``max_size`` before it gets here (see
                 # the ``ConnectionClosed`` handling below). This check, in bytes, covers a socket
                 # that does not enforce that limit.
@@ -1220,13 +1228,16 @@ class ElectrumXClient:
                     # but it does mean we can't dispatch this one. Continue.
                     logger.debug("ElectrumX reader skipped non-JSON message")
                     continue
-                except RecursionError:
+                except (RecursionError, ValueError):
                     # A frame nested past the recursion limit (`[[[[...]]]]`, well inside the
                     # size cap). Nothing honest sends one, and its id cannot be read, so the call
                     # it answers would wait out its whole timeout. It also escaped every handler
                     # here and killed this task, leaving EVERY in-flight call to time out. Treat
                     # it like an oversized frame: fail the calls now and drop the connection.
-                    self._fail_all_pending(NetworkError("ElectrumX response is nested too deeply to parse"))
+                    # An integer over Python's digit limit is a plain ValueError: the same.
+                    self._fail_all_pending(
+                        NetworkError("ElectrumX response is nested too deeply or has a number too long to parse")
+                    )
                     return
 
                 if not isinstance(data, dict):
@@ -1246,7 +1257,7 @@ class ElectrumXClient:
                     logger.debug("ElectrumX reader dropped message without int id")
                     continue
 
-                fut = self._pending.pop(req_id, None)
+                fut = self._pending.get(req_id)  # ``_call`` removes it
                 if fut is None or fut.done():
                     logger.debug("ElectrumX reader dropped orphan response id=%d", req_id)
                     continue
@@ -1271,9 +1282,17 @@ class ElectrumXClient:
                 self._fail_all_pending(NetworkError(_OVERSIZED_RESPONSE))
             else:
                 self._fail_all_pending(TransportError("ElectrumX connection lost"))
+        except Exception as exc:
+            # Anything else: fail the calls now rather than let them time out. The type name only,
+            # since the message of an exception can quote the reply.
+            logger.debug("ElectrumX reader loop failed: %s", type(exc).__name__)
+            self._fail_all_pending(NetworkError("ElectrumX response could not be handled"))
         finally:
-            # Ensure next _call triggers a fresh connect.
-            self._ws = None
+            # Ensure next _call triggers a fresh connect, and do not leave this socket open. When
+            # ``close()`` ends the reader it has already taken the socket, and closes it itself.
+            if ws is not None and self._ws is ws:
+                self._ws = None
+                _abort(ws)
 
     async def _next_id(self) -> int:
         async with self._id_lock:

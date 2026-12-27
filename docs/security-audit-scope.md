@@ -77,7 +77,7 @@ or substantially changed since this brief's previous revision (2026-06-20) — d
 | **HTLC handshake wire format** **(0.14)** | [`htlc-handshake-wire-format.md`](htlc-handshake-wire-format.md), `conformance/htlc-handshake-vectors.json` (51 checks), `gravity/swap_state.py` (`NegotiatedTerms`) | The negotiation that precedes the on-chain legs. Eight recorded interop hazards (HZ-1..HZ-8); **no version negotiation exists** (HZ-2 — see §8), so every safety property rests on the two independently re-derived scriptPubKey comparisons, not on the envelope. |
 | **Offline/cold swap recovery** **(0.14)** | `src/pyrxd/cli/swap_recovery.py`, `cli/swap_recovery_cmds.py` | Builds time-critical claim/refund spends with no coordinator running. Fee-overpay ceiling (`swap_recovery.py:2543 select_fee_utxo` — the covenant permits one output, so the *whole* fee input is the miner fee) and the 0-conf-covenant-parent gate (`swap_recovery.py:2796 _assert_covenant_confirmed`). |
 | **RSWP on-chain orderbook (experimental)** **(0.11)** | `src/pyrxd/swap/` (`rswp/` — `covenant.py`, `orders.py`, `wire.py`, `book.py`, `tracker.py`), `gravity/swap_order.py`, `cli/swap_book_cmds.py` | Post/take/cancel/refund through an on-chain covenant. `cancel` is the **only** hard revocation for a v2 order, so under-fee'd cancels are a fund-safety edge (fixed 0.14.0, CHANGELOG). Internally red-teamed only (two HIGH fund-safety bugs found+fixed pre-release in 0.11.0). |
-| **Watchtower** | `src/pyrxd/gravity/watch/` — `decide.py`, `reconciler.py`, `quorum.py`, `executor.py`, `claim_executor.py`, `adapters.py`, `eth_adapters.py`, `alerts.py`, `heartbeat.py`, **(0.12–0.13)** `run.py`, `deadman.py`, `presign.py`, `sshtr.py`, `escalation.py`, `preflight.py`, `cli_secrets.py` | Alert-only v1 + the dormant, dust-capped (10,000 sats — `executor.py:75`), keyless v2 BTC refund. `executor.py` is the only component that broadcasts. The entrypoints ship as console scripts since 0.12.0 (previously unshipped `scripts/`), which moved their credential/ACK-inbox handling inside the audit surface. `quorum.py` now holds a per-swap `FinalityStallTracker` for ETH and `adapters.py` a ≥2-source `MultiSourceRxdChainSource` (`:245`). |
+| **Watchtower** | `src/pyrxd/gravity/watch/` — `decide.py`, `reconciler.py`, `quorum.py`, `executor.py`, `claim_executor.py`, `adapters.py`, `eth_adapters.py`, `alerts.py`, `heartbeat.py`, **(0.12–0.13)** `run.py`, `deadman.py`, `presign.py`, `sshtr.py`, `escalation.py`, `preflight.py`, `cli_secrets.py` | Alert-only v1 + the dormant, dust-capped (10,000 sats — `executor.py:75`), keyless v2 BTC refund. `executor.py` is the only component that broadcasts. The entrypoints ship as console scripts since 0.12.0 (previously unshipped `scripts/`), which moved their credential/ACK-inbox handling inside the audit surface. `quorum.py` now holds a per-swap `FinalityStallTracker` for ETH and `adapters.py` a ≥2-source `MultiSourceRxdChainSource` (`:248`). |
 | **SPV verification** | `src/pyrxd/spv/` — `chain.py`, `proof.py`, `pow.py`, `merkle.py`, `payment.py`, `witness.py` | One-way Bitcoin-proof verifier that gates covenant release. The nBits-pin-before-PoW defense. NOTE: `require_spv_sole_authority_cleared` is an advisory no-op (§4). |
 | **Key material** | `src/pyrxd/hd/` (`wallet.py`, `bip32.py`, `bip39.py`, **(0.14)** `descriptor.py`), `src/pyrxd/security/` (`secrets.py`, `types.py`, `errors.py`), `src/pyrxd/keys.py`, `src/pyrxd/base58.py` | AES-256-GCM + scrypt wallet; `SecretBytes`; the agent's transient-xprv re-derivation; the persisted-coin-type pin (`hd/wallet.py:762-801`); NFKD seed normalization + the `normalize=False` recovery escape (0.12.0); descriptor export (an xpub is a whole-history disclosure — the module says so); the static-message base58/WIF error path (0.14.0 — this is where a key-echo bug lived, §7). |
 | **Signing agent** | `src/pyrxd/agent/` — `signer.py`, `confirm.py`, `daemon.py`, `hygiene.py` | The unlocked-wallet daemon (A11) on a `0600` socket; per-spend `/dev/tty` confirmation; prevout authenticity. |
@@ -113,7 +113,7 @@ The audit should accept or challenge these explicitly — the code's safety argu
   the new swap gates — the taker-side asset-funding gate reads **one** ElectrumX endpoint
   (threat model S24 residual; there is no RXD analogue of `MultiSourceBtcFundingReader` on the
   leg side). Exception: the **watchtower's** RXD covenant-depth read *is* quorum'd
-  (`MultiSourceRxdChainSource`, `watch/adapters.py:245`, ≥2 sources, fail-closed below quorum).
+  (`MultiSourceRxdChainSource`, `watch/adapters.py:248`, ≥2 sources, fail-closed below quorum).
   Rationale: a *self-consistent* lie is byte-identical from every source, so a 2nd source — which
   only detects *disagreement* — has bounded value; the load-bearing defenses are the on-chain
   covenant pins (nBits, the REF-uniqueness consensus rule), not read-side quorum. Standing up a
@@ -262,7 +262,7 @@ this commit, not against a plan:
    They have since been reordered so the maker's covenant is mined before the taker funds (for
    example `test_xchain_swap_regtest_e2e.py:698-712`); see HZ-1 in
    [`htlc-handshake-wire-format.md`](htlc-handshake-wire-format.md). They remain opt-in
-   (env-gated) and deselected from `task ci` (`pyproject.toml:710`, `-m 'not integration'`).
+   (env-gated) and deselected from `task ci` (`pyproject.toml:719`, `-m 'not integration'`).
 2. **A CONTAINER output with a child ref was mintable, unroutable, and worse — CLOSED after
    0.14.0.** `prepare_container_reveal(child_ref=...)` built a 100-byte script no classifier
    matched. Investigated against a regtest node rather than routed: the output was
@@ -435,7 +435,7 @@ The pre-existing numbering has collisions the auditor will otherwise trip on:
 - **Local CI:** `task ci` (ruff lint + bandit, format check, full pytest, 100% security-pkg +
   85% overall coverage, mypy on `pyrxd.security`, private-link check — `pyproject.toml`
   `[tool.taskipy.tasks]`). The default pytest run deselects `-m integration`
-  (`pyproject.toml:710`).
+  (`pyproject.toml:719`).
 - **Swap consensus on a real node** (opt-in, skips without docker/image):
   `RADIANT_REGTEST=1 pytest tests/test_htlc_regtest_e2e.py -m integration` (Radiant HTLC: claim,
   wrong-preimage, premature/matured CSV refund, the `R1` fake-singleton acceptance);

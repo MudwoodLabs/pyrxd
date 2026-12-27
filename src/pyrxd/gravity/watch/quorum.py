@@ -22,6 +22,7 @@ the daemon shell so the brain stays unit-testable with fakes.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable
@@ -45,6 +46,9 @@ from pyrxd.gravity.watch.unrecorded_fund import (
 )
 from pyrxd.security.errors import NetworkError, ValidationError
 from pyrxd.security.units import ChainHeight, Confirmations, Seconds
+
+#: The most claim spends of one BTC outpoint whose depth one observation reads.
+_MAX_BTC_CLAIM_DEPTH_READS = 8
 
 #: At most this many unverified ETH claims are checked per tick, the most-nominated first. A liar that
 #: pushes the real claim past the cap (with two endpoints every nomination ties) gets a fail-closed
@@ -442,21 +446,21 @@ class ChainObserver(Observer):
         if locator is not None:
             status = await self._btc.claim_status(locator.funding_outpoint.txid, locator.funding_outpoint.vout)
             maker_claimed = status.claimed
-            claim_txid = status.claim_txid
+            claim_txids = [] if status.claim_txid is None else [status.claim_txid]
             if self._btc_burial_blocks is not None:
-                maker_claimed, claim_txid, spend = await self._classify_btc_spend(record, locator, status)
+                maker_claimed, claim_txids, spend = await self._classify_btc_spend(record, locator, status)
             # Not when our refund is buried: a claim seen beside it lost and is never mined, so its depth
             # read only fails (an honest source has no such tx) and turned a D14 page into a "reconcile
             # error" (review of PR 9b, M1). decide() pages the covenant claim from the read instead.
             if (
                 maker_claimed
-                and claim_txid is not None
+                and claim_txids
                 and not (
                     spend.get("btc_disposition") is BtcDispositionKind.REFUNDED and not spend.get("btc_single_source")
                 )
             ):
                 try:
-                    btc_confs = await self._btc.confirmations(claim_txid)
+                    btc_confs = await self._deepest_btc_claim_depth(claim_txids)
                 except NetworkError as exc:
                     if not unrecorded:
                         raise
@@ -477,10 +481,24 @@ class ChainObserver(Observer):
             **spend,
         }
 
+    async def _deepest_btc_claim_depth(self, claim_txids: list[str]) -> Confirmations:
+        """The greatest depth a quorum gives for any of *claim_txids* (at most
+        :data:`_MAX_BTC_CLAIM_DEPTH_READS`). A claim whose read raises is left out; when every read
+        raises, the first error is raised. The maker can sign a second claim of the same outpoint, so
+        one source that names it must not decide which claim's depth is read."""
+        if self._btc is None:
+            raise ValidationError("ChainObserver has no BtcClaimSource for a BTC swap")
+        reads = (self._btc.confirmations(t) for t in claim_txids[:_MAX_BTC_CLAIM_DEPTH_READS])
+        results = await asyncio.gather(*reads, return_exceptions=True)
+        depths = [r for r in results if not isinstance(r, BaseException)]
+        if not depths:
+            raise next(r for r in results if isinstance(r, BaseException))
+        return max(depths)
+
     async def _classify_btc_spend(
         self, record: SwapRecord, locator: BtcHtlcLocator, status: BtcClaimStatus
-    ) -> tuple[bool, str | None, dict[str, Any]]:
-        """``(maker_claimed, claim_txid, Observations fields)`` from the shared disposition read (#850
+    ) -> tuple[bool, list[str], dict[str, Any]]:
+        """``(maker_claimed, claim_txids, Observations fields)`` from the shared disposition read (#850
         PR 9b, design §6).
 
         A spend leaves the claim trigger only on proof: the discovery read (``claim_status``, any
@@ -496,12 +514,14 @@ class ChainObserver(Observer):
         claims = disposition.claims_seen
         refunds = {s.txid for s in disposition.refunds_seen}
         if claims:
-            verified = [c for c in claims if c.verified]
-            claimed, claim_txid = True, (verified or list(claims))[0].txid
+            # Every verified claim; with none verified, every claim seen.
+            verified = [c for c in claims if c.verified] or claims
+            claimed, claim_txids = True, list(dict.fromkeys(c.txid for c in verified))
         elif status.claimed and status.claim_txid not in refunds:
-            claimed, claim_txid = True, status.claim_txid  # a spend the read could not prove is ours
+            # A spend the read could not prove is ours.
+            claimed, claim_txids = True, [] if status.claim_txid is None else [status.claim_txid]
         else:
-            claimed, claim_txid = False, None
+            claimed, claim_txids = False, []
         fields = {
             "btc_spend_classified": True,
             "btc_disposition": disposition.kind,
@@ -512,7 +532,7 @@ class ChainObserver(Observer):
             "btc_single_source": disposition.single_source,
             "btc_refund_outvoted": disposition.refund_outvoted,
         }
-        return claimed, claim_txid, fields
+        return claimed, claim_txids, fields
 
     async def _observe_eth(self, swap_id: str, record: SwapRecord) -> dict[str, Any]:
         """The ETH ``Observations`` fields: the maker's claim and its finalized-checkpoint verdict STATE

@@ -40,6 +40,7 @@ from pyrxd.gravity.swap_state import AbortReason, RecordFromNewerPyrxd, RecordRo
 from pyrxd.gravity.watch.alerts import Page, Severity
 from pyrxd.gravity.watch.decide import LEGACY_TERMINAL_STATES
 from pyrxd.gravity.watch.quorum import BtcClaimStatus
+from pyrxd.gravity.watch.source_allowance import AllowanceExhausted
 from pyrxd.network.source_identity import SourceKey, require_distinct_sources
 from pyrxd.security.errors import NetworkError, ValidationError
 from pyrxd.security.units import ChainHeight, Confirmations
@@ -230,6 +231,8 @@ class ElectrumRxdChainSource:
         txid = outpoint.split(":", 1)[0]
         try:
             verbose = await self._c.get_transaction_verbose(txid)
+        except AllowanceExhausted:
+            raise  # the source failed: it has not said the covenant is absent
         except Exception:
             # tip_height (called first in observe) already surfaced a down node; reaching
             # here with a lookup failure means the covenant tx is not resolvable yet
@@ -334,6 +337,8 @@ class MultiSourceRxdChainSource:
             return (False, None)  # unreachable → no vote on covenant presence/absence
         try:
             depth = await src.covenant_confirmations(outpoint)
+        except AllowanceExhausted:
+            return (False, None)  # it used its time for this tick → no vote either way
         except Exception:
             depth = None
         if depth is not None and (not isinstance(depth, int) or isinstance(depth, bool) or depth < 1):
