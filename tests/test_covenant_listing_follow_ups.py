@@ -522,7 +522,10 @@ async def test_the_library_is_given_the_reply_limit() -> None:
         client = ElectrumXClient([state.url], allow_insecure=True, timeout=20.0)
         try:
             await client.call_extension("test.ping")
-            assert client._ws.protocol.max_message_size == electrumx._MAX_RESPONSE_BYTES
+            protocol = client._ws.protocol
+            # websockets 15 names the attribute ``max_size``.
+            name = "max_message_size" if hasattr(protocol, "max_message_size") else "max_size"
+            assert getattr(protocol, name) == electrumx._MAX_RESPONSE_BYTES
         finally:
             await client.close()
 
