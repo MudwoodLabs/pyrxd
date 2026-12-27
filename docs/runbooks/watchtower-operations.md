@@ -297,8 +297,9 @@ record.
 
 **When the covenant cannot be listed** (no server lists it and at least one listing fails), the
 tower reads the recorded outpoint from its transaction and can still claim, but it cannot tell whether
-the output is already spent. After two claims in a row refused by the node it takes a new fee input
-only near the deadline, at most once per new block, and the page says to check the covenant on chain.
+the output is already spent. Once it has built two claims that the first server has not taken, it
+takes a new fee input only near the deadline (once per new block, or after ten ticks of re-sending)
+and otherwise re-sends the claims it has. The page says to check the covenant on chain.
 
 **Tick budget.** An armed tower gives each ElectrumX and Esplora request 10 s. Swaps are read one
 after another, and a tick over the budget is cancelled: no heartbeat, and swaps not yet reached get

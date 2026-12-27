@@ -25,12 +25,17 @@ from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg
 from pyrxd.gravity.swap_coordinator import MarginPolicy, SwapCoordinator
 from pyrxd.gravity.swap_state import SwapRecord, SwapState
 from pyrxd.gravity.watch import ClaimExecutor, ExecOutcome
-from pyrxd.gravity.watch.claim_executor import SECOND_OPINION_RESEND_TICKS, UNLISTED_REFUSAL_LIMIT
+from pyrxd.gravity.watch.claim_executor import SECOND_OPINION_RESEND_TICKS, UNLISTED_UNTAKEN_LIMIT
 from pyrxd.hash import hash256
 from pyrxd.keys import PrivateKey
 from pyrxd.network.electrumx import ElectrumXClient
 from pyrxd.network.source_identity import source_key
-from pyrxd.security.errors import BroadcastEchoMismatch, NetworkError, PolicyRejection
+from pyrxd.security.errors import (
+    BroadcastEchoMismatch,
+    NetworkError,
+    PolicyRejection,
+    TlsPinMismatchError,
+)
 from pyrxd.transaction.transaction import Transaction
 from tests import test_two_host_recovery_phases as two_host
 from tests.test_covenant_lookup_large_listing import _funding
@@ -313,11 +318,11 @@ async def test_a_spent_unlisted_covenant_takes_at_most_one_fee_input_per_block_n
         for _ in range(4):
             await swap.tick()
     horizon_blocks = 6  # MarginPolicy.estimated(): 12 to 7 blocks left
-    assert UNLISTED_REFUSAL_LIMIT < len(set(swap.sent())) <= UNLISTED_REFUSAL_LIMIT + horizon_blocks
+    assert UNLISTED_UNTAKEN_LIMIT < len(set(swap.sent())) <= UNLISTED_UNTAKEN_LIMIT + horizon_blocks
 
 
-async def _held_then_two_refusals(chain: _Chain, pool: CappedFeeWalletSource) -> tuple[_Swap, bytes]:
-    """A claim held after a wrong echo, its one re-send used, then two rebuilds refused."""
+async def _held_then_a_refusal(chain: _Chain, pool: CappedFeeWalletSource) -> tuple[_Swap, bytes]:
+    """A claim held after a wrong echo, its one re-send used, then a rebuild refused."""
     swap = await _Swap().open(chain, pool, second_opinion_resend_ticks=1)
     chain.unlisted.add(swap.spk_hash)
     chain.mis_echo_next = True
@@ -325,16 +330,15 @@ async def _held_then_two_refusals(chain: _Chain, pool: CappedFeeWalletSource) ->
     chain.mis_echo_next = True
     await swap.tick()
     held = swap.sent()[0]
-    chain.sticky, chain.refuse_next = True, 2
+    chain.sticky, chain.refuse_next = True, 1
     await swap.tick()
-    await swap.tick()
-    assert len(set(swap.sent())) == 3
+    assert len(set(swap.sent())) == 2
     return swap, held
 
 
 async def test_past_the_limit_the_held_claim_is_sent_first_and_alone_when_accepted() -> None:
     chain = _Chain()
-    swap, held = await _held_then_two_refusals(chain, _pool(6))
+    swap, held = await _held_then_a_refusal(chain, _pool(6))
     before = len(swap.sent())
     outcome, text = await swap.tick()
     assert outcome is ExecOutcome.BROADCAST and "accepted" in text
@@ -343,21 +347,21 @@ async def test_past_the_limit_the_held_claim_is_sent_first_and_alone_when_accept
 
 async def test_past_the_limit_the_held_claim_is_kept_until_something_is_accepted() -> None:
     chain = _Chain()
-    swap, held = await _held_then_two_refusals(chain, _pool(6))
+    swap, held = await _held_then_a_refusal(chain, _pool(6))
     chain.refused.add(held)
     before = len(swap.sent())
     outcome, text = await swap.tick()
     assert outcome is ExecOutcome.FAILED
-    assert "the held claim and the last refused claim were re-sent" in text
+    assert "the held claim and the last built claim were re-sent" in text
     assert swap.sent()[before:][0] == held and len(swap.sent()) == before + 2
     chain.refused.discard(held)
     assert (await swap.tick())[0] is ExecOutcome.BROADCAST
     assert swap.sent()[-1] == held
 
 
-async def test_past_the_limit_the_last_refused_claim_is_sent_when_the_held_one_is_refused() -> None:
+async def test_past_the_limit_the_last_built_claim_is_sent_when_the_held_one_is_refused() -> None:
     chain = _Chain()
-    swap, held = await _held_then_two_refusals(chain, _pool(6))
+    swap, held = await _held_then_a_refusal(chain, _pool(6))
     refused = swap.sent()[-1]
     chain.refused = {held}
     assert (await swap.tick())[0] is ExecOutcome.BROADCAST
@@ -366,7 +370,7 @@ async def test_past_the_limit_the_last_refused_claim_is_sent_when_the_held_one_i
 
 async def test_a_pool_that_cannot_fund_a_rebuild_past_the_limit_re_sends_the_held_claim() -> None:
     chain = _Chain()
-    swap, held = await _held_then_two_refusals(chain, _pool(3))
+    swap, held = await _held_then_a_refusal(chain, _pool(2))
     chain.age(await _near_blocks(swap))
     outcome, text = await swap.tick()
     assert outcome is ExecOutcome.FAILED and "earlier claim bytes were re-sent instead" in text
@@ -423,10 +427,10 @@ async def test_a_re_send_only_a_second_operator_takes_keeps_the_refusal_count(ne
     said = [await swap.tick() for _ in range(60)]
     distinct = len(set(swap.sent()))
     if near:  # one block: one more fee input after each full round of re-sends
-        assert UNLISTED_REFUSAL_LIMIT < distinct <= UNLISTED_REFUSAL_LIMIT + 60 // SECOND_OPINION_RESEND_TICKS
+        assert UNLISTED_UNTAKEN_LIMIT < distinct <= UNLISTED_UNTAKEN_LIMIT + 60 // SECOND_OPINION_RESEND_TICKS
     else:
-        assert distinct == UNLISTED_REFUSAL_LIMIT
-    outcome, text = said[UNLISTED_REFUSAL_LIMIT]
+        assert distinct == UNLISTED_UNTAKEN_LIMIT
+    outcome, text = said[UNLISTED_UNTAKEN_LIMIT]
     assert outcome is ExecOutcome.DECLINED
     assert "held only by a second-opinion server" in text and "not shown unspent" in text
 
@@ -437,7 +441,7 @@ async def test_a_first_send_only_a_second_operator_takes_keeps_the_refusal_count
     swap = await _refused_by_the_broadcast_client(chain, second, second_opinion_resend_ticks=1)
     for _ in range(12):
         await swap.tick()
-    assert len(set(swap.sent())) == 3  # refused, held by the second operator, refused
+    assert len(set(swap.sent())) == 2  # refused, then held by the second operator: two untaken
 
 
 async def test_a_held_claim_the_broadcast_client_takes_ends_the_count() -> None:
@@ -446,7 +450,7 @@ async def test_a_held_claim_the_broadcast_client_takes_ends_the_count() -> None:
     await swap.tick()
     await swap.tick()
     chain.refuse_next = 0
-    assert "now taken by the broadcast client" in (await swap.tick())[1]
+    assert "re-sent and accepted" in (await swap.tick())[1]
     chain.refuse_next = 1_000
     await swap.tick()
     await swap.tick()
@@ -469,15 +473,15 @@ async def test_past_the_limit_a_fee_input_is_taken_without_a_new_block_near_the_
     chain, quorum = _Chain(), _Quorum(0)
     swap = await _Swap().open(chain, _pool(6), rxd_depth_corroborator=quorum)
     chain.unlisted.add(swap.spk_hash)
-    chain.sticky, chain.refuse_next = True, UNLISTED_REFUSAL_LIMIT
+    chain.sticky, chain.refuse_next = True, UNLISTED_UNTAKEN_LIMIT
     t_rxd = swap.record.terms.t_rxd.value
-    start = t_rxd - 12  # the first age inside the urgency horizon
+    start = t_rxd - 12  # inside the urgency horizon, which starts at t_rxd - 13
     chain.age(start)
     quorum.confs = start + 1
     if probe == "one-over-report":
         quorum.first = [start + 1, t_rxd - 7]
     outcomes = []
-    for age in range(start, t_rxd - 6):  # every block left in which the claim window reads safe
+    for age in range(start, t_rxd - 6):  # t_rxd - 7 itself already reads squeezed
         if probe == "one-over-report":
             chain.age(age)
         quorum.confs = age + 1
@@ -488,7 +492,7 @@ async def test_past_the_limit_a_fee_input_is_taken_without_a_new_block_near_the_
         if outcomes[-1] is ExecOutcome.BROADCAST:
             break
     assert outcomes[-1] is ExecOutcome.BROADCAST
-    assert len(set(swap.sent())) == UNLISTED_REFUSAL_LIMIT + 1
+    assert len(set(swap.sent())) == UNLISTED_UNTAKEN_LIMIT + 1
 
 
 async def test_past_the_limit_a_claim_whose_send_failed_is_sent_again() -> None:
@@ -506,8 +510,8 @@ async def test_past_the_limit_a_claim_whose_send_failed_is_sent_again() -> None:
         return await send(raw)
 
     chain.broadcast = _broadcast
-    assert (await swap.tick())[0] is ExecOutcome.FAILED  # below the limit: nothing is kept
-    chain.sticky, chain.refuse_next = True, UNLISTED_REFUSAL_LIMIT
+    assert (await swap.tick())[0] is ExecOutcome.FAILED
+    chain.sticky, chain.refuse_next = True, 1
     await swap.tick()
     await swap.tick()
     chain.age(age + 1)
@@ -516,7 +520,212 @@ async def test_past_the_limit_a_claim_whose_send_failed_is_sent_again() -> None:
     good = swap.sent()[-1]
     assert (await swap.tick())[0] is ExecOutcome.BROADCAST
     assert swap.sent()[-1] == good
-    assert len(set(swap.sent())) == 4
+    assert len(set(swap.sent())) == 3
+
+
+# --------------------------------------------------------------------------- what is counted
+
+
+async def _tick_task(swap: _Swap, state: dict) -> tuple[ExecOutcome | None, str, str]:
+    """One tick as its own task, so a fake server can cancel it: outcome, reason kind and text."""
+
+    async def _run() -> tuple[ExecOutcome | None, str, str]:
+        outcome = await swap.executor.execute("s", swap.record, _claim_decision())
+        reason = swap.executor.take_reason("s")
+        return (outcome, reason.kind, reason.text) if reason is not None else (outcome, "", "")
+
+    state["task"] = asyncio.ensure_future(_run())
+    try:
+        return await state["task"]
+    except asyncio.CancelledError:
+        return None, "cancelled", ""
+
+
+class _SecondServer(_Second):
+    """A second operator's server that raises or cancels as *does* says."""
+
+    def __init__(self, does: Any) -> None:
+        self.does = does
+        self.sent: list[bytes] = []
+
+    async def broadcast(self, raw: bytes) -> str:
+        self.sent.append(bytes(raw))
+        await self.does(bytes(raw))
+        return hash256(raw)[::-1].hex()
+
+
+def _arrange(reason: str, swap: _Swap, state: dict) -> None:
+    """Make every claim the broadcast client is sent go untaken in the way *reason* names."""
+    chain, send = swap.chain, swap.chain.broadcast
+
+    async def _raises(error: BaseException, raw: bytes) -> str:
+        chain.broadcasts.append(bytes(raw))
+        raise error
+
+    def _primary(make: Any) -> None:
+        async def _broadcast(raw: bytes) -> str:
+            return await _raises(make(hash256(raw)[::-1].hex()), raw)
+
+        chain.broadcast = _broadcast
+
+    def _second(does: Any) -> None:
+        swap.leg.chain_io = swap.leg.chain_io.with_second_opinion((_SecondServer(does),))
+
+    async def _takes(raw: bytes) -> None:
+        return None
+
+    async def _takes_once(raw: bytes) -> None:
+        if swap.leg.chain_io._second_opinion[0].sent.count(raw) > 1:
+            raise PolicyRejection("node rejected the transaction: Missing inputs")
+
+    async def _pin(raw: bytes) -> None:
+        raise TlsPinMismatchError("TLS pin mismatch for second.example.org")
+
+    async def _cancel(raw: bytes) -> None:
+        state["task"].cancel()
+        await asyncio.sleep(30)
+
+    async def _cancelled(raw: bytes) -> str:
+        chain.broadcasts.append(bytes(raw))
+        state["task"].cancel()
+        await asyncio.sleep(30)
+        return await send(raw)
+
+    if reason == "refused":
+        return
+    if reason == "transport-failure":
+        _primary(lambda _txid: TimeoutError("timed out"))
+    elif reason == "wrong-echo":
+        _primary(lambda txid: BroadcastEchoMismatch(txid, "ff" * 32))
+    elif reason == "pin-error-broadcast-client":
+        _primary(lambda _txid: TlsPinMismatchError("TLS pin mismatch for the broadcast server"))
+    elif reason == "pin-error-second-server":
+        _second(_pin)
+    elif reason == "second-server-only":
+        _second(_takes)
+    elif reason == "second-server-once":
+        _second(_takes_once)
+    elif reason == "cancelled":
+        chain.broadcast = _cancelled
+    elif reason == "wrong-echo-then-cancelled":
+        _primary(lambda txid: BroadcastEchoMismatch(txid, "ff" * 32))
+        _second(_cancel)
+    else:
+        assert reason == "wrong-echo-from-a-custom-chain-io"
+
+        async def _bare(raw: bytes) -> str:
+            return await _raises(BroadcastEchoMismatch(hash256(raw)[::-1].hex(), "ff" * 32), raw)
+
+        swap.leg.chain_io.broadcast = _bare
+
+
+_UNTAKEN = [
+    "refused",
+    "transport-failure",
+    "wrong-echo",
+    "wrong-echo-from-a-custom-chain-io",
+    "pin-error-broadcast-client",
+    "pin-error-second-server",
+    "second-server-only",
+    "second-server-once",
+    "cancelled",
+    "wrong-echo-then-cancelled",
+]
+
+
+@pytest.mark.parametrize("near", [True, False], ids=["near-the-deadline", "far-from-it"])
+@pytest.mark.parametrize("reason", _UNTAKEN)
+async def test_every_untaken_claim_is_counted(reason: str, near: bool) -> None:
+    chain, state = _Chain(), {}
+    swap = (await _Swap().open(chain, _pool(40))).settle_unlisted()
+    chain.age(await _near_blocks(swap) if near else 0)
+    _arrange(reason, swap, state)
+    for _ in range(60):
+        await _tick_task(swap, state)
+    distinct = len(set(swap.sent()))
+    if near:
+        assert UNLISTED_UNTAKEN_LIMIT < distinct <= UNLISTED_UNTAKEN_LIMIT + 60 // SECOND_OPINION_RESEND_TICKS
+    else:
+        assert distinct == UNLISTED_UNTAKEN_LIMIT
+
+
+@pytest.mark.parametrize("server", ["pin-error-broadcast-client", "pin-error-second-server"])
+async def test_a_pin_error_is_reported_on_every_tick_that_meets_it(server: str) -> None:
+    chain, state = _Chain(), {}
+    swap = (await _Swap().open(chain, _pool(8))).settle_unlisted()
+    _arrange(server, swap, state)
+    for _ in range(8):
+        outcome, kind, text = await _tick_task(swap, state)
+        assert (outcome, kind) == (ExecOutcome.FAILED, "broadcast_failed")
+        assert "TLS pin mismatch" in text
+
+
+@pytest.mark.parametrize("bad", ["refused", "below-the-floor"])
+async def test_near_the_deadline_the_good_fee_input_behind_bad_ones_is_reached(bad: str) -> None:
+    chain = _Chain()
+    good = _pool(6)
+    inputs = list(good._CappedFeeWalletSource__pool)
+    if bad == "below-the-floor":
+        inputs[2:5] = [dataclasses.replace(i, value=1_000) for i in inputs[2:5]]
+    pool = CappedFeeWalletSource(inputs, total_cap_photons=10_000_000 * 6)
+    swap = await _Swap().open(chain, pool)
+    chain.unlisted.add(swap.spk_hash)
+    chain.age(await _near_blocks(swap))
+    chain.sticky, chain.refuse_next = True, 2
+    outcomes = []
+    while len(outcomes) < 60 and ExecOutcome.BROADCAST not in outcomes:
+        outcomes.append((await swap.tick())[0])
+    assert outcomes[-1] is ExecOutcome.BROADCAST
+    # two refused, the re-sends, then one tick per fee input: none of those builds a claim, so none
+    # restarts the re-send count
+    after = 1 if bad == "refused" else 4
+    assert len(outcomes) == UNLISTED_UNTAKEN_LIMIT + SECOND_OPINION_RESEND_TICKS + after
+
+
+async def test_a_refilled_pool_near_the_deadline_is_used_on_the_next_tick() -> None:
+    chain = _Chain()
+    swap = await _Swap().open(chain, _pool(2))
+    chain.unlisted.add(swap.spk_hash)
+    chain.age(await _near_blocks(swap))
+    chain.sticky, chain.refuse_next = True, 2
+    for _ in range(UNLISTED_UNTAKEN_LIMIT + SECOND_OPINION_RESEND_TICKS + 3):
+        await swap.tick()
+    swap.leg.fee_source = _pool(1)
+    assert (await swap.tick())[0] is ExecOutcome.BROADCAST
+
+
+async def test_held_bytes_and_the_last_built_ones_keep_reaching_the_broadcast_client() -> None:
+    chain = _Chain()
+    second = _Second(lambda _claim, _sends: True)
+    swap = await _refused_by_the_broadcast_client(chain, second, second_opinion_resend_ticks=1)
+    for _ in range(3):  # held by the second server, re-sent once, then a second claim
+        await swap.tick()
+    held, last = dict.fromkeys(swap.sent())
+    for _ in range(3):
+        before = len(swap.sent())
+        outcome, text = await swap.tick()
+        assert outcome is ExecOutcome.DECLINED and text.count("held only by a second-opinion server") == 2
+        assert swap.sent()[before:] == [held, last]
+
+
+async def test_an_exhausted_pool_re_sends_a_claim_whose_send_failed() -> None:
+    chain, state = _Chain(), {}
+    swap = await _Swap().open(chain, _pool(1))
+    chain.unlisted.add(swap.spk_hash)
+    _arrange("transport-failure", swap, state)
+    await swap.tick()
+    _outcome, text = await swap.tick()
+    assert "earlier claim bytes were re-sent instead" in text
+    assert len(swap.sent()) == 2 and swap.sent()[0] == swap.sent()[1]
+
+
+async def test_a_custom_chain_io_mismatch_at_the_limit_does_not_promise_a_rebuild() -> None:
+    chain, state = _Chain(), {}
+    swap = (await _Swap().open(chain, _pool(3))).settle_unlisted()
+    _arrange("wrong-echo-from-a-custom-chain-io", swap, state)
+    texts = [(await swap.tick())[1] for _ in range(UNLISTED_UNTAKEN_LIMIT)]
+    assert "rebuilding next tick" in texts[0]
+    assert "re-sending the same bytes next tick" in texts[-1]
 
 
 # --------------------------------------------------------------------------- the coordinator

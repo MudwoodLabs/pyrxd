@@ -1943,8 +1943,8 @@ class RadiantCovenantLeg:
         broadcast. The pre-broadcast gate refuses (and pages) if the dispensed fee input
         cannot meet that requirement — there is no post-broadcast remedy on Radiant.
 
-        A ``NetworkError`` (a ``PolicyRejection`` is one) from the broadcast of a claim built while
-        the covenant's listing failed carries the claim's bytes as ``unlisted_claim``.
+        Whatever the broadcast raises, a cancellation included, carries ``unlisted_claim``: the
+        claim's bytes if it was built while the covenant's listing failed, else None.
         """
         if not isinstance(record, SwapRecord):
             raise ValidationError("record must be a SwapRecord")
@@ -1966,9 +1966,9 @@ class RadiantCovenantLeg:
             self._assert_affordable(tx, fee, blocks_to_deadline=blocks_to_deadline, kind="claim")
         try:
             return await self._broadcast(tx)
-        except NetworkError as exc:
-            if isinstance(outpoint, UnlistedOutpoint):
-                exc.unlisted_claim = tx.serialize()  # type: ignore[attr-defined]
+        except BaseException as exc:
+            unlisted = isinstance(outpoint, UnlistedOutpoint)
+            exc.unlisted_claim = tx.serialize() if unlisted else None  # type: ignore[attr-defined]
             raise
 
     async def rebroadcast_claim_if_evicted(self, record: SwapRecord, preimage: bytes) -> str | None:
