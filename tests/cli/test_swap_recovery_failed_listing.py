@@ -351,6 +351,8 @@ def test_status_reads_the_named_covenant_from_its_transaction(scene, failing: st
     ("confirmations", "said"),
     [
         (25, "already valid (from RXD height"),
+        (20, "already valid (from RXD height"),  # t_rxd is 20
+        (19, "can be mined from RXD height"),
         (5, "can be mined from RXD height"),
         (0, "the funding is not confirmed"),
     ],
