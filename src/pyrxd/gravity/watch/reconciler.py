@@ -1,9 +1,10 @@
-"""Watchtower reconciler — the loop body (v1 alert-only, BTC).
+"""Watchtower reconciler — the loop body.
 
 One :meth:`Reconciler.tick` pass: list the in-flight swaps from a read-only store,
 observe each (quorum-agreed chain reads), run the pure :func:`decide`, and route any
-actionable :class:`Decision` to the alerter. v1 **broadcasts nothing** — the alerter
-pages the operator, who runs the named one-shot coordinator step.
+actionable :class:`Decision` to an injected executor, if one is wired, or to the alerter,
+which pages the operator. This module broadcasts nothing itself; an executor may
+(``--refund-spk``, ``--arm-claim``; both off by default).
 
 Design (mirrors the brainstorm/plan):
 * The ports (:class:`RecordStore`, :class:`Observer`, :class:`Alerter`) are injected
@@ -11,8 +12,7 @@ Design (mirrors the brainstorm/plan):
   real transports. The shell — not this module — owns the sleep/poll loop (so the
   brain never sleeps and stays deterministic).
 * **Per-swap-id single-flight:** ``_inflight`` prevents two overlapping ticks from
-  reconciling the same swap concurrently. This is the only concurrency primitive the
-  tower needs in v1 (it holds no coordinator instance and broadcasts nothing).
+  reconciling the same swap concurrently.
 * **Fail-closed + crash-safe:** an observe/decide error never crashes the loop — it
   becomes a ``PAGE_SQUEEZED`` "investigate" page, so a broken swap surfaces loudly
   rather than going silent. Restart re-reads the store (no load-bearing in-memory

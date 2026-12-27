@@ -13,8 +13,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--acknowledge-unaudited-swap-stack`, a dedicated fee wallet (`--claim-fee-wif-file`), the outputs
   of it to pay fees with (`--claim-fee-outpoint TXID:VOUT`, repeatable, 1 to 64; no other output of
   the wallet is used) and a cap (`--claim-fee-cap-photons`), and on mainnet and testnet `--claim-max-photons`, `--measured` with a
-  reorg cost, ElectrumX and Esplora servers of two operators each, and no `ws://` ElectrumX URL
-  except one on the same machine. `pyrxd-claim-context` writes the per-swap context it reads.
+  reorg cost, ElectrumX and Esplora servers of two operators each, and no `ws://` ElectrumX or
+  `http://` Esplora URL except one on the same machine. `pyrxd-claim-context` writes the per-swap context it reads.
   If no listing shows the recorded covenant outpoint and at least one fails, it claims from the
   outpoint's transaction. It refuses a testnet-encoded fee WIF on mainnet. With `--arm-claim` and no
   `--tick-timeout-s`, the tick budget is 4 x the poll interval or 300 s, whichever is greater, and the
