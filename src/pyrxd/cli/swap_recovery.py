@@ -61,7 +61,7 @@ Read-only enforcement
 ---------------------
 * No broadcaster, coordinator, or key-holding leg is imported by name here.
 * The Radiant reads go through the ElectrumX client's ``get_utxos`` / ``get_history`` /
-  ``get_tip_height`` / ``get_transaction`` only.
+  ``get_tip_height`` / ``get_transaction`` / ``get_transaction_verbose`` only.
 * The BTC reads are Esplora **GET**s (``/outspend``, ``/hex``).
 * Ethereum has no read transport other than JSON-RPC over HTTP POST, so the write
   surface is closed the only way it can be: :data:`ETH_READ_ONLY_RPC_METHODS` is a hard
@@ -82,6 +82,7 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
@@ -97,7 +98,11 @@ from pyrxd.eth_wallet.events import function_selector, keccak256
 from pyrxd.eth_wallet.secret import recover_secret
 from pyrxd.fee_sizing import MAX_FEE_OVERPAY_MULTIPLE as MAX_FEE_OVERPAY_MULTIPLE  # re-export
 from pyrxd.fee_sizing import fee_overpay_ceiling, fee_overpay_multiple
-from pyrxd.gravity.covenant_selection import earliest_confirmed_key
+from pyrxd.gravity.covenant_selection import (
+    confirmation_depth,
+    earliest_confirmed_key,
+    read_output_from_transaction,
+)
 from pyrxd.gravity.fee_policy import DEFAULT_RADIANT_DEADLINE_FEE_POLICY, DeadlineFeePolicy
 from pyrxd.gravity.htlc_covenant import (
     HtlcCovenant,
@@ -107,6 +112,7 @@ from pyrxd.gravity.htlc_covenant import (
 )
 from pyrxd.gravity.htlc_spend import FeeInput, build_htlc_claim_tx, build_htlc_refund_tx
 from pyrxd.keys import PrivateKey
+from pyrxd.network.electrumx import UtxoRecord
 from pyrxd.network.redaction import redact_endpoint_secrets as redact_endpoint_secrets  # re-export
 from pyrxd.network.source_identity import canonical_host
 from pyrxd.script.script import Script
@@ -115,7 +121,14 @@ from pyrxd.script.script import Script
 # "this string is a seed phrase" in this SDK, and the gate below must agree with the
 # redactor rather than grow a second, drifting copy of the test. Reached by name for the
 # same reason ``load_recovery_json`` reaches ``cli_secrets._tighten_hint``.
-from pyrxd.security.errors import KeyMaterialError, RxdSdkError, ValidationError, _looks_like_mnemonic
+from pyrxd.security.errors import (
+    KeyMaterialError,
+    NetworkError,
+    RxdSdkError,
+    TlsPinMismatchError,
+    ValidationError,
+    _looks_like_mnemonic,
+)
 from pyrxd.transaction.transaction import Transaction
 from pyrxd.utils import decode_wif
 
@@ -142,6 +155,7 @@ __all__ = [
     "RecoveryExtras",
     "RefundReportedUnconfirmed",
     "SpentWithoutPreimage",
+    "UnlistedFeeUtxo",
     "VerifiedEthTx",
     "WrongEthChain",
     "assert_covenant_matches",
@@ -1944,6 +1958,7 @@ async def locate_covenant_funding(
     *,
     pin_outpoint: str | None = None,
     expected_value: int | None = None,
+    listed: Sequence[Any] | None = None,
 ) -> CovenantFunding:
     """Find THE covenant output for ``spk_hex`` and whether it is still live. Read-only.
 
@@ -1970,10 +1985,12 @@ async def locate_covenant_funding(
     A pin that is neither live nor in the script's history is ``absent`` when nothing else is
     live there, and :class:`CovenantUnidentified` when something is: that output is listed, and
     nothing is claimed about it.
+
+    ``listed``, when given, is the script's UTXO listing, already read by the caller.
     """
     spk = bytes.fromhex(spk_hex)
     sh = electrumx_script_hash(spk_hex)
-    utxos = list(await client.get_utxos(sh))
+    utxos = list(await client.get_utxos(sh) if listed is None else listed)
     tip = int(await client.get_tip_height())
     live = {(str(u.tx_hash), int(u.tx_pos)): u for u in utxos}
 
@@ -2260,6 +2277,9 @@ class CovenantChainState:
     ignored_outputs: int = 0
     #: How the covenant output was chosen: ``pinned`` or ``earliest-confirmed``.
     identified_by: str = "earliest-confirmed"
+    #: False when the listing failed and the output was read from its transaction, which does
+    #: not show that it is unspent.
+    unspent_checked: bool = True
 
     def __post_init__(self) -> None:
         if self.tip_height < 0:
@@ -2336,8 +2356,26 @@ async def read_covenant_chain_state(
     wins — a tip only moves forward) before any conclusion is drawn. Only if the views
     still disagree is ``depth_unresolved`` set, which every consumer treats
     conservatively; see :class:`CovenantChainState`.
+
+    **When the listing fails** (``NetworkError``; a TLS pin mismatch is raised as it is) and
+    ``pin_outpoint`` is given, the pinned transaction is read instead
+    (:func:`~pyrxd.gravity.covenant_selection.read_output_from_transaction`) and the state is
+    returned with ``unspent_checked=False``. A listing that ANSWERS is judged as above.
     """
-    loc = await locate_covenant_funding(client, spk_hex, pin_outpoint=pin_outpoint, expected_value=expected_value)
+    try:
+        listed = list(await client.get_utxos(electrumx_script_hash(spk_hex)))
+    except TlsPinMismatchError:
+        raise
+    except NetworkError as exc:
+        if pin_outpoint is None:
+            raise NetworkError(
+                f"the covenant listing failed: {exc}. Name the covenant's funding outpoint with "
+                "--covenant-outpoint TXID:VOUT."
+            ) from exc
+        return await _pinned_chain_state(client, spk_hex, pin_outpoint, expected_value, exc)
+    loc = await locate_covenant_funding(
+        client, spk_hex, pin_outpoint=pin_outpoint, expected_value=expected_value, listed=listed
+    )
     tip = loc.tip_height
     if loc.state == "absent":
         if loc.outpoint is not None:
@@ -2404,6 +2442,47 @@ async def read_covenant_chain_state(
     )
 
 
+async def _pinned_chain_state(
+    client: Any, spk_hex: str, pin_outpoint: str, expected_value: int | None, listing_error: NetworkError
+) -> CovenantChainState:
+    """:func:`read_covenant_chain_state`'s answer from the pinned transaction, after the listing failed."""
+    op = parse_outpoint(pin_outpoint, what="the covenant outpoint")
+    pinned = f"{op.txid}:{op.vout}"
+
+    value, height, tip = await read_output_from_transaction(
+        client,
+        op.txid,
+        op.vout,
+        bytes.fromhex(spk_hex),
+        listing_error=listing_error,
+        what=f"the covenant listing failed and the covenant outpoint {pinned}",
+        depth=partial(confirmation_depth, client),
+    )
+    if expected_value is not None and value != int(expected_value):
+        raise CovenantUnidentified(
+            f"the pinned covenant outpoint {pinned} holds {value} photons, not the covenant amount "
+            f"{expected_value}; the pin or the amount is wrong"
+        )
+    logger.warning(
+        "covenant listing failed (%s); read %s from its transaction instead. This does not show the output is unspent.",
+        listing_error,
+        pinned,
+    )
+    return CovenantChainState(
+        outpoint=pinned,
+        carrier_value=value,
+        funding_height=height or None,
+        tip_height=tip,
+        confirmations=tip - height + 1 if height else 0,
+        identified_by="pinned",
+        unspent_checked=False,
+    )
+
+
+class UnlistedFeeUtxo(UtxoRecord):
+    """A fee output read from its transaction, not from a listing: not shown to be unspent."""
+
+
 def fee_scriptpubkey(wif: str) -> bytes:
     """The plain P2PKH scriptPubKey the fee key controls.
 
@@ -2413,9 +2492,40 @@ def fee_scriptpubkey(wif: str) -> bytes:
     return b"\x76\xa9\x14" + _pkh_from_wif(wif) + b"\x88\xac"
 
 
-async def read_fee_utxos(client: Any, wif: str) -> list[Any]:
-    """Every unspent output at the fee key's own P2PKH script (a plain read)."""
-    return list(await client.get_utxos(electrumx_script_hash(fee_scriptpubkey(wif))))
+async def read_fee_utxos(client: Any, wif: str, *, fee_outpoint: str | None = None) -> list[Any]:
+    """Every unspent output at the fee key's own P2PKH script (a plain read).
+
+    When the listing fails (``NetworkError``; a TLS pin mismatch is raised as it is) and
+    ``fee_outpoint`` is given, that one output is read from its transaction instead: the bytes
+    must hash to its txid and the output must pay the fee key's script. That read does not show
+    it is unspent; the record returned is an :class:`UnlistedFeeUtxo`, with ``height`` 0.
+    """
+    spk = fee_scriptpubkey(wif)
+    try:
+        return list(await client.get_utxos(electrumx_script_hash(spk)))
+    except TlsPinMismatchError:
+        raise
+    except NetworkError as exc:
+        if fee_outpoint is None:
+            raise NetworkError(
+                f"the fee address's listing failed: {exc}. Name the fee output with --fee-utxo TXID:VOUT."
+            ) from exc
+        op = parse_outpoint(fee_outpoint, what="--fee-utxo")
+        value, height, _tip = await read_output_from_transaction(
+            client,
+            op.txid,
+            op.vout,
+            spk,
+            listing_error=exc,
+            what=f"the fee address's listing failed and --fee-utxo {op.txid}:{op.vout}",
+        )
+        logger.warning(
+            "fee listing failed (%s); read %s:%d from its transaction instead. This does not show it is unspent.",
+            exc,
+            op.txid,
+            op.vout,
+        )
+        return [UnlistedFeeUtxo(tx_hash=op.txid, tx_pos=op.vout, value=value, height=height)]
 
 
 # The overpay bound (`MAX_FEE_OVERPAY_MULTIPLE`, `fee_overpay_ceiling`,

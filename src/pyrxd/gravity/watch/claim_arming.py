@@ -115,6 +115,9 @@ class ChainProvenClient:
     async def get_transaction_verbose(self, txid: Any) -> Any:
         return await (await self._ready()).get_transaction_verbose(txid)
 
+    async def get_tip_height(self) -> Any:
+        return await (await self._ready()).get_tip_height()
+
 
 async def build_claim_executor(
     *,

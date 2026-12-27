@@ -828,7 +828,7 @@ class TestConnectFirstRace:
         ws_mock = MagicMock()
         ws_mock.close = AsyncMock(return_value=None)
 
-        async def _connect(url):
+        async def _connect(url, **_kw):
             return ws_mock
 
         client = ElectrumXClient(["wss://live.example.com"], allow_insecure=False)
@@ -859,7 +859,7 @@ class TestConnectFirstRace:
             "wss://live.example.com": _live,
         }
 
-        async def _connect(url):
+        async def _connect(url, **_kw):
             return await connect_map[url](url)
 
         client = ElectrumXClient(
@@ -880,7 +880,7 @@ class TestConnectFirstRace:
         """All failing URLs must raise NetworkError."""
         import websockets
 
-        async def _fail(url):
+        async def _fail(url, **_kw):
             raise websockets.exceptions.WebSocketException("refused")
 
         client = ElectrumXClient(["wss://a.example.com", "wss://b.example.com"])
@@ -900,7 +900,7 @@ class TestConnectFirstRace:
 
         call_order: list[str] = []
 
-        async def _connect(url):
+        async def _connect(url, **_kw):
             # Both resolve instantly — simulates a near-simultaneous race.
             await asyncio.sleep(0)
             if url == "wss://a.example.com":
@@ -924,7 +924,7 @@ class TestConnectFirstRace:
     async def test_timeout_raises_network_error(self):
         """Overall timeout with all-hanging URLs must raise NetworkError promptly."""
 
-        async def _hang(url):
+        async def _hang(url, **_kw):
             await asyncio.Event().wait()
 
         client = ElectrumXClient(["wss://a.example.com", "wss://b.example.com"])
@@ -965,7 +965,7 @@ class TestConnectFirstRace:
         for ws in sockets.values():
             ws.close = AsyncMock(return_value=None)
 
-        async def _connect(url):
+        async def _connect(url, **_kw):
             await asyncio.sleep(0)  # one tick: all three race in parallel
             return sockets[url]
 
@@ -987,7 +987,7 @@ class TestConnectFirstRace:
         """_ensure_connected delegates to _connect_first (not a sequential loop)."""
         ws_mock = _make_ws_mock({"id": 1, "result": 100})
 
-        async def _connect(url):
+        async def _connect(url, **_kw):
             return ws_mock
 
         client = ElectrumXClient(["wss://a.example.com", "wss://b.example.com"])
@@ -1025,7 +1025,7 @@ class _EchoServer:
         self.sockets: list[Any] = []
         self._fail_left = fail_first
 
-    async def connect(self, url: str) -> Any:
+    async def connect(self, url: str, **_kw: Any) -> Any:
         await asyncio.sleep(0)
         if self._fail_left > 0:
             self._fail_left -= 1

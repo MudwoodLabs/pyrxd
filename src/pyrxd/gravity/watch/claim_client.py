@@ -16,6 +16,7 @@ from pyrxd.network._guards import finite_int
 from pyrxd.network.electrumx import UtxoRecord, verified_broadcast_txid
 from pyrxd.network.source_identity import require_distinct_sources
 from pyrxd.security.errors import NetworkError, ValidationError
+from pyrxd.security.types import BlockHeight
 from pyrxd.security.units import ChainHeight
 
 __all__ = ["READ_TIMEOUT_S", "ClaimRxdClient"]
@@ -37,6 +38,7 @@ class ClaimRxdClient:
     * :meth:`get_utxos` returns the union of every operator's list. An empty union with a failed
       client raises instead of returning ``[]``.
     * :meth:`get_transaction_verbose` returns the reply reporting the greatest depth.
+    * :meth:`get_tip_height` returns the highest height any operator reports.
 
     What one bad operator can still do:
 
@@ -46,7 +48,9 @@ class ClaimRxdClient:
       honest operator refuses, which uses up inputs of the capped fee pool;
     * report a lower height for an extra output, which wins the earliest-confirmed choice when no
       covenant outpoint is recorded yet;
-    * fail its reads, so that a covenant the others report spent raises instead of reading as spent.
+    * fail its reads, so that a covenant the others report spent raises here instead of reading as
+      spent. The claim leg then reads the recorded outpoint from its transaction, which does not show
+      it unspent.
     """
 
     def __init__(self, clients: Sequence[Any], *, read_timeout_s: float = READ_TIMEOUT_S) -> None:
@@ -129,11 +133,32 @@ class ClaimRxdClient:
             raise NetworkError(f"no operator gave a readable verbose transaction ({', '.join(failures)})")
         return best
 
-    async def _ask_all(self, method: str, arg: Any) -> tuple[list[Any], list[str]]:
+    async def get_tip_height(self) -> BlockHeight:
+        """The highest tip any operator reports; raises only when none gives a readable one.
+
+        :meth:`~pyrxd.gravity.radiant_leg.RadiantChainIO.find_covenant_utxo` reads it when the
+        covenant's listing fails, as ``height = tip - confirmations + 1``, and refuses a height
+        below 1. The claim executor's finality gate and rebuild gate count depth from the
+        confirmations, not from this height, so no tip makes the claim window look longer. A tip
+        below the confirmations would refuse the read, so an operator behind the others, or one
+        that reports too low, is outvoted by the highest. A failed or unreadable answer is left out.
+        """
+        answers, failures = await self._ask_all("get_tip_height")
+        tips: list[BlockHeight] = []
+        for reply in answers:
+            try:
+                tips.append(BlockHeight(finite_int(reply)))
+            except (ValueError, ValidationError):
+                failures.append("unreadable height")
+        if not tips:
+            raise NetworkError(f"no operator gave a readable tip height ({', '.join(failures)})")
+        return max(tips)
+
+    async def _ask_all(self, method: str, *args: Any) -> tuple[list[Any], list[str]]:
         """``(answers, failure type names)`` from every client at once, each under the timeout."""
 
         async def one(client: Any) -> Any:
-            return await asyncio.wait_for(getattr(client, method)(arg), self._read_timeout_s)
+            return await asyncio.wait_for(getattr(client, method)(*args), self._read_timeout_s)
 
         results = await asyncio.gather(*(one(c) for c in self._clients), return_exceptions=True)
         answers: list[Any] = []

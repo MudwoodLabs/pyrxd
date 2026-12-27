@@ -295,6 +295,11 @@ record.
   given below: a budget that runs out during every send does stop the claim.
 - One lying Esplora of three neither causes nor stops a claim.
 
+**When the covenant cannot be listed** (no server lists it and at least one listing fails), the
+tower reads the recorded outpoint from its transaction and can still claim, but it cannot tell whether
+the output is already spent. After two claims in a row refused by the node it takes a new fee input
+only near the deadline, at most once per new block, and the page says to check the covenant on chain.
+
 **Tick budget.** An armed tower gives each ElectrumX and Esplora request 10 s. Swaps are read one
 after another, and a tick over the budget is cancelled: no heartbeat, and swaps not yet reached get
 no claim and no page. Measured with fakes, one server hanging on every call:
@@ -311,6 +316,7 @@ added 20 s (one active swap and 5 of them: 200 s). **Set `--tick-timeout-s` abov
 active swap plus 20 s for each such record, counting at most 5**; the default,
 4 x `--poll-interval-s` = 120 s, covers one swap with no such record. The tower counts both, at start and
 at each tick, and warns when the budget is below that figure. Two servers hanging at once, or arming inside a tick, can exceed it.
+The figures were measured with the covenant listing answering.
 
 **With `--refund-spk` as well.** The two act on different swaps and different decisions: the refund
 sends your pre-signed BTC refund, the claim sends the Radiant covenant claim. Each keeps its own

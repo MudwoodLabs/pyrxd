@@ -15,6 +15,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the wallet is used) and a cap (`--claim-fee-cap-photons`), and on mainnet and testnet `--claim-max-photons`, `--measured` with a
   reorg cost, ElectrumX and Esplora servers of two operators each, and no `ws://` ElectrumX URL
   except one on the same machine. `pyrxd-claim-context` writes the per-swap context it reads.
+  If no server can list the covenant, it claims from the recorded outpoint's transaction.
   The swap stack has had no external audit, and this path has not been shown to work on mainnet. See
   `docs/runbooks/watchtower-operations.md`, "Arming the autonomous claim".
 - `RadiantChainIO.with_second_opinion`, `make_radiant_claim_leg` and `sidecar_leg_resolver` take
@@ -52,7 +53,38 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   them a claim the broadcast client gave no usable reply about (unreachable or timed out); if one
   takes it, the claim is held and re-sent, not marked seen. It needs a broadcast client run by one
   operator.
-
+- **A covenant with a large UTXO listing is still found.** `ElectrumXClient` accepts replies up to
+  its own 10 MB limit (the websocket library's 1 MiB default applied before), counts that limit in
+  bytes, and refuses a larger reply with "exceeds maximum allowed size". When the listing for a
+  covenant cannot be read and its outpoint is already recorded, `find_covenant_utxo` reads the
+  recorded transaction instead and checks its hash, script and value. That read does not show the
+  output is unspent; a node refuses a second spend. It reads the verbose transaction reply for the
+  confirmation count, so a transaction whose reply is over the limit still cannot be read this way.
+  A closing connection is now dropped after 2 seconds if the server does not close it.
+- **The claim executor limits new fee inputs for a covenant whose listing fails.** After two claims
+  in a row refused by the node for such a covenant, the watchtower takes a new fee input for it only
+  near the deadline (the claim window stops reading SAFE within the fee policy's urgency horizon),
+  and at most once per new block. On every other tick it re-sends the claim it holds, if any, then
+  the last refused one, stopping at the first that is accepted, and keeps both until one is. A
+  listing that answers or an accepted claim ends the run. Only refusals are counted: a broadcast that
+  fails in transport or is answered with another txid does not add to the two. The page says the
+  covenant was not shown unspent and may already be spent. The count is in memory, so a restart
+  starts it again.
+- **A covenant claim sent but not confirmed is re-sent when the covenant cannot be read**, with the
+  same bytes, while the process holds them. This includes sources that disagree and a script history
+  too long to read; a node refuses a second spend. An unread covenant is no longer reported as "no
+  longer reads unspent"; for a recorded refund the error names `swap build-refund
+  --covenant-outpoint`.
+- **The two-host swap scripts read the covenant by its recorded outpoint** in the claim and refund
+  phases, and accept `--covenant-outpoint` where their record lacks it. A given value must be
+  `TXID:VOUT` and is read from the chain before anything is recorded; if it is not found there the
+  phase exits.
+- **`swap build-claim` and `build-refund` work from named outputs when a listing cannot be read.**
+  If the covenant's listing fails and its outpoint is named (`--covenant-outpoint`) or recorded, or
+  the fee address's listing fails and `--fee-utxo` is given, that output is read from its
+  transaction and its hash, script and (for the covenant, where recorded) value are checked. The
+  output says it was not shown to be unspent; `--json` gains `covenant_unspent_checked` and
+  `fee_unspent_checked`, and `ignored_outputs` is `null` when the covenant's listing was not read.
 - **The watchtower pages an unrecorded BTC fund once it is too late to refund (#982).** A fund that
   had not engaged was watched in silence even past t_rxd. The tower now pages `PAGE_SQUEEZED`
   (CRITICAL; situations `unrecorded_fund_too_late`, `unrecorded_fund_too_late_confirmed`,

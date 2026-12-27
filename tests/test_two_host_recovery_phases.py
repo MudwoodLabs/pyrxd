@@ -77,6 +77,9 @@ class _FakeChainIO:
     async def confirmations(self, txid: str) -> int:
         return self.confs
 
+    async def find_covenant_utxo(self, spk, *, expected_value=None, pin_outpoint=None):
+        return pin_outpoint, int(expected_value or 0), 1
+
 
 class _FakeRadiantLeg:
     """A RadiantCovenantLeg stand-in. ``network='bcrt'`` keeps it non-value-bearing, so the
@@ -510,7 +513,7 @@ def _wire_rxd_height(mod, monkeypatch, *, tip: int, locked_at: int):
     async def _height(args):
         return tip
 
-    async def _anchor(rxd_leg, *, covenant_spk, expected_photons, explicit, now_rxd_height):
+    async def _anchor(rxd_leg, *, covenant_spk, expected_photons, explicit, now_rxd_height, pin_outpoint=None):
         return locked_at
 
     monkeypatch.setattr(mod, "_rxd_height", _height)

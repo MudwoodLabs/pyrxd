@@ -55,7 +55,11 @@ from typing import Any, Protocol, runtime_checkable
 from pyrxd.btc_wallet.htlc_leg import require_audit_cleared
 from pyrxd.btc_wallet.taproot import TimeUnit
 from pyrxd.glyph.types import GlyphRef
-from pyrxd.gravity.covenant_selection import earliest_confirmed_key
+from pyrxd.gravity.covenant_selection import (
+    confirmation_depth,
+    earliest_confirmed_key,
+    read_output_from_transaction,
+)
 from pyrxd.gravity.fee_policy import (
     DEFAULT_RADIANT_DEADLINE_FEE_POLICY,
     DeadlineFeePolicy,
@@ -345,6 +349,11 @@ def _checked_second_opinion(client: Any, second_opinion: tuple[Any, ...]) -> tup
         # F1): one host is one operator, whatever its key says. The same funnel every quorum crosses.
         require_one_key_per_host((primary, *keys), what="RadiantChainIO second_opinion with the broadcast client")
     return second_opinion
+
+
+class UnlistedOutpoint(str):
+    """A covenant outpoint read from its transaction because the script's listing failed
+    (:meth:`RadiantChainIO.find_covenant_utxo`): it was not shown to be unspent."""
 
 
 class RadiantChainIO:
@@ -731,24 +740,11 @@ class RadiantChainIO:
         return isinstance(served, (bytes, bytearray)) and bytes(served) == raw
 
     async def confirmations(self, txid: str) -> Confirmations:
-        info = await self._client.get_transaction_verbose(txid)
-        if not isinstance(info, dict):
-            raise NetworkError("get_transaction_verbose did not return a dict")
-        # This is the RXD covenant leg's confirmation gate, and it was a bare
-        # `int(info.get("confirmations", 0) or 0)`: a string "999999" coerced to a depth, and a
-        # JSON `Infinity` raised OverflowError — not a NetworkError, so it escaped every
-        # `except NetworkError` on a value-moving path as a bare traceback. The `or 0` keeps a
-        # present-but-falsy value reading as depth 0, which is the fail-closed direction.
-        raw = info.get("confirmations", 0) or 0
-        try:
-            depth = finite_int(raw)
-        except ValueError as exc:
-            raise NetworkError("node reported an unreadable confirmation depth; fail-closed") from exc
         # A DEPTH, tagged as one. `Confirmations` and `ChainHeight` are both ints and both
         # non-negative, and 0 means "unmined" under both readings — which is exactly why the
         # shim's conflation survived review. They order OPPOSITELY, so the checker now keeps
         # this return value out of every slot that wants a height.
-        return Confirmations(depth) if depth > 0 else Confirmations(0)
+        return Confirmations(await confirmation_depth(self._client, txid))
 
     async def covenant_outpoint_unspent(self, spk: bytes, outpoint: str) -> bool:
         """Whether ``outpoint`` is in the live UTXO set of ``spk``. An answer, not a guess: an empty
@@ -787,6 +783,17 @@ class RadiantChainIO:
         element is a :data:`~pyrxd.security.units.ChainHeight` — the height the covenant was
         MINED at, never a confirmation depth; the two sort in opposite directions and the
         earliest-confirmed rule below inverts under the wrong one.
+
+        WHEN THE LISTING FAILS (``NetworkError``; a TLS pin mismatch is raised as it is) and
+        ``pin_outpoint`` is given, the pinned transaction is read instead: its bytes must hash to
+        the pinned txid, the pinned output must pay ``spk`` and, when ``expected_value`` is given,
+        carry it. That read does NOT show the output is UNSPENT: a spent output is returned too,
+        and the node refuses a transaction that spends it again. The height is derived as
+        ``tip - confirmations + 1`` (0 when unconfirmed), with the tip read first, so a block mined
+        between the two reads makes it lower, never higher. A client without ``get_transaction``
+        and ``get_tip_height``, or a read that fails, raises the listing's error. A listing that
+        ANSWERS without the pin is refused. The outpoint returned from that read is an
+        :class:`UnlistedOutpoint`.
         """
         import hashlib
 
@@ -799,7 +806,14 @@ class RadiantChainIO:
         if callable(register):
             register(bytes(spk))
         script_hash = hashlib.sha256(bytes(spk)).digest()[::-1]
-        utxos = await self._client.get_utxos(script_hash)
+        try:
+            utxos = await self._client.get_utxos(script_hash)
+        except TlsPinMismatchError:
+            raise
+        except NetworkError as exc:
+            if pin_outpoint is None:
+                raise
+            return await self._read_pinned_output(bytes(spk), pin_outpoint, expected_value, exc)
         if not utxos:
             raise NetworkError("no UTXO found for the covenant scriptPubKey (not yet funded / wrong SPK)")
         if expected_value is not None:
@@ -852,6 +866,30 @@ class RadiantChainIO:
             )
         u = utxos[0]
         return f"{u.tx_hash}:{u.tx_pos}", PhotonValue(int(u.value)), ChainHeight(int(u.height))
+
+    async def _read_pinned_output(
+        self, spk: bytes, pin_outpoint: str, expected_value: PhotonValue | None, listing_error: NetworkError
+    ) -> tuple[str, PhotonValue, ChainHeight]:
+        """:meth:`find_covenant_utxo`'s answer from the pinned transaction, after its listing failed."""
+        txid, vout = _split_outpoint(pin_outpoint)
+        value, height, _tip = await read_output_from_transaction(
+            self._client,
+            txid,
+            vout,
+            spk,
+            listing_error=listing_error,
+            what=f"the covenant listing failed and the recorded covenant outpoint {pin_outpoint}",
+            depth=self.confirmations,
+        )
+        if expected_value is not None and value != int(expected_value):
+            raise NetworkError("no covenant UTXO matches the expected carrier value; fail-closed")
+        _LOG.warning(
+            "covenant listing failed (%s); read the recorded outpoint %s from its transaction instead. "
+            "This does not show the output is unspent.",
+            listing_error,
+            pin_outpoint,
+        )
+        return UnlistedOutpoint(pin_outpoint), PhotonValue(value), ChainHeight(height)
 
     async def funding_evidence(
         self, outpoint: str, height: int, *, header_ranges: tuple[tuple[int, int], ...]
@@ -1904,6 +1942,9 @@ class RadiantCovenantLeg:
         number of Radiant blocks in which this claim must be *mined*, not merely
         broadcast. The pre-broadcast gate refuses (and pages) if the dispensed fee input
         cannot meet that requirement — there is no post-broadcast remedy on Radiant.
+
+        A :class:`~pyrxd.security.errors.PolicyRejection` of a claim built while the covenant's
+        listing failed carries the refused bytes as ``unlisted_claim``.
         """
         if not isinstance(record, SwapRecord):
             raise ValidationError("record must be a SwapRecord")
@@ -1923,7 +1964,12 @@ class RadiantCovenantLeg:
                 fee_policy=self.fee_policy,
             )
             self._assert_affordable(tx, fee, blocks_to_deadline=blocks_to_deadline, kind="claim")
-        return await self._broadcast(tx)
+        try:
+            return await self._broadcast(tx)
+        except PolicyRejection as exc:
+            if isinstance(outpoint, UnlistedOutpoint):
+                exc.unlisted_claim = tx.serialize()  # type: ignore[attr-defined]
+            raise
 
     async def rebroadcast_claim_if_evicted(self, record: SwapRecord, preimage: bytes) -> str | None:
         """Re-broadcast the taker's claim if it has fallen out of the mempool. Returns the new txid,

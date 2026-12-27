@@ -1468,6 +1468,38 @@ def _covenant_utxo(utxos: Any, expected_photons: int) -> Any:
     return min(confirmed, key=lambda u: int(getattr(u, "height", 0)))
 
 
+_COVENANT_OUTPOINT_RE = re.compile(r"[0-9a-fA-F]{64}:[0-9]+")
+
+
+async def with_checked_covenant_outpoint(record: Any, given: str, *, rxd_leg: Any, covenant_spk: bytes) -> Any:
+    """*record* with ``--covenant-outpoint`` *given*, after reading that output from the chain.
+
+    With no value, *record* unchanged. A value that is not ``TXID:VOUT``, or an output the leg does
+    not find paying the covenant with the agreed amount, exits. A two-host phase calls this before it
+    builds its coordinator, so nothing is persisted for a refused value. The txid is lower-cased, as
+    records hold it.
+    """
+    if not given:
+        return record
+    if not _COVENANT_OUTPOINT_RE.fullmatch(given) or int(given.partition(":")[2]) > 0xFFFFFFFF:
+        raise SystemExit(
+            f"--covenant-outpoint {given!r} is not TXID:VOUT (64 hex characters, ':', an output index). "
+            "Nothing was sent or recorded."
+        )
+    txid, _, vout = given.partition(":")
+    outpoint = f"{txid.lower()}:{int(vout)}"
+    try:
+        await rxd_leg.chain_io.find_covenant_utxo(
+            bytes(covenant_spk), expected_value=int(record.terms.radiant_amount), pin_outpoint=outpoint
+        )
+    except (NetworkError, ValidationError) as exc:
+        raise SystemExit(
+            f"--covenant-outpoint {outpoint} was not accepted: {exc}. Nothing was sent or recorded. Leave the "
+            "option out to use the outpoint in this host's record."
+        ) from None
+    return dataclasses.replace(record, radiant_covenant_outpoint=outpoint)
+
+
 async def resolve_asset_locked_at_height(
     rxd_leg: Any,
     *,
@@ -1475,6 +1507,7 @@ async def resolve_asset_locked_at_height(
     expected_photons: int,
     explicit: int,
     now_rxd_height: ChainHeight,
+    pin_outpoint: str | None = None,
 ) -> ChainHeight:
     """The two-host taker's reorg-gate anchor: read off the chain unless the operator pinned it.
 
@@ -1490,6 +1523,9 @@ async def resolve_asset_locked_at_height(
     operator who passes nothing now gets. The read re-derives nothing from the maker: the caller
     passes the SPK it derived from its OWN terms, and the value is pinned, so a covenant funded at
     the wrong amount is refused rather than anchored on.
+
+    ``pin_outpoint`` is the covenant outpoint this host recorded or was given; with it the leg reads
+    that output, and still finds it when the script's listing fails.
     """
     if int(explicit) < 0:
         raise SystemExit(
@@ -1503,7 +1539,7 @@ async def resolve_asset_locked_at_height(
         source = "pinned by --asset-locked-at-height"
     else:
         _outpoint, _value, height = await rxd_leg.chain_io.find_covenant_utxo(
-            bytes(covenant_spk), expected_value=int(expected_photons)
+            bytes(covenant_spk), expected_value=int(expected_photons), pin_outpoint=pin_outpoint
         )
         anchor = covenant_fund_height(ChainHeight(int(height)))
         source = "read from the covenant's funding output on chain"

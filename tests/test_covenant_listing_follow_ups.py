@@ -1,0 +1,730 @@
+"""What the claim executor, the coordinator and the two-host runners do when a covenant's listing
+fails. The leg and chain IO are the real ones; the chain behind them is a fake client."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import contextlib
+import dataclasses
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pyrxd.gravity.capped_fee_source import CappedFeeWalletSource
+from pyrxd.gravity.htlc_covenant import build_htlc_covenant_rxd
+from pyrxd.gravity.htlc_spend import FeeInput
+from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg
+from pyrxd.gravity.swap_coordinator import MarginPolicy, SwapCoordinator
+from pyrxd.gravity.swap_state import SwapRecord, SwapState
+from pyrxd.gravity.watch import ClaimExecutor, ExecOutcome
+from pyrxd.gravity.watch.claim_executor import UNLISTED_REFUSAL_LIMIT
+from pyrxd.hash import hash256
+from pyrxd.keys import PrivateKey
+from pyrxd.network.electrumx import ElectrumXClient
+from pyrxd.security.errors import BroadcastEchoMismatch, NetworkError, PolicyRejection
+from pyrxd.transaction.transaction import Transaction
+from tests import test_two_host_recovery_phases as two_host
+from tests.test_covenant_lookup_large_listing import _funding
+from tests.test_radiant_leg import _MAKER_PKH, _TAKER_PKH, _rxd_terms
+from tests.test_watch_claim_executor import _build_real_claim, _claim_decision, _FakeBytesSource, _FakeStatusSource
+
+_VALUE = 1_000
+_TIP = 500
+
+
+class _Chain:
+    """A client over several covenants. Each can have a failing listing and history, or be spent."""
+
+    def __init__(self) -> None:
+        self.raw: dict[str, bytes] = {}
+        self.outpoints: dict[bytes, str] = {}
+        self.unlisted: set[bytes] = set()
+        self.spent: set[str] = set()
+        self.broadcasts: list[bytes] = []
+        self.refuse_next = 0
+        self.mis_echo_next = False
+        self.listing_reads = 0
+        self.fail_reads: set[int] = set()
+        self.tip = _TIP
+        self.confs = 1
+        self.sticky = False  # bytes refused once stay refused
+        self.refused: set[bytes] = set()
+        self.known = False  # every broadcast answers "already known"
+
+    def fund(self, spk: bytes, value: int) -> str:
+        txid, raw = _funding(spk, value)
+        self.raw[txid] = raw
+        self.outpoints[hashlib.sha256(spk).digest()[::-1]] = f"{txid}:0"
+        return f"{txid}:0"
+
+    async def get_utxos(self, script_hash: bytes) -> list[Any]:
+        self.listing_reads += 1
+        script_hash = bytes(script_hash)
+        if script_hash in self.unlisted or self.listing_reads in self.fail_reads:
+            raise NetworkError("ElectrumX response exceeds maximum allowed size")
+        txid, vout = self.outpoints[script_hash].split(":")
+        if f"{txid}:{vout}" in self.spent:
+            return []
+        return [argparse.Namespace(tx_hash=txid, tx_pos=int(vout), value=_VALUE, height=_TIP)]
+
+    async def get_transaction(self, txid: str) -> bytes:
+        return self.raw[str(txid)]
+
+    def age(self, blocks: int) -> None:
+        """Set the chain *blocks* past the covenants' funding block."""
+        self.tip, self.confs = _TIP + blocks, blocks + 1
+
+    async def get_tip_height(self) -> int:
+        return self.tip
+
+    async def get_transaction_verbose(self, txid: str) -> dict:
+        if str(txid) not in self.raw:
+            raise NetworkError("No such mempool or blockchain transaction")
+        return {"txid": str(txid), "confirmations": self.confs}
+
+    async def broadcast(self, raw: bytes) -> str:
+        self.broadcasts.append(bytes(raw))
+        txid = hash256(raw)[::-1].hex()
+        if self.mis_echo_next:
+            self.mis_echo_next = False
+            raise BroadcastEchoMismatch(txid, "ff" * 32)
+        if self.known:
+            raise NetworkError("transaction already in mempool")
+        spent = Transaction.from_hex(raw).inputs[0]
+        if f"{spent.source_txid}:{spent.source_output_index}" in self.spent or self.refuse_next or raw in self.refused:
+            self.refuse_next = max(self.refuse_next - 1, 0)
+            if self.sticky:
+                self.refused.add(bytes(raw))
+            raise PolicyRejection("node rejected the transaction: Missing inputs")
+        return txid
+
+
+class _HistoryChain(_Chain):
+    """A ``_Chain`` that also serves a script's history, so the leg's ``covenant_spend`` asks it."""
+
+    async def get_history(self, script_hash: bytes) -> list[dict]:
+        if bytes(script_hash) in self.unlisted:
+            raise NetworkError("history too large")
+        return [{"tx_hash": self.outpoints[bytes(script_hash)].split(":")[0]}]
+
+
+def _pool(count: int) -> CappedFeeWalletSource:
+    inputs = []
+    for _ in range(count):
+        key = PrivateKey()
+        script = b"\x76\xa9\x14" + key.public_key().hash160() + b"\x88\xac"
+        inputs.append(FeeInput(txid=os.urandom(32).hex(), vout=0, value=10_000_000, scriptpubkey=script, wif=key.wif()))
+    return CappedFeeWalletSource(inputs, total_cap_photons=10_000_000 * count)
+
+
+# --------------------------------------------------------------------------- the claim executor
+
+
+class _Swap:
+    """One swap watched by its own executor over the shared chain and fee pool."""
+
+    async def open(self, chain: _Chain, pool: CappedFeeWalletSource, **executor_kw: Any) -> _Swap:
+        terms, _p, raw, claim_txid, locator, _leg = await _build_real_claim(radiant_amount=_VALUE)
+        cov = build_htlc_covenant_rxd(
+            amount=_VALUE,
+            taker_pkh=_TAKER_PKH,
+            maker_pkh=_MAKER_PKH,
+            hashlock=terms.hashlock,
+            refund_csv=terms.t_rxd.value,
+        )
+        terms = dataclasses.replace(
+            terms, taker_dest_hash=cov.expected_taker_hash, maker_dest_hash=cov.expected_maker_hash
+        )
+        self.chain, self.pool, self.spk_hash = chain, pool, hashlib.sha256(cov.funded_spk).digest()[::-1]
+        self.outpoint = chain.fund(cov.funded_spk, _VALUE)
+        self.leg = RadiantCovenantLeg(
+            network="bcrt",
+            taker_pkh=_TAKER_PKH,
+            maker_pkh=_MAKER_PKH,
+            chain_io=RadiantChainIO(chain),
+            fee_source=pool,
+        )
+
+        async def _resolve(swap_id, record):
+            return self.leg
+
+        self.executor = ClaimExecutor(
+            resolve_leg=_resolve,
+            claim_status_source=_FakeStatusSource(claim_txid=claim_txid),
+            claim_bytes_source=_FakeBytesSource({claim_txid: raw}),
+            policy=MarginPolicy.estimated(),
+            network="bcrt",
+            **executor_kw,
+        )
+        self.record = SwapRecord(
+            state=SwapState.SECRET_REVEALED,
+            terms=terms,
+            counterchain_locator=locator,
+            radiant_covenant_outpoint=self.outpoint,
+        )
+        return self
+
+    def settle_unlisted(self) -> _Swap:
+        self.chain.spent.add(self.outpoint)
+        self.chain.unlisted.add(self.spk_hash)
+        return self
+
+    async def tick(self) -> tuple[ExecOutcome | None, str]:
+        outcome = await self.executor.execute("s", self.record, _claim_decision())
+        reason = self.executor.take_reason("s")
+        return outcome, reason.text if reason is not None else ""
+
+    def sent(self) -> list[bytes]:
+        txid = self.outpoint.split(":")[0]
+        return [r for r in self.chain.broadcasts if Transaction.from_hex(r).inputs[0].source_txid == txid]
+
+
+@pytest.mark.parametrize("healthy_first", [True, False], ids=["healthy-first", "settled-first"])
+async def test_a_settled_unlisted_covenant_leaves_the_pool_for_another_swap(healthy_first: bool) -> None:
+    chain, pool = _Chain(), _pool(3)
+    settled = (await _Swap().open(chain, pool)).settle_unlisted()
+    healthy = await _Swap().open(chain, pool)
+    if healthy_first:
+        assert (await healthy.tick())[0] is ExecOutcome.BROADCAST
+    said = [await settled.tick() for _ in range(5)]
+    if not healthy_first:
+        assert (await healthy.tick())[0] is ExecOutcome.BROADCAST
+    sent = settled.sent()
+    assert len(sent) == 5
+    assert len(set(sent)) == 2 and set(sent[1:]) == {sent[1]}
+    assert all(outcome is ExecOutcome.FAILED for outcome, _ in said)
+    assert all("not shown unspent" in text and "may already be spent" in text for _, text in said)
+
+
+async def test_a_listing_that_answers_clears_the_refusal_count() -> None:
+    chain, pool = _Chain(), _pool(8)
+    swap = await _Swap().open(chain, pool)
+    chain.unlisted.add(swap.spk_hash)
+    chain.refuse_next = 5
+    for _ in range(3):
+        await swap.tick()
+    assert len(set(swap.sent())) == 2
+    chain.unlisted.clear()
+    await swap.tick()  # listed: a new fee input, as for any covenant
+    await swap.tick()
+    assert len(set(swap.sent())) == 4
+    chain.unlisted.add(swap.spk_hash)
+    chain.refuse_next = 5
+    for _ in range(3):
+        await swap.tick()
+    assert len(set(swap.sent())) == 6  # two more, counted from zero
+
+
+async def test_a_listed_covenant_takes_a_new_fee_input_after_every_refusal() -> None:
+    chain, pool = _Chain(), _pool(4)
+    swap = await _Swap().open(chain, pool)
+    chain.refuse_next = 3
+    for _ in range(3):
+        _outcome, text = await swap.tick()
+        assert "not shown unspent" not in text
+    assert (await swap.tick())[0] is ExecOutcome.BROADCAST
+    assert len(set(swap.sent())) == 4
+
+
+async def test_a_second_fee_input_is_tried_after_one_refusal() -> None:
+    chain, pool = _Chain(), _pool(5)
+    swap = await _Swap().open(chain, pool)
+    chain.unlisted.add(swap.spk_hash)
+    chain.refuse_next = 1
+    assert (await swap.tick())[0] is ExecOutcome.FAILED
+    assert (await swap.tick())[0] is ExecOutcome.BROADCAST
+    assert len(set(swap.sent())) == 2
+    chain.refuse_next = 3
+    for _ in range(3):  # a sent claim ends the run of refusals: two more inputs again
+        await swap.tick()
+    assert len(set(swap.sent())) == 4
+
+
+async def test_re_sent_bytes_that_are_accepted_end_the_count() -> None:
+    chain, pool = _Chain(), _pool(5)
+    swap = await _Swap().open(chain, pool)
+    chain.unlisted.add(swap.spk_hash)
+    chain.refuse_next = 2
+    await swap.tick()
+    await swap.tick()
+    assert (await swap.tick())[0] is ExecOutcome.BROADCAST
+    sent = swap.sent()
+    assert len(sent) == 3 and sent[1] == sent[2]
+    await swap.tick()  # the count ended with the accepted re-send: a new fee input again
+    assert len(set(swap.sent())) == 3
+
+
+async def test_a_build_whose_listing_answers_clears_the_count() -> None:
+    """One refusal with both reads failing, then one where only the executor's read fails."""
+    chain, pool = _Chain(), _pool(5)
+    swap = await _Swap().open(chain, pool)
+    chain.refuse_next = 5
+    chain.unlisted.add(swap.spk_hash)
+    await swap.tick()
+    chain.unlisted.clear()
+    chain.fail_reads = {chain.listing_reads + 1}
+    await swap.tick()
+    chain.unlisted.add(swap.spk_hash)
+    for _ in range(3):
+        await swap.tick()
+    assert len(set(swap.sent())) == 4
+
+
+# --------------------------------------------------------------------------- past the refusal limit
+
+
+async def _near_blocks(swap: _Swap) -> int:
+    """A covenant age ten blocks short of the refund, inside the urgency horizon."""
+    return swap.record.terms.t_rxd.value - 10
+
+
+@pytest.mark.parametrize("near", [True, False], ids=["near-the-deadline", "far-from-it"])
+async def test_past_the_limit_a_new_fee_input_is_taken_only_near_the_deadline(near: bool) -> None:
+    chain, pool = _Chain(), _pool(6)
+    swap = await _Swap().open(chain, pool)
+    chain.unlisted.add(swap.spk_hash)
+    age = await _near_blocks(swap) if near else 0
+    chain.age(age)
+    chain.sticky, chain.refuse_next = True, 2
+    for _ in range(3):
+        assert (await swap.tick())[0] is ExecOutcome.FAILED
+    assert len(set(swap.sent())) == 2  # the third tick, in the same block, re-sent
+    chain.age(age + 1)
+    outcome, _text = await swap.tick()
+    assert outcome is (ExecOutcome.BROADCAST if near else ExecOutcome.FAILED)
+    assert len(set(swap.sent())) == (3 if near else 2)
+
+
+async def test_a_spent_unlisted_covenant_takes_at_most_one_fee_input_per_block_near_the_deadline() -> None:
+    chain, pool = _Chain(), _pool(40)
+    swap = (await _Swap().open(chain, pool)).settle_unlisted()
+    t_rxd = swap.record.terms.t_rxd.value
+    for age in range(t_rxd - 16, t_rxd + 1):
+        chain.age(age)
+        for _ in range(4):
+            await swap.tick()
+    horizon_blocks = 6  # MarginPolicy.estimated(): 12 to 7 blocks left
+    assert UNLISTED_REFUSAL_LIMIT < len(set(swap.sent())) <= UNLISTED_REFUSAL_LIMIT + horizon_blocks
+
+
+async def _held_then_two_refusals(chain: _Chain, pool: CappedFeeWalletSource) -> tuple[_Swap, bytes]:
+    """A claim held after a wrong echo, its one re-send used, then two rebuilds refused."""
+    swap = await _Swap().open(chain, pool, second_opinion_resend_ticks=1)
+    chain.unlisted.add(swap.spk_hash)
+    chain.mis_echo_next = True
+    await swap.tick()
+    chain.mis_echo_next = True
+    await swap.tick()
+    held = swap.sent()[0]
+    chain.sticky, chain.refuse_next = True, 2
+    await swap.tick()
+    await swap.tick()
+    assert len(set(swap.sent())) == 3
+    return swap, held
+
+
+async def test_past_the_limit_the_held_claim_is_sent_first_and_alone_when_accepted() -> None:
+    chain = _Chain()
+    swap, held = await _held_then_two_refusals(chain, _pool(6))
+    before = len(swap.sent())
+    outcome, text = await swap.tick()
+    assert outcome is ExecOutcome.BROADCAST and "accepted" in text
+    assert swap.sent()[before:] == [held]
+
+
+async def test_past_the_limit_the_held_claim_is_kept_until_something_is_accepted() -> None:
+    chain = _Chain()
+    swap, held = await _held_then_two_refusals(chain, _pool(6))
+    chain.refused.add(held)
+    before = len(swap.sent())
+    outcome, text = await swap.tick()
+    assert outcome is ExecOutcome.FAILED
+    assert "the held claim and the last refused claim were re-sent" in text
+    assert swap.sent()[before:][0] == held and len(swap.sent()) == before + 2
+    chain.refused.discard(held)
+    assert (await swap.tick())[0] is ExecOutcome.BROADCAST
+    assert swap.sent()[-1] == held
+
+
+async def test_past_the_limit_the_last_refused_claim_is_sent_when_the_held_one_is_refused() -> None:
+    chain = _Chain()
+    swap, held = await _held_then_two_refusals(chain, _pool(6))
+    refused = swap.sent()[-1]
+    chain.refused = {held}
+    assert (await swap.tick())[0] is ExecOutcome.BROADCAST
+    assert swap.sent()[-2:] == [held, refused]
+
+
+async def test_a_pool_that_cannot_fund_a_rebuild_past_the_limit_re_sends_the_held_claim() -> None:
+    chain = _Chain()
+    swap, held = await _held_then_two_refusals(chain, _pool(3))
+    chain.age(await _near_blocks(swap))
+    outcome, text = await swap.tick()
+    assert outcome is ExecOutcome.FAILED and "earlier claim bytes were re-sent instead" in text
+    assert swap.sent()[-1] == held
+
+
+async def test_a_re_send_the_server_already_has_is_said_in_words() -> None:
+    chain = _Chain()
+    swap = await _Swap().open(chain, _pool(5))
+    chain.unlisted.add(swap.spk_hash)
+    chain.refuse_next = 2
+    await swap.tick()
+    await swap.tick()
+    chain.known = True
+    outcome, text = await swap.tick()
+    assert outcome is ExecOutcome.BROADCAST
+    assert "already has it" in text and "None" not in text
+
+
+# --------------------------------------------------------------------------- the coordinator
+
+
+def _coordinator(chain: _Chain, outpoint_of_spk: Any = None) -> tuple[SwapCoordinator, Any, bytes]:
+    terms = _rxd_terms(amount=_VALUE)
+    leg = RadiantCovenantLeg(
+        network="bcrt",
+        taker_pkh=_TAKER_PKH,
+        maker_pkh=_MAKER_PKH,
+        chain_io=RadiantChainIO(chain),
+        fee_source=_pool(3),
+    )
+    cov = leg._build_covenant(terms)
+    outpoint = chain.fund(cov.funded_spk, _VALUE)
+    coord = SwapCoordinator.__new__(SwapCoordinator)
+    coord.radiant_leg = leg
+    coord.record = SwapRecord(
+        state=SwapState.SECRET_REVEALED,
+        terms=terms,
+        radiant_covenant_outpoint=outpoint,
+        radiant_covenant_spk_hex=cov.funded_spk.hex(),
+    )
+    return coord, leg, hashlib.sha256(cov.funded_spk).digest()[::-1]
+
+
+_P = b"\xaa" * 32
+
+
+async def _mis_echoed_claim(chain: _Chain) -> tuple[SwapCoordinator, Any]:
+    coord, leg, spk_hash = _coordinator(chain)
+    chain.mis_echo_next = True
+    with pytest.raises(BroadcastEchoMismatch):
+        await coord._claim_asset_once(_P)
+    chain.unlisted.add(spk_hash)
+    return coord, leg
+
+
+@pytest.mark.parametrize("client", [_HistoryChain, _Chain], ids=["spend-read", "one-chain-io"])
+async def test_an_unreadable_covenant_gets_the_same_claim_bytes_again(client: type[_Chain]) -> None:
+    chain = client()
+    coord, _leg = await _mis_echoed_claim(chain)
+    await coord._claim_asset_once(_P)
+    assert len(chain.broadcasts) == 2 and chain.broadcasts[0] == chain.broadcasts[1]
+    assert coord._mismatched_claim_txid is None
+
+
+@pytest.mark.parametrize("client", [_HistoryChain, _Chain], ids=["spend-read", "one-chain-io"])
+async def test_a_refused_re_send_says_the_covenant_could_not_be_read(client: type[_Chain]) -> None:
+    chain = client()
+    coord, _leg = await _mis_echoed_claim(chain)
+    chain.refuse_next = 1
+    with pytest.raises(NetworkError, match="could not be read") as caught:
+        await coord._claim_asset_once(_P)
+    assert "no longer reads unspent" not in str(caught.value)
+    assert len(chain.broadcasts) == 2 and coord._mismatched_claim_txid is not None
+
+
+async def test_an_unreadable_covenant_with_no_held_bytes_sends_nothing() -> None:
+    chain = _HistoryChain()
+    coord, _leg = await _mis_echoed_claim(chain)
+    coord._mismatched_claim_raw = None
+    with pytest.raises(NetworkError, match="could not be read"):
+        await coord._claim_asset_once(_P)
+    assert len(chain.broadcasts) == 1
+
+
+def _disagreeing(leg: Any, monkeypatch) -> None:
+    from pyrxd.gravity.radiant_leg import CovenantSpend, CovenantSpendKind
+
+    async def _disagree(record, *, burial_blocks):
+        return CovenantSpend(CovenantSpendKind.UNKNOWN, "the sources disagree", sources=("a", "b"), operators=2)
+
+    monkeypatch.setattr(leg, "covenant_spend", _disagree)
+
+
+async def test_sources_that_answer_and_disagree_get_the_same_claim_bytes_again(monkeypatch) -> None:
+    chain = _HistoryChain()
+    coord, leg = await _mis_echoed_claim(chain)
+    _disagreeing(leg, monkeypatch)
+    await coord._claim_asset_once(_P)
+    assert len(chain.broadcasts) == 2 and chain.broadcasts[0] == chain.broadcasts[1]
+    assert coord._mismatched_claim_txid is None
+
+
+async def test_a_refused_re_send_after_a_disagreement_names_it(monkeypatch, caplog) -> None:
+    chain = _HistoryChain()
+    coord, leg = await _mis_echoed_claim(chain)
+    _disagreeing(leg, monkeypatch)
+    chain.refuse_next = 1
+    with pytest.raises(NetworkError, match="the sources disagree") as caught:
+        await coord._claim_asset_once(_P)
+    assert "Nothing was sent" not in str(caught.value) and "Nothing was sent" not in caplog.text
+    assert coord._mismatched_claim_txid is not None
+
+
+class _LongHistoryChain(_HistoryChain):
+    """A script history with more transactions than the leg reads."""
+
+    async def get_history(self, script_hash: bytes) -> list[dict]:
+        own = self.outpoints[bytes(script_hash)].split(":")[0]
+        return [{"tx_hash": own}] + [{"tx_hash": hashlib.sha256(bytes([i])).hexdigest()} for i in range(65)]
+
+
+async def test_a_long_script_history_still_gets_the_same_claim_bytes_again() -> None:
+    chain = _LongHistoryChain()
+    coord, _leg, _spk_hash = _coordinator(chain)
+    chain.mis_echo_next = True
+    with pytest.raises(BroadcastEchoMismatch):
+        await coord._claim_asset_once(_P)
+    await coord._claim_asset_once(_P)
+    assert len(chain.broadcasts) == 2 and chain.broadcasts[0] == chain.broadcasts[1]
+
+
+@pytest.mark.parametrize("client", [_HistoryChain, _Chain], ids=["spend-read", "one-chain-io"])
+async def test_a_recorded_refund_over_an_unreadable_covenant_names_the_way_out(client: type[_Chain]) -> None:
+    chain = client()
+    coord, _leg, spk_hash = _coordinator(chain)
+    coord.record = dataclasses.replace(coord.record, state=SwapState.MAKER_STALLS, asset_refund_txid="ab" * 32)
+    chain.unlisted.add(spk_hash)
+    with pytest.raises(NetworkError, match="could not be read") as caught:
+        await coord._refund_asset_on_stall_once()
+    assert "swap build-refund --covenant-outpoint" in str(caught.value)
+    assert "no longer reads unspent" not in str(caught.value)
+    assert chain.broadcasts == []
+
+
+# --------------------------------------------------------------------------- the client
+
+
+async def test_the_library_is_given_the_reply_limit() -> None:
+    from pyrxd.network import electrumx
+    from tests.test_covenant_lookup_large_listing import _running
+
+    async with _running() as state:
+        client = ElectrumXClient([state.url], allow_insecure=True, timeout=20.0)
+        try:
+            await client.call_extension("test.ping")
+            protocol = client._ws.protocol
+            # websockets 15 names the attribute ``max_size``.
+            name = "max_message_size" if hasattr(protocol, "max_message_size") else "max_size"
+            assert getattr(protocol, name) == electrumx._MAX_RESPONSE_BYTES
+        finally:
+            await client.close()
+
+
+# --------------------------------------------------------------------------- the two-host runners
+
+
+class _Captured(Exception):
+    pass
+
+
+@pytest.mark.parametrize("source", ["record", "option"])
+@pytest.mark.parametrize("phase", [("taker", "claim"), ("maker", "refund")], ids=["claim", "refund"])
+@pytest.mark.parametrize("name", ["eth_swap_two_host", "btc_swap_two_host"])
+async def test_the_runners_pass_the_covenant_outpoint_to_the_anchor_read(
+    name: str, phase: tuple[str, str], source: str, tmp_path: Path, monkeypatch
+) -> None:
+    role, step = phase
+    eth = name == "eth_swap_two_host"
+    args, terms, io_dir, leg, _stop_at = two_host._phase_scenario(name, tmp_path, role=role, phase=step)
+    if step == "refund":
+        claim = io_dir / "maker_claim.json"
+        claim.unlink(missing_ok=True)
+    if source == "record":
+        state = SwapState.BOTH_LOCKED
+        await two_host._seed(args, two_host._seeded_record(terms, io_dir, eth=eth, state=state, maker=role == "maker"))
+        expected = two_host._FAKE_COVENANT_OUTPOINT
+    else:
+        expected = "ee" * 32 + ":1"
+        args.covenant_outpoint = expected
+    mod = two_host._load(name)
+    wire = two_host._wire_eth if eth else two_host._wire_btc
+    wire(mod, monkeypatch, counter_leg=leg)
+    two_host._wire_rxd_height(mod, monkeypatch, tip=1_120, locked_at=1_000)
+    seen: list[str | None] = []
+
+    async def _anchor(rxd_leg, **kw):
+        seen.append(kw.get("pin_outpoint"))
+        raise _Captured
+
+    monkeypatch.setattr(mod, "resolve_asset_locked_at_height", _anchor)
+    with pytest.raises(_Captured):
+        await mod._DISPATCH[(role, step)](two_host._with_fee(argparse.Namespace(**vars(args))))
+    assert seen == [expected]
+
+
+def test_the_runners_parse_the_covenant_outpoint(monkeypatch) -> None:
+    outpoint = "ee" * 32 + ":1"
+    btc = two_host._load("btc_swap_two_host")
+    assert btc._build_parser().parse_args(["--covenant-outpoint", outpoint]).covenant_outpoint == outpoint
+    eth = two_host._load("eth_swap_two_host")
+    monkeypatch.setattr("sys.argv", ["x", "--covenant-outpoint", outpoint])
+    assert eth._args().covenant_outpoint == outpoint
+
+
+async def test_the_anchor_read_pins_the_outpoint_and_survives_a_failed_listing() -> None:
+    shared = two_host._shared()
+    chain = _Chain()
+    coord, leg, spk_hash = _coordinator(chain)
+    chain.unlisted.add(spk_hash)
+    kwargs = {
+        "covenant_spk": bytes.fromhex(coord.record.radiant_covenant_spk_hex),
+        "expected_photons": _VALUE,
+        "explicit": 0,
+        "now_rxd_height": _TIP,
+    }
+    with pytest.raises(NetworkError):
+        await shared.resolve_asset_locked_at_height(leg, **kwargs)
+    pin = coord.record.radiant_covenant_outpoint
+    assert await shared.resolve_asset_locked_at_height(leg, pin_outpoint=pin, **kwargs) == _TIP
+
+
+@pytest.mark.parametrize("anchor", [0, 1_000], ids=["anchor-read", "anchor-given"])
+@pytest.mark.parametrize("phase", [("taker", "claim"), ("maker", "refund")], ids=["claim", "refund"])
+@pytest.mark.parametrize("name", ["eth_swap_two_host", "btc_swap_two_host"])
+async def test_a_covenant_outpoint_is_read_from_the_chain_before_anything_is_persisted(
+    name: str, phase: tuple[str, str], anchor: int, tmp_path: Path, monkeypatch
+) -> None:
+    role, step = phase
+    eth = name == "eth_swap_two_host"
+    args, terms, io_dir, leg, stop_at = two_host._phase_scenario(name, tmp_path, role=role, phase=step)
+    if step == "refund":
+        (io_dir / "maker_claim.json").unlink(missing_ok=True)
+    args.asset_locked_at_height = anchor
+    spk = bytes.fromhex(json.loads((io_dir / "envelope.json").read_text())["covenant_spk_hex"])
+    chain = _Chain()
+    chain.raw, chain.outpoints = {}, {}
+    txid, raw = _funding(spk, terms.radiant_amount)
+    chain.raw[txid] = raw
+
+    async def _listed(script_hash: bytes) -> list[Any]:
+        return [argparse.Namespace(tx_hash=txid, tx_pos=0, value=terms.radiant_amount, height=_TIP)]
+
+    chain.get_utxos = _listed
+    real = RadiantChainIO(chain)
+
+    async def _find(self, *a: Any, **k: Any):
+        return await real.find_covenant_utxo(*a, **k)
+
+    monkeypatch.setattr(two_host._FakeChainIO, "find_covenant_utxo", _find)
+
+    async def _run() -> None:
+        await two_host._run_phase(name, args, monkeypatch, role=role, phase=step, counter_leg=leg, stop_at=stop_at)
+
+    async def _refused(value: str, match: str) -> None:
+        args.covenant_outpoint = value
+        with pytest.raises(SystemExit, match=match):
+            await _run()
+
+    path = two_host._record_path(args)
+    wrong = "ee" * 32 + ":0"
+    garbage = ["nonsense", "ab:0", f"{txid}:-1", f"{txid}:x", f"{txid}:4294967296", f"{txid}:0\n"]
+    for value in garbage:
+        await _refused(value, "--covenant-outpoint .* is not TXID:VOUT")
+    await _refused(wrong, "--covenant-outpoint .* was not accepted")
+    assert not path.exists()
+
+    state = SwapState.BTC_LOCKED if step == "claim" else SwapState.BOTH_LOCKED
+    seeded = two_host._seeded_record(terms, io_dir, eth=eth, state=state, maker=role == "maker")
+    await two_host._seed(args, dataclasses.replace(seeded, radiant_covenant_outpoint=None))
+    before = path.read_bytes()
+    for value in ("nonsense", wrong):
+        await _refused(value, "--covenant-outpoint")
+        assert path.read_bytes() == before
+
+    args.covenant_outpoint = f"{txid.upper()}:0"
+    await _run()
+    assert two_host._read_back(args).radiant_covenant_outpoint == f"{txid}:0"
+
+
+# --------------------------------------------------------------------------- closing a connection
+
+
+@contextlib.asynccontextmanager
+async def _server_that_never_closes(first_reply_bytes: int):
+    """A websocket server that answers ``pong``, and never answers a close. Its first connection
+    answers the first request with a message of *first_reply_bytes* when that is not 0."""
+    connections = 0
+    writers: list[asyncio.StreamWriter] = []
+
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections
+        connections += 1
+        mine = connections
+        writers.append(writer)
+        head = await reader.readuntil(b"\r\n\r\n")
+        key = re.search(rb"(?i)sec-websocket-key:\s*(\S+)", head).group(1)
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        writer.write(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+        )
+        with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
+            while True:
+                first, second = await reader.readexactly(2)
+                size = second & 0x7F
+                if size == 126:
+                    size = int.from_bytes(await reader.readexactly(2), "big")
+                mask = await reader.readexactly(4)
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(await reader.readexactly(size)))
+                if first & 0x0F != 1:  # not text: a close or a ping gets no answer
+                    continue
+                if mine == 1 and first_reply_bytes:
+                    reply = b"a" * first_reply_bytes
+                else:
+                    reply = json.dumps({"id": json.loads(payload)["id"], "result": "pong"}).encode()
+                length = bytes([len(reply)]) if len(reply) < 126 else b"\x7e" + len(reply).to_bytes(2, "big")
+                writer.write(b"\x81" + length + reply)
+
+    server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+    try:
+        yield f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    finally:
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_an_oversized_reply_from_a_server_that_never_closes_fails_quickly(monkeypatch) -> None:
+    from pyrxd.network import electrumx
+
+    monkeypatch.setattr(electrumx, "_MAX_RESPONSE_BYTES", 1_000)
+    async with _server_that_never_closes(2_000) as url:
+        client = ElectrumXClient([url], allow_insecure=True, timeout=30.0)
+        try:
+            started = time.monotonic()
+            with pytest.raises(NetworkError, match="exceeds maximum allowed size"):
+                await client.call_extension("test.ping")
+            assert time.monotonic() - started < 8
+            assert await client.call_extension("test.ping") == "pong"
+        finally:
+            await client.close()
+
+
+async def test_closing_does_not_wait_long_for_a_server_that_never_closes() -> None:
+    async with _server_that_never_closes(0) as url:
+        client = ElectrumXClient([url], allow_insecure=True, timeout=20.0)
+        assert await client.call_extension("test.ping") == "pong"
+        started = time.monotonic()
+        await client.close()
+        assert time.monotonic() - started < 6
