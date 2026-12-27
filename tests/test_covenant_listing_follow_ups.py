@@ -25,10 +25,11 @@ from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg
 from pyrxd.gravity.swap_coordinator import MarginPolicy, SwapCoordinator
 from pyrxd.gravity.swap_state import SwapRecord, SwapState
 from pyrxd.gravity.watch import ClaimExecutor, ExecOutcome
-from pyrxd.gravity.watch.claim_executor import UNLISTED_REFUSAL_LIMIT
+from pyrxd.gravity.watch.claim_executor import SECOND_OPINION_RESEND_TICKS, UNLISTED_REFUSAL_LIMIT
 from pyrxd.hash import hash256
 from pyrxd.keys import PrivateKey
 from pyrxd.network.electrumx import ElectrumXClient
+from pyrxd.network.source_identity import source_key
 from pyrxd.security.errors import BroadcastEchoMismatch, NetworkError, PolicyRejection
 from pyrxd.transaction.transaction import Transaction
 from tests import test_two_host_recovery_phases as two_host
@@ -383,6 +384,139 @@ async def test_a_re_send_the_server_already_has_is_said_in_words() -> None:
     outcome, text = await swap.tick()
     assert outcome is ExecOutcome.BROADCAST
     assert "already has it" in text and "None" not in text
+
+
+class _Second:
+    """A second operator's server. ``takes(claim, sends)`` says whether it takes the *claim*-th
+    distinct claim it is sent (from 1), sent to it *sends* times so far (from 1)."""
+
+    source_key = source_key("wss://second.example.org:50022")
+
+    def __init__(self, takes: Any) -> None:
+        self.takes = takes
+        self.sent: list[bytes] = []
+
+    async def broadcast(self, raw: bytes) -> str:
+        self.sent.append(bytes(raw))
+        claim = list(dict.fromkeys(self.sent)).index(bytes(raw)) + 1
+        if not self.takes(claim, self.sent.count(bytes(raw))):
+            raise PolicyRejection("node rejected the transaction: Missing inputs")
+        return hash256(raw)[::-1].hex()
+
+    async def get_transaction(self, txid: str) -> bytes:
+        raise NetworkError("not found")
+
+
+async def _refused_by_the_broadcast_client(chain: _Chain, second: _Second, **executor_kw: Any) -> _Swap:
+    swap = await _Swap().open(chain, _pool(20), **executor_kw)
+    swap.leg.chain_io = swap.leg.chain_io.with_second_opinion((second,))
+    chain.unlisted.add(swap.spk_hash)
+    chain.refuse_next = 1_000
+    return swap
+
+
+@pytest.mark.parametrize("near", [True, False], ids=["near-the-deadline", "far-from-it"])
+async def test_a_re_send_only_a_second_operator_takes_keeps_the_refusal_count(near: bool) -> None:
+    chain = _Chain()
+    swap = await _refused_by_the_broadcast_client(chain, _Second(lambda _claim, sends: sends > 1))
+    chain.age(await _near_blocks(swap) if near else 0)
+    said = [await swap.tick() for _ in range(60)]
+    distinct = len(set(swap.sent()))
+    if near:  # one block: one more fee input after each full round of re-sends
+        assert UNLISTED_REFUSAL_LIMIT < distinct <= UNLISTED_REFUSAL_LIMIT + 60 // SECOND_OPINION_RESEND_TICKS
+    else:
+        assert distinct == UNLISTED_REFUSAL_LIMIT
+    outcome, text = said[UNLISTED_REFUSAL_LIMIT]
+    assert outcome is ExecOutcome.DECLINED
+    assert "held only by a second-opinion server" in text and "not shown unspent" in text
+
+
+async def test_a_first_send_only_a_second_operator_takes_keeps_the_refusal_count() -> None:
+    chain = _Chain()
+    second = _Second(lambda claim, _sends: claim == 2)
+    swap = await _refused_by_the_broadcast_client(chain, second, second_opinion_resend_ticks=1)
+    for _ in range(12):
+        await swap.tick()
+    assert len(set(swap.sent())) == 3  # refused, held by the second operator, refused
+
+
+async def test_a_held_claim_the_broadcast_client_takes_ends_the_count() -> None:
+    chain = _Chain()
+    swap = await _refused_by_the_broadcast_client(chain, _Second(lambda claim, _sends: claim == 2))
+    await swap.tick()
+    await swap.tick()
+    chain.refuse_next = 0
+    assert "now taken by the broadcast client" in (await swap.tick())[1]
+    chain.refuse_next = 1_000
+    await swap.tick()
+    await swap.tick()
+    assert len(set(swap.sent())) == 4  # counted from zero: two more fee inputs
+
+
+class _Quorum:
+    """A depth quorum: each read takes the next of ``first``, then ``confs``."""
+
+    def __init__(self, confs: int) -> None:
+        self.confs = confs
+        self.first: list[int] = []
+
+    async def covenant_confirmations(self, outpoint: str) -> int:
+        return self.first.pop(0) if self.first else self.confs
+
+
+@pytest.mark.parametrize("probe", ["primary-depth-stands-still", "one-over-report"])
+async def test_past_the_limit_a_fee_input_is_taken_without_a_new_block_near_the_deadline(probe: str) -> None:
+    chain, quorum = _Chain(), _Quorum(0)
+    swap = await _Swap().open(chain, _pool(6), rxd_depth_corroborator=quorum)
+    chain.unlisted.add(swap.spk_hash)
+    chain.sticky, chain.refuse_next = True, UNLISTED_REFUSAL_LIMIT
+    t_rxd = swap.record.terms.t_rxd.value
+    start = t_rxd - 12  # the first age inside the urgency horizon
+    chain.age(start)
+    quorum.confs = start + 1
+    if probe == "one-over-report":
+        quorum.first = [start + 1, t_rxd - 7]
+    outcomes = []
+    for age in range(start, t_rxd - 6):  # every block left in which the claim window reads safe
+        if probe == "one-over-report":
+            chain.age(age)
+        quorum.confs = age + 1
+        for _ in range(SECOND_OPINION_RESEND_TICKS):
+            outcomes.append((await swap.tick())[0])
+            if outcomes[-1] is ExecOutcome.BROADCAST:
+                break
+        if outcomes[-1] is ExecOutcome.BROADCAST:
+            break
+    assert outcomes[-1] is ExecOutcome.BROADCAST
+    assert len(set(swap.sent())) == UNLISTED_REFUSAL_LIMIT + 1
+
+
+async def test_past_the_limit_a_claim_whose_send_failed_is_sent_again() -> None:
+    chain = _Chain()
+    swap = await _Swap().open(chain, _pool(8))
+    chain.unlisted.add(swap.spk_hash)
+    age = await _near_blocks(swap)
+    chain.age(age)
+    send, failing = chain.broadcast, [True]
+
+    async def _broadcast(raw: bytes) -> str:
+        if failing and failing.pop():
+            chain.broadcasts.append(bytes(raw))
+            raise TimeoutError("timed out")
+        return await send(raw)
+
+    chain.broadcast = _broadcast
+    assert (await swap.tick())[0] is ExecOutcome.FAILED  # below the limit: nothing is kept
+    chain.sticky, chain.refuse_next = True, UNLISTED_REFUSAL_LIMIT
+    await swap.tick()
+    await swap.tick()
+    chain.age(age + 1)
+    failing.append(True)
+    assert (await swap.tick())[0] is ExecOutcome.FAILED
+    good = swap.sent()[-1]
+    assert (await swap.tick())[0] is ExecOutcome.BROADCAST
+    assert swap.sent()[-1] == good
+    assert len(set(swap.sent())) == 4
 
 
 # --------------------------------------------------------------------------- the coordinator

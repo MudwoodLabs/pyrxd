@@ -38,13 +38,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   A closing connection is now dropped after 2 seconds if the server does not close it.
 - **The claim executor limits new fee inputs for a covenant whose listing fails.** After two claims
   in a row refused by the node for such a covenant, the watchtower takes a new fee input for it only
-  near the deadline (the claim window stops reading SAFE within the fee policy's urgency horizon),
-  and at most once per new block. On every other tick it re-sends the claim it holds, if any, then
-  the last refused one, stopping at the first that is accepted, and keeps both until one is. A
-  listing that answers or an accepted claim ends the run. Only refusals are counted: a broadcast that
-  fails in transport or is answered with another txid does not add to the two. The page says the
-  covenant was not shown unspent and may already be spent. The count is in memory, so a restart
-  starts it again.
+  near the deadline (the claim window stops reading SAFE within the fee policy's urgency horizon):
+  once per new block, or after `second_opinion_resend_ticks` (default 10) ticks of re-sending since
+  the last build. On every other tick it re-sends the claim it holds, if any, then the last one that
+  was refused or whose send failed, stopping at the first that a server takes. The run ends when a
+  listing answers or the broadcast client accepts (or already has) a claim. A claim only a
+  second-opinion server takes is held and re-sent, and the run continues. Only refusals are counted:
+  a broadcast that fails in transport or is answered with another txid does not add to the two. The
+  page says the covenant was not shown unspent and may already be spent. The count is in memory, so
+  a restart starts it again.
 - **A covenant claim sent but not confirmed is re-sent when the covenant cannot be read**, with the
   same bytes, while the process holds them. This includes sources that disagree and a script history
   too long to read; a node refuses a second spend. An unread covenant is no longer reported as "no
