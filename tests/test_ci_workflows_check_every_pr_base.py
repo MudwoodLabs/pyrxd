@@ -1,6 +1,6 @@
 """A pull request into ANY base branch must get the checks a pull request into main gets.
 
-Branch protection requires nine status checks on `main` (`_REQUIRED_CHECKS` below; the
+Branch protection requires ten status checks on `main` (`_REQUIRED_CHECKS` below; the
 count is checked against it). It requires nothing on any other branch. Until this file
 existed, seven workflows (ci, lint, codeql, docs, osv-scanner, trufflehog, integration) also
 filtered their `pull_request` trigger with `branches: [main]` or `branches: [main, dev]`. So a
@@ -71,6 +71,7 @@ _BASE_FILTER_EXEMPTIONS: dict[str, str] = {}
 #: 2026-10-07, later: `counter-leg artifacts rebuild` added (app_id 15368); nine in all.
 #: 2026-12-23: `proof lines` added (app_id 15368); ten in all.
 #: 2026-12-23, later: `test (3.10)` removed when Python 3.10 support was dropped; nine in all.
+#: After #1080: `commit trailers` added (app_id 15368); ten in all.
 #: The workflow that produces each one is NOT written here; it is derived from the workflows' job
 #: names, so a renamed job fails this file rather than silently leaving a check unguarded.
 _REQUIRED_CHECKS = (
@@ -85,6 +86,7 @@ _REQUIRED_CHECKS = (
     # tests/fixtures/{EthHtlc,Erc20Htlc}.json from contracts/ and fails on any difference (#846)
     "counter-leg artifacts rebuild",
     "proof lines",  # added to branch protection 2026-12-23; proof-lines.yml (#1054)
+    "commit trailers",  # added to branch protection after #1080; funnel.yml, N9
 )
 
 #: A required check whose workflow does not exist on this branch yet, with the file that
@@ -95,9 +97,7 @@ _PENDING_REQUIRED_CHECKS: dict[str, str] = {}
 #: Checks guarded exactly like the required ones (every PR base, no path filter) that branch
 #: protection does NOT require yet. REVIEWED, like `_REQUIRED_CHECKS`. A check that
 #: must run on every PR before it is made required belongs here, then moves up.
-_GUARDED_NOT_YET_REQUIRED: tuple[str, ...] = (
-    "commit trailers",  # funnel.yml, N9; to be made required once this job is on main
-)
+_GUARDED_NOT_YET_REQUIRED: tuple[str, ...] = ()
 
 #: A condition that reads the PR's base branch can reintroduce the filter one level down.
 _BASE_REF_IN_CONDITION = re.compile(r"\bbase_ref\b|pull_request\.base\.ref\b")

@@ -1,4 +1,4 @@
-"""The funnel workflow stays advisory, injection-safe, and wired to scripts that exist."""
+"""The funnel workflow is advisory except for `commit trailers`, injection-safe, and wired to scripts that exist."""
 
 from __future__ import annotations
 
@@ -59,15 +59,15 @@ def test_pull_request_trigger_has_no_filters_and_jobs_are_not_continue_on_error(
     assert doc["jobs"]["fails-on-base"]["timeout-minutes"] == 30
 
 
-def test_funnel_jobs_are_not_required_checks() -> None:
-    """Advisory until the maintainer changes branch protection, `_REQUIRED_CHECKS` and the flip script."""
+def test_commit_trailers_is_the_only_required_funnel_job() -> None:
+    """The rest are advisory until the maintainer changes branch protection, `_REQUIRED_CHECKS` and the flip script."""
     names = {job.get("name", k) for k, job in _doc()["jobs"].items()}
-    assert names and not names & set(load("_common").required_checks(ROOT))
+    assert names & set(load("_common").required_checks(ROOT)) == {"commit trailers"}
     assert "advisory" in Path(_WF).read_text(encoding="utf-8").lower()
 
 
 def test_commit_trailers_is_the_only_check_in_its_job_and_never_skips_a_pr() -> None:
-    """The job is meant to become required alone, so no other funnel check may ride along in it. It judges
+    """The job is required alone, so no other funnel check may ride along in it. It judges
     closed PRs too: a skipped run counts as passing, on a commit an open PR may share."""
     job = _doc()["jobs"]["commit-trailers"]
     assert job["name"] == "commit trailers"

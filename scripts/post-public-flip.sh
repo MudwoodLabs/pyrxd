@@ -83,7 +83,8 @@ gh api -X PUT "repos/${REPO}/branches/${BRANCH}/protection" \
       {"context": "scan-pr / osv-scan", "app_id": 15368},
       {"context": "leak-scan", "app_id": 15368},
       {"context": "counter-leg artifacts rebuild", "app_id": 15368},
-      {"context": "proof lines", "app_id": 15368}
+      {"context": "proof lines", "app_id": 15368},
+      {"context": "commit trailers", "app_id": 15368}
     ]
   },
   "enforce_admins": true,
