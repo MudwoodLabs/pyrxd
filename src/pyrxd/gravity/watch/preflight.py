@@ -45,6 +45,7 @@ def preflight_timing(
       ``tick_timeout_s + poll_interval_s`` apart. At or past ``deadman_max_silence_s`` one slow tick
       false-pages "tower DOWN" with no tick timing out. ``warning``: the default budget is
       ``4 x poll_interval_s``, so a poll interval of 36 s or more trips it at the default 180 s window.
+      An armed claim's default budget is at least 300 s, so it needs a longer window than the default.
     * Every value is a finite number: argparse's ``float`` takes ``nan``, and every comparison above
       is False against it, so a ``nan`` slipped through each check unreported.
 
@@ -97,7 +98,7 @@ def preflight_timing(
                     f"tick-timeout-s ({tick_timeout_s}s) + poll-interval-s ({poll_interval_s}s) = {beat_gap_s}s >= "
                     f"dead-man's-switch max-silence-s ({deadman_max_silence_s}s): a tick that runs long but inside "
                     "its budget beats too late, and the watchdog false-pages the tower DOWN. Lower --tick-timeout-s "
-                    "(it defaults to 4x the poll interval) or widen max-silence.",
+                    "(default: 4x the poll interval; at least 300 s with --arm-claim) or widen max-silence.",
                 )
             )
 

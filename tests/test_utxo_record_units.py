@@ -38,7 +38,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from pyrxd.gravity.radiant_leg import RadiantChainIO
-from pyrxd.network.electrumx import ElectrumXClient
+from pyrxd.gravity.watch.claim_client import ClaimRxdClient
+from pyrxd.network.electrumx import ElectrumXClient, UtxoRecord
+from pyrxd.network.source_identity import source_key
 
 _REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO / "scripts"))
@@ -59,6 +61,8 @@ _REGISTERED_PRODUCERS: frozenset[tuple[str, str]] = frozenset(
         ("scripts/radiant_mainnet_chainio.py", "SshTrRadiantClient.get_utxos"),
         # tested by test_regtest_wallet_reports_the_block_height_not_the_confirmation_count
         ("src/pyrxd/testing/regtest.py", "RegtestWallet.utxos"),
+        # tested by test_claim_client_merge_keeps_the_block_height
+        ("src/pyrxd/gravity/watch/claim_client.py", "ClaimRxdClient.get_utxos"),
     }
 )
 
@@ -301,3 +305,20 @@ async def test_single_honest_funding_resolves_through_the_real_mainnet_shim() ->
     io = RadiantChainIO(client)
     outpoint, value, height = await io.find_covenant_utxo(_SPK, expected_value=100_000)
     assert (outpoint, value, height) == ("ab" * 32 + ":0", 100_000, _FUND_HEIGHT)
+
+
+async def test_claim_client_merge_keeps_the_block_height() -> None:
+    """Two operators list one output, one of them as unconfirmed: the merged record carries the
+    height the other reported."""
+
+    class _Operator:
+        def __init__(self, name: str, height: int) -> None:
+            self.source_key = source_key(f"wss://electrum.{name}.example/")
+            self.record = UtxoRecord(tx_hash="ab" * 32, tx_pos=0, value=100_000, height=height)
+
+        async def get_utxos(self, script_hash: bytes) -> list[UtxoRecord]:
+            return [self.record]
+
+    client = ClaimRxdClient([_Operator("alpha", 0), _Operator("beta", _FUND_HEIGHT)])
+    [record] = await client.get_utxos(_SCRIPT_HASH)
+    assert (record.value, record.height) == (100_000, _FUND_HEIGHT)

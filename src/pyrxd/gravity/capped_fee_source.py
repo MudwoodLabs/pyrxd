@@ -38,9 +38,9 @@ When the pool is empty or the cap is reached, :meth:`next_fee_input` raises
 :class:`FeePoolExhaustedError` (fail-closed): the caller pages / refuses the autonomous action
 rather than dipping into a larger wallet.
 
-**Build-now, arm-never (pre-audit).** This primitive is built and tested so the trust boundary
-exists in code, but wire NO real pool key into a running tower until the external security audit
-clears. Until then it is exercised only with throwaway pools in tests.
+**Before an external audit.** ``pyrxd-watchtower --arm-claim`` builds a pool of this kind from a
+dedicated fee wallet. That flag is off by default and needs the operator to acknowledge that the
+swap stack has had no external audit.
 """
 
 from __future__ import annotations
@@ -202,13 +202,15 @@ class CappedFeeWalletSource:
             if self.__cursor >= len(self.__pool):
                 raise FeePoolExhaustedError(
                     f"capped fee pool exhausted: all {len(self.__pool)} pre-funded input(s) dispensed "
-                    f"({self.__dispensed_photons} photons). Re-fund the capped pool to continue."
+                    f"({self.__dispensed_photons} photons). This source takes no new inputs: build a new one over "
+                    "funded outputs (pyrxd-watchtower: restart it)."
                 )
             nxt = self.__pool[self.__cursor]
             if self.__dispensed_photons + nxt.value > self.__cap:
                 raise FeePoolExhaustedError(
                     f"capped fee cap reached: dispensing {nxt.value} photons would exceed "
-                    f"total_cap_photons={self.__cap} (already dispensed {self.__dispensed_photons}). Fail-closed."
+                    f"total_cap_photons={self.__cap} (already dispensed {self.__dispensed_photons}). Fail-closed. "
+                    "The cap is fixed for this source: a higher one needs a new source (pyrxd-watchtower: restart it)."
                 )
             self.__cursor += 1
             self.__dispensed_photons += nxt.value

@@ -216,7 +216,7 @@ DEPTH_SOURCE_TIMEOUT_S = 20.0
 #: it runs out the round ends as if none had taken the transaction. Without it a hanging client held
 #: the round for its own timeouts (30 s per request for an ``ElectrumXClient``), and the reconciler
 #: cancels a tick that outruns its budget (``tick_timeout_s``; ``pyrxd gravity watch`` defaults it
-#: to max(4 x poll interval, 30 s)) mid-broadcast. A tick that re-sends or builds several claims can
+#: to max(4 x poll interval, 30 s), at least 300 s with the claim armed) mid-broadcast. A tick that re-sends or builds several claims can
 #: spend this once per claim, so a ``tick_timeout_s`` set by hand should leave room for that.
 SECOND_OPINION_TIMEOUT_S = 10.0
 
@@ -295,12 +295,24 @@ class RadiantEchoMismatch(BroadcastEchoMismatch):
         self.raw = bytes(raw)
 
 
+class _Uncorroborated(Exception):
+    """The ``__cause__`` of a cancellation that arrived during the first send
+    (``corroborate_acceptance``) or while a second operator was asked about a transaction the client
+    took, already had or gave no usable reply about. It may have gone out; :attr:`raw` is its bytes."""
+
+    def __init__(self, raw: bytes) -> None:
+        super().__init__("no second operator has taken the transaction yet")
+        self.raw = bytes(raw)
+
+
 class SecondOpinionTxid(str):
-    """A txid :meth:`RadiantChainIO.broadcast` returns when ONLY a second-opinion client took the
-    transaction, after the broadcast client rejected it (#937).
+    """A txid :meth:`RadiantChainIO.broadcast` returns when only ONE client's word says the
+    transaction is held: the broadcast client rejected it and a second-opinion client took it (#937),
+    or, with ``corroborate_acceptance``, the broadcast client took it and no second-opinion client did,
+    or the broadcast client gave no usable reply and a second-opinion client took it.
 
     It is a ``str`` like any other txid, so callers need not change. The difference matters to a
-    caller that stops retrying on success: the one client that answered may be lying (a reply equal
+    caller that stops retrying on success: the one client that took it may be lying (a reply equal
     to the txid, and an "already have" with the bytes served back, cost a liar nothing, since it was
     just handed the bytes), so its answer alone must not end the retries. :class:`ClaimExecutor
     <pyrxd.gravity.watch.claim_executor.ClaimExecutor>` does not mark the claim seen on one; it
@@ -311,6 +323,8 @@ class SecondOpinionTxid(str):
     #: Set by :meth:`RadiantCovenantLeg.claim_asset` only, as on the exceptions it raises: the claim's
     #: bytes if it was built while the covenant's listing failed, else None.
     unlisted_claim: bytes | None
+    #: With it: the :class:`UnlistedOutpoint` note of that build.
+    unlisted_note: str
 
     def __new__(cls, txid: str, raw: bytes) -> SecondOpinionTxid:
         self = super().__new__(cls, txid)
@@ -343,8 +357,40 @@ def _checked_second_opinion(client: Any, second_opinion: tuple[Any, ...]) -> tup
 
 
 class UnlistedOutpoint(str):
-    """A covenant outpoint read from its transaction because the script's listing failed
-    (:meth:`RadiantChainIO.find_covenant_utxo`): it was not shown to be unspent."""
+    """A covenant outpoint that was not shown to be unspent
+    (:meth:`RadiantChainIO.find_covenant_utxo`): its listing failed, or too few operators list it.
+
+    ``listed`` is how many operators list it, ``without`` how many answered without it and
+    ``failed`` how many could not list, each 0 when the client does not say."""
+
+    listed: int
+    without: int
+    failed: int
+
+    def __new__(cls, outpoint: str, *, listed: int = 0, without: int = 0, failed: int = 0) -> UnlistedOutpoint:
+        self = super().__new__(cls, outpoint)
+        self.listed = listed
+        self.without = without
+        self.failed = failed
+        return self
+
+    @property
+    def no_new_input(self) -> bool:
+        """Whether two or more operators answered without it and fewer than two list it."""
+        return self.without >= 2 and self.listed < 2
+
+    @property
+    def note(self) -> str:
+        """What a page or log adds: why the output was not shown unspent. No server text."""
+        if self.listed and self.without:
+            why = f"listed by one server only while {self.without} other(s) answer without it"
+        elif self.listed:
+            why = f"one server lists it and {self.failed} could not list"
+        elif self.without:
+            why = f"a listing failed and {self.without} server(s) answer without it"
+        else:
+            why = "its listing failed"
+        return f"; the covenant was not shown unspent ({why}) and may already be spent: check it on chain"
 
 
 class RadiantChainIO:
@@ -385,14 +431,23 @@ class RadiantChainIO:
     ``second_opinion_timeout_s`` (default :data:`SECOND_OPINION_TIMEOUT_S`) ran out first. A TLS pin
     mismatch from one is raised instead when no other takes it. The first one that takes it (its reply checked against the
     txid hashed from the bytes sent) makes the broadcast a success, returned as a
-    :class:`SecondOpinionTxid` because that one client's word is all there is. Only the autonomous claim leg
+    :class:`SecondOpinionTxid` because that one client's word is all there is.
+
+    ``corroborate_acceptance`` (default False; needs a non-empty ``second_opinion`` and a ``client``
+    that says which one operator runs it) does the same for a transaction ``client`` itself takes, or
+    says it already has: the same bytes go to the second opinions. When one takes them the txid is
+    returned as a plain ``str``; when none does (a TLS pin mismatch included, which is logged) it is a
+    :class:`SecondOpinionTxid`. It also asks them when ``client`` gives no usable reply (unreachable,
+    timed out, a TLS pin mismatch): a taker makes a :class:`SecondOpinionTxid`, and with none the
+    ``NetworkError`` is raised. Only the autonomous claim leg
     turns this on (:func:`pyrxd.gravity.watch.claim_executor.make_radiant_claim_leg`); see
     :meth:`with_second_opinion` for the rules on which clients qualify.
 
     What :meth:`broadcast` raises: a node rejection as itself (:class:`PolicyRejection`); a reply
     naming another txid as :class:`RadiantEchoMismatch`, which carries the bytes sent (#789); any
     other failure of ``client`` as ``NetworkError``. A second-opinion round is asked after a node
-    rejection and after a mismatch; the mismatch is raised when no second opinion takes the bytes.
+    rejection and after a mismatch (and, with ``corroborate_acceptance``, after any other failure); the
+    mismatch is raised when no second opinion takes the bytes.
     """
 
     def __init__(
@@ -404,11 +459,23 @@ class RadiantChainIO:
         depth_timeout_s: float = DEPTH_SOURCE_TIMEOUT_S,
         second_opinion: tuple[Any, ...] = (),
         second_opinion_timeout_s: float = SECOND_OPINION_TIMEOUT_S,
+        corroborate_acceptance: bool = False,
     ) -> None:
         for m in ("broadcast", "get_transaction_verbose", "get_utxos"):
             if not hasattr(client, m):
                 raise ValidationError(f"RadiantChainIO client must provide {m}()")
         second_opinion = _checked_second_opinion(client, second_opinion)
+        if not isinstance(corroborate_acceptance, bool):
+            raise ValidationError("RadiantChainIO corroborate_acceptance must be a bool")
+        if corroborate_acceptance and not second_opinion:
+            raise ValidationError("RadiantChainIO corroborate_acceptance needs a non-empty second_opinion")
+        # A client over several operators cannot be left out of its own second opinions, so the one
+        # that accepted could corroborate itself.
+        if corroborate_acceptance and not isinstance(getattr(client, "source_key", None), SourceKey):
+            raise ValidationError(
+                "RadiantChainIO corroborate_acceptance needs a broadcast client run by one operator "
+                "(a source_key), so that a second opinion is a different operator"
+            )
         if (
             not isinstance(depth_timeout_s, (int, float))
             or isinstance(depth_timeout_s, bool)
@@ -429,8 +496,11 @@ class RadiantChainIO:
         self._depth_timeout_s = float(depth_timeout_s)
         self._second_opinion = second_opinion
         self._second_opinion_timeout_s = float(second_opinion_timeout_s)
+        self._corroborate_acceptance = corroborate_acceptance
 
-    def with_second_opinion(self, second_opinion: tuple[Any, ...]) -> RadiantChainIO:
+    def with_second_opinion(
+        self, second_opinion: tuple[Any, ...], *, corroborate_acceptance: bool = False
+    ) -> RadiantChainIO:
         """A NEW chain IO over the same clients whose :meth:`broadcast` asks *second_opinion* after a
         node rejection (#937) or a reply naming another txid. This one is unchanged, so a chain IO shared with attended callers keeps
         today's behaviour.
@@ -444,6 +514,10 @@ class RadiantChainIO:
         this check cannot run and the caller must leave out the operator that answered: its
         ``per_source_clients()`` gives one client per operator, the one that refused among them. The
         round keeps this chain IO's ``second_opinion_timeout_s``. Empty turns it off.
+
+        ``corroborate_acceptance`` also asks them about a transaction ``client`` takes, or gives no
+        usable reply about (see the class docstring). It is refused with an empty *second_opinion*, or
+        when ``client`` has no single ``source_key``.
         """
         return RadiantChainIO(
             self._client,
@@ -452,11 +526,12 @@ class RadiantChainIO:
             depth_timeout_s=self._depth_timeout_s,
             second_opinion=second_opinion,
             second_opinion_timeout_s=self._second_opinion_timeout_s,
+            corroborate_acceptance=corroborate_acceptance,
         )
 
     @property
     def second_opinion(self) -> tuple[Any, ...]:
-        """The clients :meth:`broadcast` asks after a node rejection; empty when off."""
+        """The clients :meth:`broadcast` asks for a second opinion; empty when off."""
         return self._second_opinion
 
     async def broadcast(self, raw_tx: bytes) -> str:
@@ -464,8 +539,21 @@ class RadiantChainIO:
             raise ValidationError("raw_tx must be non-empty bytes")
         rejection: PolicyRejection | None = None
         mismatch: RadiantEchoMismatch | None = None
+        word: str | None = None  # set when ``client`` holds it and that is still to be corroborated
+        unanswered: NetworkError | None = None  # ``client`` gave no usable reply; second opinions to ask
         try:
-            return str(await self._client.broadcast(bytes(raw_tx)))
+            reply = str(await self._client.broadcast(bytes(raw_tx)))
+            if not self._corroborate_acceptance:
+                return reply
+            local = str(Txid(hash256(bytes(raw_tx))[::-1].hex()))
+            if reply != local:  # a custom client that does not check its own echo
+                raise BroadcastEchoMismatch(local, reply)
+            word = "accepted"
+        except asyncio.CancelledError as cancelled:
+            if not self._corroborate_acceptance:
+                raise
+            # ``client`` may have had the bytes: a caller can hold them, as for a cancel in the rounds below.
+            raise cancelled from _Uncorroborated(bytes(raw_tx))
         except BroadcastEchoMismatch as exc:
             # Raised as a mismatch, not a NetworkError (#789): the bytes went out and may have
             # relayed, so the caller must not read this as "the server could not be reached".
@@ -478,14 +566,25 @@ class RadiantChainIO:
             if "already" in msg and ("known" in msg or "mempool" in msg or "chain" in msg):
                 # Idempotent: the node already has it. Re-derive nothing; the caller
                 # tracks the txid from the builder. Surface a sentinel for the leg.
-                raise _AlreadyKnown() from exc
-            if not isinstance(exc, PolicyRejection):
-                raise NetworkError(f"radiant broadcast failed: {exc}") from exc
-            if not self._second_opinion:
+                if not self._corroborate_acceptance:
+                    raise _AlreadyKnown() from exc
+                word = "already has"
+            elif not isinstance(exc, PolicyRejection):
+                failed = NetworkError(f"radiant broadcast failed: {exc}")
+                if not self._corroborate_acceptance:
+                    raise failed from exc
+                failed.__cause__ = exc
+                unanswered = failed
+            elif not self._second_opinion:
                 # The node's verdict, raised as itself: ClaimExecutor tells a consensus rejection
                 # from any other only by this type and its reason, and retries both (#934).
                 raise
-            rejection = exc
+            else:
+                rejection = exc
+        if word is not None:
+            return await self._corroborate(bytes(raw_tx), word)
+        if unanswered is not None:
+            return await self._ask_after_no_reply(bytes(raw_tx), unanswered)
         if mismatch is not None:
             # The broadcast client answered with another txid. The same bytes go to the second
             # opinions too (Mythos combo 3.3): if that client dropped them, an honest operator still
@@ -514,9 +613,47 @@ class RadiantChainIO:
             raise rejection
         return txid
 
-    async def _ask_second_opinion(self, raw: bytes, *, verb: str, detail: str) -> str | None:
-        """The txid of *raw* if a second-opinion client takes it after ``client`` rejected it, or
-        answered with another txid (*verb* and *detail* say which, for the log), else None.
+    async def _corroborate(self, raw: bytes, word: str) -> str:
+        """The txid of *raw*, which ``client`` took or says it already has (*word*, for the log):
+        a plain ``str`` when a second-opinion client takes the same bytes, else a
+        :class:`SecondOpinionTxid`."""
+        expected = str(Txid(hash256(raw)[::-1].hex()))
+        try:
+            taken = await self._ask_second_opinion(
+                raw, verb=word, detail="a second operator is asked to hold it too", level=logging.INFO
+            )
+        except TlsPinMismatchError:
+            taken = None  # logged by the round; the bytes are out, so this is not a failed broadcast
+        except asyncio.CancelledError as cancelled:
+            raise cancelled from _Uncorroborated(raw)
+        if taken is None:
+            _LOG.warning("broadcast: no second operator took tx %s; only the first endpoint's word holds it", expected)
+            return SecondOpinionTxid(expected, raw)
+        return str(taken)
+
+    async def _ask_after_no_reply(self, raw: bytes, failed: NetworkError) -> str:
+        """*raw* sent to the second opinions after ``client`` failed with *failed* and no verdict: a
+        :class:`SecondOpinionTxid` when one takes it, else *failed* is raised."""
+        cause = failed.__cause__
+        try:
+            taken = await self._ask_second_opinion(
+                raw, verb="gave no usable reply for", detail=f"{type(cause).__name__}: {cause}"
+            )
+        except TlsPinMismatchError:
+            taken = None  # logged by the round; ``client``'s own failure is the one raised
+        except asyncio.CancelledError as cancelled:
+            # ``client`` may have had the bytes, and a second opinion may hold them by now.
+            raise cancelled from _Uncorroborated(raw)
+        if taken is None:
+            raise failed
+        return taken
+
+    async def _ask_second_opinion(
+        self, raw: bytes, *, verb: str, detail: str, level: int = logging.WARNING
+    ) -> str | None:
+        """The txid of *raw* if a second-opinion client takes it, else None. It is asked after
+        ``client`` rejected it, answered with another txid or gave no usable reply, or to corroborate
+        ``client`` taking it (*verb* and *detail* say which, for the log; *level* is that log line's).
 
         Every client is asked AT ONCE, and the first that takes the transaction ends the round; the
         others are then cancelled. Asked one after another, a client that hangs would spend the round's
@@ -578,7 +715,8 @@ class RadiantChainIO:
                         raise error
                 for ask in finished:
                     if ask.exception() is None and ask.result():
-                        _LOG.warning(
+                        _LOG.log(
+                            level,
                             "broadcast: the first endpoint %s tx %s (%s) and %s took it; asks still "
                             "open (cancelled, their outcome unknown): %s",
                             verb,
@@ -614,9 +752,7 @@ class RadiantChainIO:
         except PolicyRejection as exc:
             if _is_already_have(exc) and await self._holds_tx(client, expected, raw):
                 return True
-            _LOG.warning(
-                "broadcast: second opinion from %s also rejected tx %s: %s", label, expected, exc.reason or exc
-            )
+            _LOG.warning("broadcast: second opinion from %s rejected tx %s: %s", label, expected, exc.reason or exc)
             return False
         except Exception as exc:  # NetworkError, BroadcastEchoMismatch, or a custom client's own error
             _LOG.warning("broadcast: second opinion from %s failed for tx %s: %r", label, expected, exc)
@@ -658,7 +794,7 @@ class RadiantChainIO:
         if callable(register):
             register(bytes(spk))
         utxos = await self._client.get_utxos(hashlib.sha256(bytes(spk)).digest()[::-1])
-        return any(f"{u.tx_hash}:{u.tx_pos}" == outpoint for u in utxos)
+        return any(f"{u.tx_hash}:{u.tx_pos}".lower() == outpoint.lower() for u in utxos)
 
     async def find_covenant_utxo(
         self, spk: bytes, *, expected_value: PhotonValue | None = None, pin_outpoint: str | None = None
@@ -695,9 +831,17 @@ class RadiantChainIO:
         and ``get_tip_height``, or a read that fails, raises the listing's error. A listing that
         ANSWERS without the pin is refused. The outpoint returned from that read is an
         :class:`UnlistedOutpoint`.
+
+        A CLIENT OVER SEVERAL OPERATORS may return a listing that says how many of them failed
+        (``failed``), how many there are (``clients``), and per entry how many list it
+        (``listed_by``) and answered without it (``answered_without``). Then a pin that no matching
+        entry carries, with at least one operator failed, is read from its transaction as above; and
+        a pin listed by fewer than ``min(2, clients)`` operators is an :class:`UnlistedOutpoint`.
         """
         import hashlib
 
+        if pin_outpoint is not None:
+            pin_outpoint = pin_outpoint.lower()  # a txid reads the same in either case
         # A script-hash-keyed client (e.g. SshTrRadiantClient via scantxoutset) can only
         # resolve a script_hash back to its SPK from a registry; an UNregistered covenant
         # SPK scans EMPTY and is misread as "not funded / already spent". A fresh per-swap
@@ -714,7 +858,27 @@ class RadiantChainIO:
         except NetworkError as exc:
             if pin_outpoint is None:
                 raise
-            return await self._read_pinned_output(bytes(spk), pin_outpoint, expected_value, exc)
+            return await self._read_pinned_output(
+                bytes(spk), pin_outpoint, expected_value, exc, without=getattr(exc, "answered_empty", 0)
+            )
+        listing: Any = utxos
+        failed = getattr(listing, "failed", None)
+        if (
+            failed
+            and pin_outpoint is not None
+            and not any(
+                f"{u.tx_hash}:{u.tx_pos}".lower() == pin_outpoint
+                and (expected_value is None or int(u.value) == int(expected_value))
+                for u in listing
+            )
+        ):
+            # The others' entries do not show the pin, and a failed operator's might: not absence.
+            missing = NetworkError(
+                f"{failed} of {listing.clients} operators failed to list and the recorded outpoint is not "
+                "in what the others listed"
+            )
+            without = listing.clients - failed
+            return await self._read_pinned_output(bytes(spk), pin_outpoint, expected_value, missing, without=without)
         if not utxos:
             raise NetworkError("no UTXO found for the covenant scriptPubKey (not yet funded / wrong SPK)")
         if expected_value is not None:
@@ -729,7 +893,7 @@ class RadiantChainIO:
             # waits out the CSV and refunds. Once the funded outpoint is known there is nothing to
             # discover: select it and ignore the noise. The value filter above still applies to it,
             # so a record pointing at a wrong-value output is still refused.
-            picked = [u for u in utxos if f"{u.tx_hash}:{u.tx_pos}" == pin_outpoint]
+            picked = [u for u in utxos if f"{u.tx_hash}:{u.tx_pos}".lower() == pin_outpoint]
             if not picked:
                 raise NetworkError(
                     f"the recorded covenant outpoint {pin_outpoint} is not in this scriptPubKey's "
@@ -766,10 +930,24 @@ class RadiantChainIO:
                 utxos[0].height,
             )
         u = utxos[0]
-        return f"{u.tx_hash}:{u.tx_pos}", PhotonValue(int(u.value)), ChainHeight(int(u.height))
+        outpoint = f"{u.tx_hash}:{u.tx_pos}".lower()
+        if failed is not None and pin_outpoint is not None:
+            listed = listing.listed_by(outpoint, int(u.value))
+            if listed < min(2, listing.clients):
+                without = listing.answered_without(outpoint, int(u.value))
+                outpoint = UnlistedOutpoint(
+                    outpoint, listed=listed, without=without, failed=listing.clients - listed - without
+                )
+        return outpoint, PhotonValue(int(u.value)), ChainHeight(int(u.height))
 
     async def _read_pinned_output(
-        self, spk: bytes, pin_outpoint: str, expected_value: PhotonValue | None, listing_error: NetworkError
+        self,
+        spk: bytes,
+        pin_outpoint: str,
+        expected_value: PhotonValue | None,
+        listing_error: NetworkError,
+        *,
+        without: int,
     ) -> tuple[str, PhotonValue, ChainHeight]:
         """:meth:`find_covenant_utxo`'s answer from the pinned transaction, after its listing failed."""
         txid, vout = _split_outpoint(pin_outpoint)
@@ -790,7 +968,7 @@ class RadiantChainIO:
             listing_error,
             pin_outpoint,
         )
-        return UnlistedOutpoint(pin_outpoint), PhotonValue(value), ChainHeight(height)
+        return UnlistedOutpoint(pin_outpoint, without=without), PhotonValue(value), ChainHeight(height)
 
     async def funding_evidence(
         self, outpoint: str, height: int, *, header_ranges: tuple[tuple[int, int], ...]
@@ -1845,7 +2023,8 @@ class RadiantCovenantLeg:
         cannot meet that requirement — there is no post-broadcast remedy on Radiant.
 
         Whatever the broadcast raises, a cancellation included, carries ``unlisted_claim``: the
-        claim's bytes if it was built while the covenant's listing failed, else None. A
+        claim's bytes if it was built while the covenant was not shown unspent
+        (:class:`UnlistedOutpoint`), else None; then also ``unlisted_note``, that outpoint's note. A
         :class:`SecondOpinionTxid` it returns carries the same.
         """
         if not isinstance(record, SwapRecord):
@@ -1871,9 +2050,13 @@ class RadiantCovenantLeg:
             txid = await self._broadcast(tx)
         except BaseException as exc:
             exc.unlisted_claim = unlisted_claim  # type: ignore[attr-defined]
+            if isinstance(outpoint, UnlistedOutpoint):
+                exc.unlisted_note = outpoint.note  # type: ignore[attr-defined]
             raise
         if isinstance(txid, SecondOpinionTxid):
             txid.unlisted_claim = unlisted_claim
+            if isinstance(outpoint, UnlistedOutpoint):
+                txid.unlisted_note = outpoint.note
         return txid
 
     async def rebroadcast_claim_if_evicted(self, record: SwapRecord, preimage: bytes) -> str | None:

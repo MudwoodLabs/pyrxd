@@ -759,7 +759,8 @@ def _one_source_names(w: _Tower, other: str, confs: int, liar: int = 0):
 
 
 async def test_an_ack_of_the_claim_page_does_not_silence_its_too_late_step(tmp_path):
-    """One source names a buried unrelated transaction while there is time left: the claim page goes out
+    """One source names a buried unrelated transaction while there is time left: a claim page goes out
+    (unassessable: nothing shows that transaction spends the HTLC, so its depth is not a claim's)
     without the double-spend step, and the operator ACKs it. Once a fund confirming could no longer be
     refunded, the page gains the step under its own situation and goes out again (re-review 5 of #1058,
     finding 1)."""
@@ -769,7 +770,8 @@ async def test_an_ack_of_the_claim_page_does_not_silence_its_too_late_step(tmp_p
     _age_to(w, T_RXD + 1 - 60)
     (res,) = await rec.tick()
     early = res.decision
-    assert early.intent is Intent.PAGE_CLAIM and "double-spend" not in (early.recommended_action or ""), early.reason
+    assert early.situation == SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE_UNASSESSABLE, early.reason
+    assert "double-spend" not in (early.recommended_action or ""), early.recommended_action
     assert w.alerter.ack(SWAP, f"{early.intent.value}:{early.situation}") is True
     sent = len(w.channel.sent)
     _age_to(w, _first_paging_depth(0) + 2)
@@ -1229,19 +1231,39 @@ async def test_an_ack_of_a_too_late_unassessable_claim_page_holds_for_one_repage
     assert later.startswith(first), later
 
 
-@pytest.mark.parametrize("liar", [0, 2])
-async def test_an_ack_of_an_assessable_claim_page_holds_for_one_repage_bound(tmp_path, liar):
-    """The fund is confirmed, there is time left, and one source names a real unrelated transaction every
-    source reads buried. An ACK of the claim page holds inside one repage bound; past it the page goes
+async def test_an_ack_of_an_assessable_claim_page_holds_for_one_repage_bound(tmp_path):
+    """The fund is confirmed, there is time left, and the maker's claim is buried. An ACK of the claim page holds inside one repage bound; past it the page goes
     out again under a new situation (re-review of the final round of #1058, 1 and 3)."""
     w = _quorum_tower(tmp_path, depth=1)
-    w.build_observer(_one_source_names(w, os.urandom(32).hex(), 100, liar))
+    _mine_claim(w)
     _age_to(w, T_RXD + 1 - 60)
     d = await w.decide()
     assert d.intent is Intent.PAGE_CLAIM, d.reason
     first, later = await _assert_an_ack_holds_for_one_repage_bound(w)
     assert first == SITUATION_UNRECORDED_FUND_PREFIX + SITUATION_CLAIM_RACE, first
     assert later.startswith(first), later
+
+
+@pytest.mark.parametrize("liar", [0, 1, 2])
+async def test_an_unrelated_mined_transaction_one_source_names_is_not_a_final_claim(tmp_path, liar):
+    """Every source reads the transaction 100 deep, and none serves bytes of it that spend the HTLC."""
+    w = _quorum_tower(tmp_path, depth=1)
+    w.record_the_lock()
+    w.build_observer(_one_source_names(w, os.urandom(32).hex(), 100, liar))
+    _age_to(w, T_RXD + 1 - 60)
+    obs = await w.observe()
+    assert obs.maker_has_claimed_btc and obs.btc_claim_confirmations is None
+    d = await w.decide()
+    assert d.situation == SITUATION_CLAIM_RACE_UNASSESSABLE and not d.autonomous_asset_claim, d.reason
+
+
+async def test_a_mined_claim_every_source_serves_is_a_final_claim(tmp_path):
+    w = _quorum_tower(tmp_path, depth=1)
+    w.record_the_lock()
+    _mine_claim(w)
+    _age_to(w, T_RXD + 1 - 60)
+    d = await w.decide()
+    assert d.intent is Intent.PAGE_CLAIM and d.situation == SITUATION_CLAIM_RACE, d.reason
 
 
 @pytest.mark.parametrize("liar", [0, 2])

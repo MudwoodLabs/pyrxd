@@ -40,8 +40,8 @@ it does **not** block **risk you knowingly take**.
 
 1. **Cannot redirect the asset (structural, non-negotiable).** The claim is keyless: `output[0]`
    is pinned to the taker holder PKH, and the watchtower holds no value key — it only scrapes the
-   maker's already-public preimage and pays the fee. A compromised *fee* key can burn dust fees /
-   DoS, never steal the asset. This is the one hard guarantee, because it prevents non-consensual
+   maker's already-public preimage and pays the fee. A compromised *fee* key can spend the fee
+   wallet and so stop claims, never steal the asset. This is the one hard guarantee, because it prevents non-consensual
    theft.
 
 2. **Arm-by-exception (the affirmative "tell it").** On a value-bearing network the executor
@@ -74,6 +74,17 @@ it does **not** block **risk you knowingly take**.
   carry the as-is posture (advisory gates) *and* a hard rail (unwaivable cap) while lacking the one
   affirmative consent the no-op removed. (B) resolves that: caps become consented defaults; arming
   is the single required affirmative act.
+
+## Wiring (the watchtower's `--arm-claim`)
+
+The tower can now arm the executor, off by default. Arming takes `--arm-claim` and
+`--acknowledge-unaudited-swap-stack`, a fee wallet, the outputs of it to use and a cap, and on a value-bearing Radiant network
+an explicit `--claim-max-photons`, measured margins with a reorg cost and ElectrumX and Esplora servers
+of two operators each.
+The CLI is stricter than the library in one place this note describes: it takes the fee inputs from a
+`CappedFeeWalletSource` it builds itself from the outputs named with `--claim-fee-outpoint`, and offers no way to set `accept_unbounded_reorg_risk`. It
+claims plain RXD on BTC swaps only. See the
+[runbook](../../runbooks/watchtower-operations.md#arming-the-autonomous-claim).
 
 ## Consequences
 

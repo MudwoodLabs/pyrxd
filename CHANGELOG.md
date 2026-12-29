@@ -6,6 +6,28 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`pyrxd-watchtower --arm-claim` (off by default) claims the Radiant covenant of a BTC swap with a
+  hot fee key.** Plain RXD only; FT, NFT and ETH swaps still page. It needs
+  `--acknowledge-unaudited-swap-stack`, a dedicated fee wallet (`--claim-fee-wif-file`), the outputs
+  of it to pay fees with (`--claim-fee-outpoint TXID:VOUT`, repeatable, 1 to 64; no other output of
+  the wallet is used) and a cap (`--claim-fee-cap-photons`), and on mainnet and testnet `--claim-max-photons`, `--measured` with a
+  reorg cost, ElectrumX and Esplora servers of two operators each, and no `ws://` ElectrumX or
+  `http://` Esplora URL except one on the same machine. `pyrxd-claim-context` writes the per-swap context it reads.
+  If no listing shows the recorded covenant outpoint and at least one fails, it claims from the
+  outpoint's transaction. It refuses a testnet-encoded fee WIF on mainnet. With `--arm-claim` and no
+  `--tick-timeout-s`, the tick budget is 4 x the poll interval or 300 s, whichever is greater, and the
+  tower warns at start below 170 s. Each ElectrumX call, connecting included, ends within 10 s, and
+  txids are compared without regard to case. An ElectrumX server that cannot be connected at start does
+  not stop an armed tower from starting; it is tried again on each call. Run the dead-man's-switch with
+  a longer `--max-silence-s` to match (the runbook says 360).
+  The swap stack has had no external audit, and this path has not been shown to work on mainnet. See
+  `docs/runbooks/watchtower-operations.md`, "Arming the autonomous claim".
+- `RadiantChainIO.with_second_opinion`, `make_radiant_claim_leg` and `sidecar_leg_resolver` take
+  `corroborate_acceptance`, and `MultiSourceBtcFundingReader.from_endpoints` / `default_mainnet`
+  take `timeout_s`.
+
 ### Changed
 
 - **The look-alike warning now says which kind of flag it is.** `pyrxd glyph inspect` used to give
@@ -57,6 +79,42 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **One server can no longer block the autonomous claim.** With a status source that has
+  `spend_disposition`, `ClaimExecutor` takes its claim candidates from that read as well as from
+  `claim_status`, checks each on its own, and uses the depth of the deepest one that passes. The
+  observer reads the depth of each claim seen the same way (at most 8, those whose signature verifies
+  first), so a second claim one Esplora names no longer hides the depth of the mined one, also when
+  the mined one has two inputs and its signature cannot be checked. New and off by default: `corroborate_acceptance` on `RadiantChainIO.with_second_opinion`,
+  `make_radiant_claim_leg` and `sidecar_leg_resolver` sends a claim the broadcast client took to the
+  second opinions too, and the executor marks it seen only when one of them takes it. It also sends
+  them a claim the broadcast client gave no usable reply about (unreachable or timed out); if one
+  takes it, the claim is held and re-sent, not marked seen. It needs a broadcast client run by one
+  operator.
+- **`ElectrumXClient` returns txids in lower case** from `get_utxos` and `get_history`, whatever case
+  the server used, and `get_transaction_verbose` lowers the reply's top-level `txid` only (other
+  fields are as the server sent them). `SwapRecord` stores `radiant_covenant_outpoint` in lower case,
+  and `broadcast` accepts a txid echoed in upper case. `GravityMakerSession` finds its offer output
+  whatever the case of the offer's txid.
+- **A reply `ElectrumXClient` cannot handle no longer leaks a connection.** A reply nested too
+  deeply, a number too long to parse, or any other unexpected error in reading one now fails the
+  pending calls at once and drops the socket. Before, the socket stayed open while the next call
+  opened another, and some of these calls waited out their timeout.
+- **The watchtower no longer reads a covenant as absent when the read timed out or lost its connection.**
+  Such a read counted as "not locked" from a server whose tip
+  read had worked. It now counts as no answer: `MultiSourceRxdChainSource` raises below its quorum, and
+  `ElectrumRxdChainSource.covenant_confirmations` raises instead of returning `None`. `SshTrRxdReader`
+  raises `TransportError` when ssh cannot be started or fails, its output is not text, the container is
+  stopped, or the node cannot be reached or is starting. radiant-cli's exit status for an unknown
+  transaction (5) still counts as "not locked", as does an error an ElectrumX server sends as its
+  reply.
+- **A watchtower tick that runs out of time no longer drops the same swaps every time.** Swaps were read
+  in one order on every tick, so when each tick was cut short by `--tick-timeout-s` the later ones were
+  never read. The next tick now goes on from the swap that was cut, or from the one after it when that
+  one was the first of its tick. Ended records still waiting for their one-time check get a turn too. A
+  tick after one that finished reads in store order, as before. This applies to every tower.
+- **The watchtower no longer reads an unproven transaction's depth as the BTC claim's.** When a source
+  names a spender of the HTLC and none serves bytes that spend it, but it is mined, the page says the
+  claim cannot be assessed. Before, an unrelated mined transaction could be reported as a claim that is reorg-safe.
 - **A covenant with a large UTXO listing is still found.** `ElectrumXClient` accepts replies up to
   its own 10 MB limit (the websocket library's 1 MiB default applied before), counts that limit in
   bytes, and refuses a larger reply with "exceeds maximum allowed size". When the listing for a
@@ -65,18 +123,26 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   output is unspent; a node refuses a second spend. It reads the verbose transaction reply for the
   confirmation count, so a transaction whose reply is over the limit still cannot be read this way.
   A closing connection is now dropped after 2 seconds if the server does not close it.
-- **The claim executor limits new fee inputs for a covenant whose listing fails.** For such a
-  covenant the watchtower counts the claims it builds that the broadcast client has not taken,
+- **The claim executor limits new fee inputs for a covenant not shown unspent.** That is a recorded
+  outpoint fewer than two operators list, whether listings failed or only one server lists it. For
+  it the watchtower counts the claims it builds that the broadcast client has not taken,
   whatever the reason: a refusal, a transport failure, a reply naming another txid, a TLS pin
   mismatch, a cancelled tick, or only a second-opinion server taking it. After two, it takes a new
   fee input only near the deadline (the claim window stops reading SAFE within the fee policy's
   urgency horizon): once per new block, or after `second_opinion_resend_ticks` (default 10) ticks of
-  re-sending since the last build. On every other tick it re-sends the claim it holds, if any, then
-  the last one built if different, until the broadcast client takes one; a held claim is not
-  replaced by another while the count lasts. When the fee pool cannot fund a claim, the bytes
-  already built are re-sent. The count ends when a listing answers or the broadcast client accepts
-  (or already has) a claim. An attempt that builds no claim (an exhausted pool, a fee input below
-  the relay floor, a failed covenant read) is not counted. The page says the covenant was not shown
+  re-sending since the last build; and none at all when two or more operators answer without the
+  outpoint. On every other tick it re-sends the claim it holds, if any, then the last one built if
+  different, until the broadcast client takes one; a held claim is not replaced by another while the
+  count lasts. When the fee pool cannot fund a claim, the bytes already built are re-sent. The count
+  ends when a listing shows the outpoint from two operators or the broadcast client accepts (or
+  already has) a claim. An attempt that builds no claim (an exhausted pool, a fee input below
+  the relay floor, a failed covenant read) is not counted. A settled swap whose covenant one server
+  still lists can still use two fee inputs, and a swap claimed during the run three, counting the real
+  claim, so size the fee cap for three inputs per live swap, two per settled swap whose record is still
+  open, and every named output that may already be spent. A claim that stays unmined near the deadline
+  can use one more for each block. Two operators
+  wrong at once about a live covenant can stop new fee inputs for it after two untaken claims.
+  The page says the covenant was not shown
   unspent and may already be spent. The count is in memory, so a restart starts it again.
   A claim only a second-opinion server took is counted by the listing read made for its build,
   not the executor's earlier read.

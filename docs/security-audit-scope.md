@@ -22,9 +22,8 @@ it," consistent with running a Radiant node, and does **not** code-block mainnet
 Real-value safety is therefore a documented operator responsibility, not a code-enforced default
 (see `ASSUME-AS-IS-POSTURE` in §4). The one exception is the autonomous claim executor's
 `enable_autonomous_mainnet_custody` (default off), which still affirmatively gates unattended
-mainnet money-movement — and as of 0.14.0 that executor is additionally **unreachable from any
-shipped entrypoint** (`gravity/watch/run.py` builds only the `RefundExecutor`; no arming flag
-exists — `src/pyrxd/gravity/watch/README.md`).
+mainnet money-movement. The watchtower sets it only when started with `--arm-claim` and
+`--acknowledge-unaudited-swap-stack` (both off by default; `gravity/watch/claim_arming.py`).
 
 ## 0. How to use this brief
 
@@ -78,7 +77,7 @@ or substantially changed since this brief's previous revision (2026-06-20) — d
 | **HTLC handshake wire format** **(0.14)** | [`htlc-handshake-wire-format.md`](htlc-handshake-wire-format.md), `conformance/htlc-handshake-vectors.json` (51 checks), `gravity/swap_state.py` (`NegotiatedTerms`) | The negotiation that precedes the on-chain legs. Eight recorded interop hazards (HZ-1..HZ-8); **no version negotiation exists** (HZ-2 — see §8), so every safety property rests on the two independently re-derived scriptPubKey comparisons, not on the envelope. |
 | **Offline/cold swap recovery** **(0.14)** | `src/pyrxd/cli/swap_recovery.py`, `cli/swap_recovery_cmds.py` | Builds time-critical claim/refund spends with no coordinator running. Fee-overpay ceiling (`swap_recovery.py:2550 select_fee_utxo` — the covenant permits one output, so the *whole* fee input is the miner fee) and the 0-conf-covenant-parent gate (`swap_recovery.py:2803 _assert_covenant_confirmed`). |
 | **RSWP on-chain orderbook (experimental)** **(0.11)** | `src/pyrxd/swap/` (`rswp/` — `covenant.py`, `orders.py`, `wire.py`, `book.py`, `tracker.py`), `gravity/swap_order.py`, `cli/swap_book_cmds.py` | Post/take/cancel/refund through an on-chain covenant. `cancel` is the **only** hard revocation for a v2 order, so under-fee'd cancels are a fund-safety edge (fixed 0.14.0, CHANGELOG). Internally red-teamed only (two HIGH fund-safety bugs found+fixed pre-release in 0.11.0). |
-| **Watchtower** | `src/pyrxd/gravity/watch/` — `decide.py`, `reconciler.py`, `quorum.py`, `executor.py`, `claim_executor.py`, `adapters.py`, `eth_adapters.py`, `alerts.py`, `heartbeat.py`, **(0.12–0.13)** `run.py`, `deadman.py`, `presign.py`, `sshtr.py`, `escalation.py`, `preflight.py`, `cli_secrets.py` | Alert-only v1 + the dormant, dust-capped (10,000 sats — `executor.py:75`), keyless v2 BTC refund. `executor.py` is the only component that broadcasts. The entrypoints ship as console scripts since 0.12.0 (previously unshipped `scripts/`), which moved their credential/ACK-inbox handling inside the audit surface. `quorum.py` now holds a per-swap `FinalityStallTracker` for ETH and `adapters.py` a ≥2-source `MultiSourceRxdChainSource` (`:245`). |
+| **Watchtower** | `src/pyrxd/gravity/watch/` — `decide.py`, `reconciler.py`, `quorum.py`, `executor.py`, `claim_executor.py`, `adapters.py`, `eth_adapters.py`, `alerts.py`, `heartbeat.py`, **(0.12–0.13)** `run.py`, `deadman.py`, `presign.py`, `sshtr.py`, `escalation.py`, `preflight.py`, `cli_secrets.py` | Alert-only v1 + the dormant, dust-capped (10,000 sats — `executor.py:75`), keyless v2 BTC refund. Two components broadcast: `executor.py` (the BTC refund, only with `--refund-spk`) and `claim_executor.py` (the Radiant claim, only with `--arm-claim`). The entrypoints ship as console scripts since 0.12.0 (previously unshipped `scripts/`), which moved their credential/ACK-inbox handling inside the audit surface. `quorum.py` now holds a per-swap `FinalityStallTracker` for ETH and `adapters.py` a ≥2-source `MultiSourceRxdChainSource` (`:265`). |
 | **SPV verification** | `src/pyrxd/spv/` — `chain.py`, `proof.py`, `pow.py`, `merkle.py`, `payment.py`, `witness.py` | One-way Bitcoin-proof verifier that gates covenant release. The nBits-pin-before-PoW defense. NOTE: `require_spv_sole_authority_cleared` is an advisory no-op (§4). |
 | **Key material** | `src/pyrxd/hd/` (`wallet.py`, `bip32.py`, `bip39.py`, **(0.14)** `descriptor.py`), `src/pyrxd/security/` (`secrets.py`, `types.py`, `errors.py`), `src/pyrxd/keys.py`, `src/pyrxd/base58.py` | AES-256-GCM + scrypt wallet; `SecretBytes`; the agent's transient-xprv re-derivation; the persisted-coin-type pin (`hd/wallet.py:762-801`); NFKD seed normalization + the `normalize=False` recovery escape (0.12.0); descriptor export (an xpub is a whole-history disclosure — the module says so); the static-message base58/WIF error path (0.14.0 — this is where a key-echo bug lived, §7). |
 | **Signing agent** | `src/pyrxd/agent/` — `signer.py`, `confirm.py`, `daemon.py`, `hygiene.py` | The unlocked-wallet daemon (A11) on a `0600` socket; per-spend `/dev/tty` confirmation; prevout authenticity. |
@@ -114,7 +113,7 @@ The audit should accept or challenge these explicitly — the code's safety argu
   the new swap gates — the taker-side asset-funding gate reads **one** ElectrumX endpoint
   (threat model S24 residual; there is no RXD analogue of `MultiSourceBtcFundingReader` on the
   leg side). Exception: the **watchtower's** RXD covenant-depth read *is* quorum'd
-  (`MultiSourceRxdChainSource`, `watch/adapters.py:245`, ≥2 sources, fail-closed below quorum).
+  (`MultiSourceRxdChainSource`, `watch/adapters.py:265`, ≥2 sources, fail-closed below quorum).
   Rationale: a *self-consistent* lie is byte-identical from every source, so a 2nd source — which
   only detects *disagreement* — has bounded value; the load-bearing defenses are the on-chain
   covenant pins (nBits, the REF-uniqueness consensus rule), not read-side quorum. Standing up a
@@ -139,12 +138,14 @@ The audit should accept or challenge these explicitly — the code's safety argu
   preimage. Two autonomous actions exist, both bounded: the v2 BTC refund (operator-pre-signed,
   dust-capped 10,000 sats — `watch/executor.py:75`) and the Radiant **claim executor**
   (`watch/claim_executor.py`). The claim executor is **keyless for the asset** (`output[0]`
-  pinned to the taker holder PKH → cannot redirect the asset; a stolen *fee* key burns only dust
-  fees), **dormant-by-construction** (needs a wired resolver + a per-swap covenant sidecar),
-  **armed-by-exception** (`enable_autonomous_mainnet_custody`, default off) — and, verified at
-  this commit, **not reachable from any shipped entrypoint**: `watch/run.py` constructs only the
-  `RefundExecutor` and no arming flag exists (`watch/README.md` corrects its own earlier claim
-  that one did). R1's closure therefore rests on **taker/operator liveness within `t_rxd`**; see
+  pinned to the taker holder PKH → cannot redirect the asset; a stolen *fee* key can spend the
+  whole fee wallet), **dormant-by-construction** (needs a wired resolver + a per-swap covenant sidecar),
+  **armed-by-exception** (`enable_autonomous_mainnet_custody`, default off). `pyrxd-watchtower`
+  reaches it only with `--arm-claim` (off by default), for plain RXD on BTC swaps, with a capped
+  fee pool it builds from outputs of a dedicated wallet that the operator names
+  (`watch/claim_arming.py`, `watch/claim_fee_pool.py`,
+  `watch/claim_client.py`): these are in audit scope with it. Without the flag, and for FT, NFT and
+  ETH swaps, R1's closure rests on **taker/operator liveness within `t_rxd`**; see
   `CAPFEE-TYPE-GATE` for the (recommended-not-enforced) fee-source cap.
 - **`ASSUME-NO-FEE-BUMP` (TM S21).** Radiant supports **neither RBF nor CPFP** (verified against
   `Radiant-Core` source and a live mainnet node — citations inline in `threat-model.md` S21 and
@@ -161,7 +162,7 @@ the seams an audit would certify before they are enabled:
 
 | Gate | Defaults off | Where |
 |---|---|---|
-| `enable_autonomous_mainnet_custody` | unattended mainnet asset-claim broadcast (additionally unreachable — no entrypoint arms it) | `gravity/watch/claim_executor.py`, `watch/run.py` |
+| `enable_autonomous_mainnet_custody` | unattended mainnet asset-claim broadcast (the watchtower sets it only with `--arm-claim`) | `gravity/watch/claim_executor.py`, `watch/run.py` |
 | `require_measured` margins (`MEDIUM-1`) | a real-value ETH swap on *estimated* margins | `gravity/swap_coordinator.py` |
 | value-scaled claim burial vs `accept_flat_burial` | a non-dust swap reorg-reversible at flat burial | `gravity/swap_coordinator.py` |
 | durable seen-store default (was `accept_nondurable_seen`) | replay/free-option window across restart | `gravity/seen_store.py`, value harnesses |
@@ -261,7 +262,7 @@ this commit, not against a plan:
    They have since been reordered so the maker's covenant is mined before the taker funds (for
    example `test_xchain_swap_regtest_e2e.py:698-712`); see HZ-1 in
    [`htlc-handshake-wire-format.md`](htlc-handshake-wire-format.md). They remain opt-in
-   (env-gated) and deselected from `task ci` (`pyproject.toml:710`, `-m 'not integration'`).
+   (env-gated) and deselected from `task ci` (`pyproject.toml:718`, `-m 'not integration'`).
 2. **A CONTAINER output with a child ref was mintable, unroutable, and worse — CLOSED after
    0.14.0.** `prepare_container_reveal(child_ref=...)` built a 100-byte script no classifier
    matched. Investigated against a regtest node rather than routed: the output was
@@ -318,7 +319,7 @@ these would otherwise be missed).
 | `SWAP-SEEN1` | high | mitigated | Non-durable seen-store loses H-freshness across restart/2nd process; durable SQLite store is now the harness default | `gravity/seen_store.py` · SEEN-1 |
 | `SWAP-COUNTER-UNDERFUND` | high | mitigated | Hostile taker funds the correct counter-leg HTLC **short** (a P2TR SPK commits to the taptree, not the value; the amount bind lived in the taker's own method). Maker-side gate now binds SPK + exact value + depth on both chains and re-runs at asset-lock time. Residual: the gate is only as good as the chain source behind it (use quorum/local node at value), and the BTC arm has **not** been exercised in a live two-party run — only in `tests/test_btc_maker_counter_funding_adversarial.py` | `swap_coordinator.py`, `btc_wallet/htlc_leg.py`, `gravity/eth_leg.py` · TM S23 / HZ-3 |
 | `SWAP-MAKER-NEVERLOCKS` | high | mitigated | Maker publishes the envelope, locks **nothing**, and sweeps the taker's counter leg with the `p` it has held all along (the BTC claim leaf has no asset-lock precondition; loss = the full counter leg). Taker-side gate now re-derives the covenant SPK from the taker's own terms, binds exact value + depth, and re-runs inside `taker_funds_btc`. Residual: reads a **single** ElectrumX endpoint (no RXD leg-side quorum reader exists); not exercised in a live two-party run — only in `tests/test_taker_asset_funding_gate_adversarial.py` | `swap_coordinator.py`, `gravity/radiant_leg.py` · TM S24 / HZ-1 |
-| `SWAP-FEE-IRREVERSIBLE` | high | mitigated | Radiant has **no RBF and no CPFP**, so an under-fee'd time-critical spend is unrepairable for the 8-hour mempool expiry — inside a swap deadline that is a total loss to the counterparty's refund. Deadline-aware pre-sizing is the only control (`gravity/fee_policy.py`, `htlc_spend.py`, `radiant_leg.py:1790-1836 _assert_affordable`); a shortfall refuses + pages. Residual: the urgency premium is a **policy choice, not a measured inclusion model** (no Radiant fee/confirmation curve has been measured), and fee-source funding under a deadline remains an operator responsibility | TM S21 |
+| `SWAP-FEE-IRREVERSIBLE` | high | mitigated | Radiant has **no RBF and no CPFP**, so an under-fee'd time-critical spend is unrepairable for the 8-hour mempool expiry — inside a swap deadline that is a total loss to the counterparty's refund. Deadline-aware pre-sizing is the only control (`gravity/fee_policy.py`, `htlc_spend.py`, `radiant_leg.py:1968-2014 _assert_affordable`); a shortfall refuses + pages. Residual: the urgency premium is a **policy choice, not a measured inclusion model** (no Radiant fee/confirmation curve has been measured), and fee-source funding under a deadline remains an operator responsibility | TM S21 |
 | `SWAP-GRIEF-LIVENESS` | medium | accepted | Capital-lockup griefing: a counterparty opens swaps and never locks its leg — nothing is lost, but the victim's capital is immobilised for the full timelock at ~zero attacker cost, and the attack is *inaction* (indistinguishable from flaky connectivity to every safety oracle). **The swap stack defends SAFETY, not LIVENESS.** A bond/deposit is deliberately not built (revisit trigger documented) | TM S22 · `solutions/design-decisions/griefing-is-a-liveness-residual-not-a-bond.md` |
 | `SWAP-HANDSHAKE-NOVERSION` | medium | open | No version negotiation in the handshake (§8 item 3): unknown keys silently dropped, no version field; everything outside the two re-derived SPK comparisons is effectively unauthenticated | `gravity/swap_state.py` · HZ-2 |
 | `SWAP-ETH-MARGIN` | medium | gate | Value-bearing ETH swap on estimated margins disables two ETH defenses unless consciously opted in | `swap_coordinator.py` · MEDIUM-1 |
@@ -331,12 +332,12 @@ these would otherwise be missed).
 | `CAPFEE-ISOLATION` | high | accepted | The structural ceiling holds only if the pool key is isolated from the main wallet — the class cannot verify this | `capped_fee_source.py` |
 | `CAPFEE-TYPE-GATE` | high | accepted | `RadiantCovenantLeg` accepts any `FeeUtxoSource` (shape, not capped type). As-is posture decision (0.9.0+): `CappedFeeWalletSource` is **recommended, not enforced** — the library hands you the safe tool, it doesn't refuse your fee source. Blast radius of an uncapped key is fees-only (cannot redirect the asset); arming the autonomous path is the affirmative gate. | `radiant_leg.py`, `claim_executor.py` |
 | `CAPFEE-MANUAL-REFILL` | medium | accepted | Pool refill must be a manual, audited op — never an auto top-up from the main wallet | `capped_fee_source.py` |
-| `CAPFEE-FAILCLOSED-CALLER` | medium | accepted | The caller must treat `FeePoolExhaustedError` as fail-closed (no uncapped fallback). Since 0.14.0 the cap charges **spend, not dispense**: a refused (never-broadcast) build credits its charge back via `release_unspent` (`capped_fee_source.py:217`) *without* rewinding the dispense-once cursor — before that fix, retried fee refusals measurably drained a pool to exhaustion with the covering input unreachable (CHANGELOG 0.14.0) | `capped_fee_source.py`, `radiant_leg.py` |
+| `CAPFEE-FAILCLOSED-CALLER` | medium | accepted | The caller must treat `FeePoolExhaustedError` as fail-closed (no uncapped fallback). Since 0.14.0 the cap charges **spend, not dispense**: a refused (never-broadcast) build credits its charge back via `release_unspent` (`capped_fee_source.py:219`) *without* rewinding the dispense-once cursor — before that fix, retried fee refusals measurably drained a pool to exhaustion with the covering input unreachable (CHANGELOG 0.14.0) | `capped_fee_source.py`, `radiant_leg.py` |
 
 ### 9.3 Watchtower
 | ID | Sev | Status | Residual | Where |
 |---|---|---|---|---|
-| `WATCH-AUTONOMY-GATE` | high | deferred | Autonomy beyond dust is audit-gated; the v2 BTC refund is dormant-by-construction + dust-capped (10,000 sats); the claim executor is additionally unreachable from any entrypoint | `watch/executor.py`, `watch/run.py` |
+| `WATCH-AUTONOMY-GATE` | high | deferred | Autonomy beyond dust is audit-gated; the v2 BTC refund is dormant-by-construction + dust-capped (10,000 sats); the claim executor is reached only with `--arm-claim`, off by default | `watch/executor.py`, `watch/run.py` |
 | `WATCH-TWO-PARTY` | high | open | No genuine two-party adversarial run — every run so far is single-operator (plumbing proof, not adversarial proof). Verifier tooling exists (`scripts/swap_run_verify.py`) but has only checked single-operator runs | `watch/README.md` |
 | `WATCH-COFIRE` | medium | accepted | Below-quorum-inside-window can co-fire claim+refund into a "hold-that-loses" (accepted: hold + CRITICAL operator fallback) | `watch/README.md` |
 | `WATCH-ETH-SINGLESRC` | medium | open | Single-source ETH detection/finality in the tower (no ETH quorum — `MultiSourceEthRpc` is the still-open analogue of the shipped RXD quorum) — can *delay* a page, never lose one | `watch/eth_adapters.py` |
@@ -434,7 +435,7 @@ The pre-existing numbering has collisions the auditor will otherwise trip on:
 - **Local CI:** `task ci` (ruff lint + bandit, format check, full pytest, 100% security-pkg +
   85% overall coverage, mypy on `pyrxd.security`, private-link check — `pyproject.toml`
   `[tool.taskipy.tasks]`). The default pytest run deselects `-m integration`
-  (`pyproject.toml:710`).
+  (`pyproject.toml:718`).
 - **Swap consensus on a real node** (opt-in, skips without docker/image):
   `RADIANT_REGTEST=1 pytest tests/test_htlc_regtest_e2e.py -m integration` (Radiant HTLC: claim,
   wrong-preimage, premature/matured CSV refund, the `R1` fake-singleton acceptance);

@@ -1824,6 +1824,7 @@ class MultiSourceBtcFundingReader:
         quorum: int = 2,
         dust_cap_sats: int = 10_000,
         allow_insufficient_diversity: bool = False,
+        timeout_s: float | None = None,
     ) -> MultiSourceBtcFundingReader:
         """Build the reader from Esplora base URLs, requiring at least ``quorum`` DISTINCT sources.
 
@@ -1868,18 +1869,26 @@ class MultiSourceBtcFundingReader:
                 quorum,
             )
         effective = max(1, min(quorum, distinct))
+
+        def one(url: str) -> MempoolSpaceFundingReader:
+            if timeout_s is None:
+                return MempoolSpaceFundingReader(base_url=url)
+            return MempoolSpaceFundingReader(_MempoolHttpClient(url, timeout_s=timeout_s))
+
         readers = [
-            MempoolSpaceFundingReader(base_url=group[0])
-            if len(group) == 1
-            else SameSourceFailover([MempoolSpaceFundingReader(base_url=u) for u in group])
-            for _key, group in groups
+            one(group[0]) if len(group) == 1 else SameSourceFailover([one(u) for u in group]) for _key, group in groups
         ]
         return cls(readers, quorum=effective, dust_cap_sats=dust_cap_sats)
 
     @classmethod
-    def default_mainnet(cls, *, quorum: int = 2, dust_cap_sats: int = 10_000) -> MultiSourceBtcFundingReader:
-        """Wire the three default mainnet Esplora endpoints (three registered domains, 2-of-3)."""
-        return cls.from_endpoints(cls.DEFAULT_MAINNET_ENDPOINTS, quorum=quorum, dust_cap_sats=dust_cap_sats)
+    def default_mainnet(
+        cls, *, quorum: int = 2, dust_cap_sats: int = 10_000, timeout_s: float | None = None
+    ) -> MultiSourceBtcFundingReader:
+        """Wire the three default mainnet Esplora endpoints (three registered domains, 2-of-3).
+        ``timeout_s`` is each request's timeout (default: the HTTP client's own)."""
+        return cls.from_endpoints(
+            cls.DEFAULT_MAINNET_ENDPOINTS, quorum=quorum, dust_cap_sats=dust_cap_sats, timeout_s=timeout_s
+        )
 
     def panel(self) -> tuple[tuple[Any, ...], int]:
         """``(readers, quorum)``: the per-source readers and how many must agree, for a read that

@@ -1,9 +1,9 @@
-"""HTLC swap watchtower — v1 alert-only, BTC direction.
+"""HTLC swap watchtower: pages by default, with opt-in executors.
 
 The brain of the watchtower: a persistent reconciliation loop that watches the
 chain for in-flight swaps and, when a time-critical action becomes due, **pages
-the operator** with the exact action + deadline. It does NOT broadcast (v1 holds
-no key and moves no value — see
+the operator** with the exact action + deadline. By default it holds no key and broadcasts
+nothing; ``--refund-spk`` and ``--arm-claim`` each add an executor that does (see
 ``docs/plans/2026-06-03-feat-htlc-swap-watchtower-plan.md`` and ``README.md``).
 
 Layering: this subpackage is the "brain" + thin transports/loop helper. It imports

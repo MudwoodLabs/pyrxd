@@ -37,13 +37,23 @@ import shlex
 import subprocess  # nosec B404  # read-only; every call site below is a fixed, shlex-quoted argv
 
 from ...network.source_identity import SourceKey, source_key
-from ...security.errors import ValidationError
+from ...security.errors import TransportError, ValidationError
 
 __all__ = ["SshTrRxdReader"]
 
 # Hostnames, [user@]host, and docker container/ID names all fit this set. Deliberately strict:
 # anything outside it is far more likely an injection attempt than a legitimate name.
 _ARGV_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._@:-]*\Z")
+
+#: radiant-cli exits with the absolute value of the RPC error code (``nRet = abs(code)`` in
+#: Radiant-Core's ``src/bitcoin-cli.cpp``), and ``docker exec`` and ssh pass that status on. -5
+#: (``RPC_INVALID_ADDRESS_OR_KEY``) is what ``getrawtransaction`` gives for a txid the node does not know.
+_NO_SUCH_TRANSACTION = 5
+
+
+class _NoAnswer(TransportError, RuntimeError):
+    """The node gave no usable answer. Also a ``RuntimeError``, which a failed exit status and a reply
+    that is no transaction raised before."""
 
 
 def _validate_argv_token(value: str, field: str) -> str:
@@ -103,11 +113,20 @@ class SshTrRxdReader:
     def _run_sync(self, *cli_args: str) -> object:
         # controlled list-form argv (own method names / txids, no shell=True) — see the module
         # docstring's Safety section
-        r = subprocess.run(  # nosec B603
-            self._cli_argv(*cli_args), capture_output=True, text=True, timeout=self._timeout
-        )
+        try:
+            r = subprocess.run(  # nosec B603
+                self._cli_argv(*cli_args), capture_output=True, text=True, timeout=self._timeout
+            )
+        except subprocess.TimeoutExpired:
+            raise _NoAnswer(f"ssh radiant-cli {cli_args[:1]} timed out") from None
+        except (OSError, UnicodeDecodeError) as exc:
+            # ssh could not be started, or its output is not text. The message leaves the output out.
+            raise _NoAnswer(f"ssh radiant-cli {cli_args[:1]} failed: {type(exc).__name__}") from None
         if r.returncode != 0:
-            raise RuntimeError(f"ssh radiant-cli {cli_args[:1]} failed: {r.stderr.strip()[:200]}")
+            # The node answered only when it says it has no such transaction. Every other status (ssh
+            # failed, the container is stopped, the node cannot be reached or is starting) is no answer.
+            error = RuntimeError if r.returncode == _NO_SUCH_TRANSACTION else _NoAnswer
+            raise error(f"ssh radiant-cli {cli_args[:1]} failed: {r.stderr.strip()[:200]}")
         out = r.stdout.strip()
         try:
             return json.loads(out)
@@ -124,5 +143,5 @@ class SshTrRxdReader:
     async def get_transaction_verbose(self, txid: str) -> dict:
         res = await self._run("getrawtransaction", str(txid), "true")
         if not isinstance(res, dict):
-            raise RuntimeError("getrawtransaction did not return a verbose dict")
+            raise _NoAnswer("getrawtransaction did not return a verbose dict")
         return res

@@ -88,11 +88,11 @@ Two related facts the panel surfaced:
   reachable `ONE_SIDED_LOSS_TAKER` terminal via `SECRET_REVEALED → ASSET_VULNERABLE`. The
   residual is strictly *smaller* than under any SPV hybrid — a preimage scrapes from the
   mempool, whereas an SPV proof needs N-deep burial plus an ~8–11 KB covenant spend.)
-  **Caveat (red-team 2026-06-12; watchtower status as of 2026-09-24):** the watchtower is
-  **alert-only for the claim path** — it pages a human (`PAGE_CLAIM`) but broadcasts no
-  asset claim. A `ClaimExecutor` is built, but no entrypoint can arm it (#519). So closing
-  this residual today depends on **taker/operator liveness within `t_RXD`**, not
-  autonomous watchtower action. Two related gaps the same red-team reported: the Radiant
+  **Caveat (red-team 2026-06-12; watchtower status as of 2026-12-26):** by default the watchtower
+  is **alert-only for the claim path** — it pages a human (`PAGE_CLAIM`) and broadcasts no asset
+  claim. `--arm-claim` (off by default) claims plain RXD on BTC swaps only, and has had no
+  external audit. Without it, and for every other asset, closing this residual depends on
+  **taker/operator liveness within `t_RXD`**. Two related gaps the same red-team reported: the Radiant
   claim-finality gate uses a **fixed burial depth not scaled to value-at-risk**
   (`assess_claim_finality`, `swap_coordinator.py`) — economically reversible above ~the
   cost of a shallow Radiant reorg — and the Radiant claim tx is **non-RBF /

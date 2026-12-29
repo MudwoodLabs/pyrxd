@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""HTLC swap watchtower — operational entrypoint (v1 alert-only, BTC).
+"""HTLC swap watchtower — operational entrypoint.
 
-Wires the real transports to the watchtower brain and runs the poll loop. It
-**broadcasts nothing**: when a time-critical action is due it PAGES the operator
-(logs at the mapped severity; the dead-man's-switch heartbeat logs each tick) with
-the exact one-shot coordinator step + deadline. The operator then runs that step.
+Wires the real transports to the watchtower brain and runs the poll loop. When a time-critical
+action is due it PAGES the operator (logs at the mapped severity; the dead-man's-switch heartbeat
+logs each tick) with the one-shot coordinator step + deadline.
+
+By default it **broadcasts nothing** and the operator runs that step. Two opt-ins broadcast, and
+either or both may be on:
+
+* ``--refund-spk`` — broadcast a BTC refund the operator signed beforehand (dormant on a
+  value-bearing network without ``--audit-cleared``).
+* ``--arm-claim`` — claim the Radiant covenant of a BTC swap with a hot fee key, for plain RXD only
+  (:mod:`pyrxd.gravity.watch.claim_arming`). Off by default; the swap stack has had no external audit.
 
 Backends:
 * records   — a directory of ``SwapRecord`` JSON files (what the coordinator persists).
@@ -35,6 +42,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import functools
 import logging
 import math
 import signal
@@ -47,6 +55,7 @@ import aiohttp
 
 from pyrxd.btc_wallet.htlc_leg import AUDIT_CLEARED_NETWORKS
 from pyrxd.btc_wallet.taproot import Timelock, TimeUnit
+from pyrxd.constants import Network
 
 # The EVM chain registry, not web3: `pyrxd.eth_wallet.chains` imports only dataclasses and the
 # error type, so this stays importable without the optional `eth` extra (the web3-backed `EthRpc`
@@ -59,6 +68,7 @@ from pyrxd.gravity.watch import (
     AlertChannel,
     ChainObserver,
     CompositeAlertChannel,
+    CompositeExecutor,
     DedupAlerter,
     ElectrumRxdChainSource,
     EthChainSource,
@@ -80,19 +90,72 @@ from pyrxd.gravity.watch import (
     mempool_space_outspend,
     run_loop,
 )
+from pyrxd.gravity.watch.adapters import MempoolClaimBytesSource
+from pyrxd.gravity.watch.claim_arming import (
+    ARM_TIMEOUT_S,
+    CLAIM_CLIENT_TIMEOUT_S,
+    CLAIM_TICK_DEFAULT_S,
+    ArmedClaimExecutor,
+    BoundedElectrumXClient,
+    build_claim_executor,
+    warn_missing_contexts,
+    warn_small_tick_budget,
+)
+from pyrxd.gravity.watch.claim_fee_pool import MAX_FEE_OUTPOINTS, parse_fee_outpoints
+from pyrxd.gravity.watch.cli_secrets import read_secret_file
 from pyrxd.gravity.watch.cli_secrets import resolve_secret as _resolve_secret
 from pyrxd.gravity.watch.decide import _required_btc_depth_blocks
 from pyrxd.gravity.watch.preflight import preflight_timing
 from pyrxd.gravity.watch.reconciler import DEFAULT_LEGACY_UNRESOLVED_PAGE_AFTER_S
 from pyrxd.gravity.watch.unrecorded_fund import DEFAULT_UNRECORDED_FUND_GRACE_BLOCKS
+from pyrxd.keys import PrivateKey
 from pyrxd.network.bitcoin import MempoolSpaceBroadcaster, MultiSourceBtcFundingReader
 from pyrxd.network.electrumx import ElectrumXClient
 from pyrxd.network.redaction import redacted_url
-from pyrxd.network.registry import default_endpoints
+from pyrxd.network.registry import _is_loopback_url, default_endpoints
 from pyrxd.network.source_identity import describe_source, group_by_source
-from pyrxd.security.errors import RxdSdkError, ValidationError
+from pyrxd.security.errors import RxdSdkError, TransportError, ValidationError
 
 logger = logging.getLogger("pyrxd.watchtower")
+
+
+def _build_btc_claim_source(
+    http_session: aiohttp.ClientSession,
+    mempool_base_urls: Sequence[str],
+    btc_funding_reader: MultiSourceBtcFundingReader,
+    timeout_s: float | None = None,
+) -> OutspendBtcClaimSource:
+    """The BTC claim source the observer and the autonomous claim both read."""
+
+    # Multi-source claim DETECTION (red-team MEDIUM): one /outspend fn per configured Esplora so a
+    # single lagging/lying source cannot suppress the PAGE_CLAIM (detection fails toward paging).
+    def _make_outspend(base_url: str) -> Callable[[str, int], Awaitable[tuple[bool, str | None]]]:
+        async def _outspend(funding_txid: str, vout: int) -> tuple[bool, str | None]:
+            timeout = {} if timeout_s is None else {"timeout_s": timeout_s}
+            return await mempool_space_outspend(http_session, base_url, funding_txid, vout, **timeout)
+
+        return _outspend
+
+    outspend_fns = [_make_outspend(u) for u in mempool_base_urls]
+    return OutspendBtcClaimSource(outspend_fns=outspend_fns, funding_reader=btc_funding_reader)
+
+
+class _ClaimBytesFromAny:
+    """The claim transaction's bytes from the first Esplora that has them."""
+
+    def __init__(self, http_session: aiohttp.ClientSession, base_urls: Sequence[str]) -> None:
+        self._sources = [MempoolClaimBytesSource(http_session, u, timeout_s=CLAIM_CLIENT_TIMEOUT_S) for u in base_urls]
+
+    async def claim_tx_bytes(self, claim_txid: str) -> bytes | None:
+        for source in self._sources:
+            try:
+                raw = await source.claim_tx_bytes(claim_txid)
+            except Exception as exc:
+                logger.warning("claim bytes read failed on one Esplora: %s", type(exc).__name__)
+                continue
+            if raw:
+                return raw
+        return None
 
 
 def build_reconciler(
@@ -111,6 +174,7 @@ def build_reconciler(
     legacy_unresolved_page_after_s: float | None = None,
     btc_network: str = "bc",
     unrecorded_fund_grace_blocks: int = DEFAULT_UNRECORDED_FUND_GRACE_BLOCKS,
+    btc_timeout_s: float | None = None,
 ) -> Reconciler:
     """Compose the real ports into a Reconciler (pure wiring — no network at call time).
 
@@ -124,17 +188,7 @@ def build_reconciler(
     locator the tower builds for a BTC fund a record never took, and ``unrecorded_fund_grace_blocks`` is
     how deep (on the deepest source) such a fund must be before it pages as interrupted (#842)."""
     store = JsonDirRecordStore(records_dir)
-
-    # Multi-source claim DETECTION (red-team MEDIUM): one /outspend fn per configured Esplora so a
-    # single lagging/lying source cannot suppress the PAGE_CLAIM (detection fails toward paging).
-    def _make_outspend(base_url: str) -> Callable[[str, int], Awaitable[tuple[bool, str | None]]]:
-        async def _outspend(funding_txid: str, vout: int) -> tuple[bool, str | None]:
-            return await mempool_space_outspend(http_session, base_url, funding_txid, vout)
-
-        return _outspend
-
-    outspend_fns = [_make_outspend(u) for u in mempool_base_urls]
-    btc_source = OutspendBtcClaimSource(outspend_fns=outspend_fns, funding_reader=btc_funding_reader)
+    btc_source = _build_btc_claim_source(http_session, mempool_base_urls, btc_funding_reader, btc_timeout_s)
     # RXD corroboration is ``rxd_corroborated`` (True only behind a real >= quorum MultiSourceRxdChainSource).
     # A single ETH RPC, if any, is single-source → its pages stay low-corroboration (#850 PR 10: the
     # disposition read marks them, and a repeated --eth-rpc-url builds a MultiSourceEthRpc).
@@ -212,13 +266,13 @@ def _build_executor(args: argparse.Namespace, stack: contextlib.AsyncExitStack) 
             else "",
         )
     else:
-        logger.info(
-            "autonomous refund DORMANT on %s (not audit-cleared) — ALERT-ONLY, broadcasts nothing", args.network
-        )
+        logger.info("autonomous refund DORMANT on %s (not audit-cleared) — it broadcasts nothing", args.network)
     return executor
 
 
-def _build_funding_reader(network: str, esploras: list[str], quorum: int) -> MultiSourceBtcFundingReader:
+def _build_funding_reader(
+    network: str, esploras: list[str], quorum: int, timeout_s: float | None = None
+) -> MultiSourceBtcFundingReader:
     """The BTC funding-depth + claim-depth reader, NETWORK-AWARE. Mainnet uses the three default 2-of-3
     Esplora endpoints. Any other network (signet/testnet) builds from the configured --mempool-base-url /
     --esplora-url, which MUST be that network's Esplora (e.g. ``https://mempool.space/signet``): the
@@ -229,14 +283,14 @@ def _build_funding_reader(network: str, esploras: list[str], quorum: int) -> Mul
     if network == "bc":
         # Mainnet: the three default endpoints, three registered domains (2-of-3). from_endpoints fails
         # closed if they ever resolve to < quorum distinct sources — no silent single-source above-dust arming.
-        return MultiSourceBtcFundingReader.default_mainnet(quorum=quorum)
+        return MultiSourceBtcFundingReader.default_mainnet(quorum=quorum, timeout_s=timeout_s)
     # Non-mainnet (signet/testnet) is a NO-REAL-VALUE test network and is typically 1-of-1, so it
     # explicitly accepts insufficient source diversity (allow_insufficient_diversity) and clamps the
     # effective quorum to the distinct-source count with a loud warning — the mainnet fail-closed above is
     # the one that guards real value.
     api_urls = [u.rstrip("/") + "/api" for u in esploras]
     return MultiSourceBtcFundingReader.from_endpoints(
-        api_urls, quorum=quorum, dust_cap_sats=10_000, allow_insufficient_diversity=True
+        api_urls, quorum=quorum, dust_cap_sats=10_000, allow_insufficient_diversity=True, timeout_s=timeout_s
     )
 
 
@@ -250,8 +304,23 @@ def _build_funding_reader(network: str, esploras: list[str], quorum: int) -> Mul
 DEFAULT_RXD_ELECTRUMX = default_endpoints("mainnet")
 
 
-async def _build_rxd_source(args: argparse.Namespace, stack: contextlib.AsyncExitStack) -> tuple[RxdChainSource, bool]:
+def _rxd_urls(args: argparse.Namespace) -> list[str]:
+    """The ElectrumX URLs a run uses: the ones given, else the defaults unless it is node-only."""
+    urls = list(args.rxd_electrumx_url or [])
+    if not urls and args.rxd_backend != "ssh-tr":
+        urls = list(DEFAULT_RXD_ELECTRUMX)
+    return urls
+
+
+async def _build_rxd_source(
+    args: argparse.Namespace,
+    stack: contextlib.AsyncExitStack,
+    electrumx_clients: list | None = None,
+) -> tuple[RxdChainSource, bool]:
     """Assemble the RXD chain source(s); return ``(source, corroborated)``.
+
+    Each ElectrumX client opened here is also appended to ``electrumx_clients`` when one is given,
+    so the autonomous claim uses the same connections.
 
     Composes (optionally) the operator's own ssh-tr node + any number of public ElectrumX endpoints,
     ONE SOURCE PER OPERATOR GROUP — by registered domain, or an operator pyrxd ships knowledge of
@@ -263,8 +332,10 @@ async def _build_rxd_source(args: argparse.Namespace, stack: contextlib.AsyncExi
     :class:`MultiSourceRxdChainSource` and ``corroborated=True`` (clears the single-source
     ``low_corroboration`` flag — the recurring v2 blocker); a single source stays ``corroborated=False``
     (the v1 alert-only posture). ssh-tr is read-only (no broadcast surface); ElectrumX websockets are
-    context-managed so the stack closes them on exit. Note: corroboration clears the low-corroboration
-    gate but does NOT lift the executor's dust cap or the mainnet ``audit_cleared`` gate.
+    context-managed so the stack closes them on exit. With ``--arm-claim``, a server that cannot be
+    connected at start is kept as a source, with a WARNING; without it, the start fails. Note:
+    corroboration clears the low-corroboration gate but does NOT lift the executor's dust cap or the
+    mainnet ``audit_cleared`` gate.
 
     FEWER SOURCES THAN ``--rxd-quorum`` REFUSES TO START, whatever the shortfall. It used to depend on
     the count: one effective source silently ran single-source while two against a quorum of three
@@ -294,14 +365,13 @@ async def _build_rxd_source(args: argparse.Namespace, stack: contextlib.AsyncExi
         sources.append(ElectrumRxdChainSource(SshTrRxdReader(ssh_host=args.ssh_host, container=args.ssh_container)))
         labels.append("your own node over ssh")
     # Public ElectrumX endpoints (repeatable). Default to the verified set unless this is a node-only run.
-    urls = list(args.rxd_electrumx_url or [])
+    urls = _rxd_urls(args)
     # What the URLs ARE, for the messages below: the flags the operator gave, or pyrxd's defaults.
     # A warning about "--rxd-electrumx-url values" on a run that passed none sent the reader to a
     # flag they never used.
     url_origin = "--rxd-electrumx-url values"
     using_defaults = False
-    if not urls and args.rxd_backend != "ssh-tr":
-        urls = list(DEFAULT_RXD_ELECTRUMX)
+    if urls and not args.rxd_electrumx_url:
         url_origin = "default RXD ElectrumX endpoints (no --rxd-electrumx-url given)"
         using_defaults = True
     # ONE SOURCE PER OPERATOR GROUP, by the one identity every quorum uses. `wss://h`, `wss://h:443`,
@@ -310,8 +380,26 @@ async def _build_rxd_source(args: argparse.Namespace, stack: contextlib.AsyncExi
     # permits an autonomous refund. A group's URLs go to ONE client, which races them — failover,
     # counted once.
     groups = group_by_source(u.strip() for u in urls)
+    # An armed claim reads and sends inside one tick, so one server that hangs must cost less there.
+    timeout = {"timeout": CLAIM_CLIENT_TIMEOUT_S} if args.arm_claim else {}
     for key, group_urls in groups:
-        client = await stack.enter_async_context(ElectrumXClient(group_urls, allow_insecure=args.allow_insecure))
+        client = ElectrumXClient(group_urls, allow_insecure=args.allow_insecure, **timeout)
+        try:
+            client = await stack.enter_async_context(client)
+        except TransportError:
+            # An armed tower starts without this server: the client connects again on each call.
+            # A TLS pin mismatch is not a TransportError, so it still stops the start.
+            if not args.arm_claim:
+                raise
+            stack.push_async_exit(client)
+            logger.warning(
+                "RXD source %s could not be connected at start; it is kept and tried again on each call",
+                describe_source(key),
+            )
+        if args.arm_claim:
+            client = BoundedElectrumXClient(client, CLAIM_CLIENT_TIMEOUT_S)
+        if electrumx_clients is not None:
+            electrumx_clients.append(client)
         sources.append(ElectrumRxdChainSource(client))
         labels.append(describe_source(key))
     # Say so when the list the operator wrote is not the quorum they meant: several URLs of one
@@ -492,6 +580,8 @@ _SUPPLIED_ATTR = "_supplied_policy_flags"
 #: Identity sentinel: argparse applies an action's default only when the dest is MISSING from the
 #: namespace, so a dest still holding this after a parse was not on the command line.
 _UNSET = object()
+#: The ``append`` flags among those whose presence is checked.
+_REPEATABLE_FLAGS = frozenset({"claim_fee_outpoint"})
 
 
 def _supplied_policy_flags(argv: Sequence[str] | None) -> frozenset[str]:
@@ -510,9 +600,121 @@ def _supplied_policy_flags(argv: Sequence[str] | None) -> frozenset[str]:
     ``test_presence_is_detected_for_every_measured_only_flag`` iterates the tuple, so a flag of
     another action type added to it fails loudly rather than quietly mis-reporting presence.
     """
-    seeded = argparse.Namespace(**{dest: _UNSET for dest in _MEASURED_ONLY_POLICY_FLAGS})
-    parsed = _build_parser().parse_args(argv, namespace=seeded)
-    return frozenset(dest for dest in _MEASURED_ONLY_POLICY_FLAGS if getattr(parsed, dest) is not _UNSET)
+    return _supplied_flags(argv, _MEASURED_ONLY_POLICY_FLAGS)
+
+
+def _supplied_flags(argv: Sequence[str] | None, dests: Sequence[str]) -> frozenset[str]:
+    """Which of *dests* are present on ``argv``: ``store``, ``store_true`` or ``append`` flags."""
+    # argparse appends to what the namespace already holds, so a repeatable flag starts from None.
+    absent = {dest: None if dest in _REPEATABLE_FLAGS else _UNSET for dest in dests}
+    parsed = _build_parser().parse_args(argv, namespace=argparse.Namespace(**absent))
+    return frozenset(dest for dest in dests if getattr(parsed, dest) is not absent[dest])
+
+
+#: The flags that configure the autonomous claim; each is refused without ``--arm-claim``.
+_CLAIM_FLAGS: tuple[str, ...] = (
+    "acknowledge_unaudited_swap_stack",
+    "rxd_network",
+    "claim_max_photons",
+    "claim_fee_wif_file",
+    "claim_fee_outpoint",
+    "claim_fee_cap_photons",
+    "claim_fee_max_input_photons",
+    "claim_context_dir",
+)
+_SUPPLIED_CLAIM_ATTR = "_supplied_claim_flags"
+
+
+def _esplora_urls(args: argparse.Namespace) -> list[str]:
+    """The Esplora URLs a run uses, exact repeats dropped and order kept."""
+    esploras = [args.mempool_base_url, *(args.esplora_url or [])]
+    # blockstream.info is a MAINNET endpoint — only auto-add it on mainnet (a signet/testnet run must
+    # point --mempool-base-url at that network's Esplora, e.g. https://mempool.space/signet).
+    if args.network == "bc" and len(esploras) == 1 and "blockstream.info" not in args.mempool_base_url:
+        esploras.append("https://blockstream.info")
+    return list(dict.fromkeys(esploras))
+
+
+def _is_remote_plaintext(url: str, scheme: str) -> bool:
+    url = url.strip()
+    return url.lower().startswith(scheme) and not _is_loopback_url(url)
+
+
+def _check_claim_args(args: argparse.Namespace, policy: MarginPolicy) -> str | None:
+    """Refuse a bad autonomous-claim configuration before any network I/O; return the fee wallet WIF
+    (``None`` when the claim is not armed).
+
+    The value-bearing rules key on ``--rxd-network`` (where the asset is), not on ``--network``
+    (Bitcoin's), and ``--accept-single-source`` / ``--auto-refund-on-single-source`` relax none of them.
+    """
+    if not args.arm_claim:
+        typed = sorted(getattr(args, _SUPPLIED_CLAIM_ATTR, ()))
+        if typed:
+            flags = ", ".join(f"--{d.replace('_', '-')}" for d in typed)
+            raise ValidationError(f"{flags} only apply with --arm-claim; add --arm-claim or drop them")
+        return None
+    if not args.acknowledge_unaudited_swap_stack:
+        raise ValidationError(
+            "--arm-claim needs --acknowledge-unaudited-swap-stack: the swap stack has had no external audit"
+        )
+    for flag, value in (
+        ("--claim-fee-wif-file", args.claim_fee_wif_file),
+        ("--claim-fee-outpoint", args.claim_fee_outpoint),
+        ("--claim-fee-cap-photons", args.claim_fee_cap_photons),
+    ):
+        if value is None:
+            raise ValidationError(f"--arm-claim needs {flag}")
+    for flag, number in (
+        ("--claim-fee-cap-photons", args.claim_fee_cap_photons),
+        ("--claim-fee-max-input-photons", args.claim_fee_max_input_photons),
+        ("--claim-max-photons", args.claim_max_photons),
+    ):
+        if number is not None and number <= 0:
+            raise ValidationError(f"{flag} must be a positive number of photons")
+    parse_fee_outpoints(args.claim_fee_outpoint)
+    urls = _rxd_urls(args)
+    if not urls:
+        raise ValidationError("--arm-claim needs --rxd-electrumx-url: the operator's own node cannot broadcast")
+    network = args.rxd_network
+    if network not in AUDIT_CLEARED_NETWORKS:  # the test ClaimExecutor itself applies
+        on = f"--arm-claim on --rxd-network {network}"
+        if args.claim_max_photons is None:
+            raise ValidationError(f"{on} needs --claim-max-photons (there is no default)")
+        if network == "mainnet" and args.network != "bc":
+            raise ValidationError(f"{on} needs --network bc, not {args.network!r}")
+        if not args.measured:
+            raise ValidationError(f"{on} needs --measured")
+        if policy.rxd_reorg_cost_per_block is None:
+            raise ValidationError(
+                f"{on} needs a reorg cost: --rxd-difficulty (with --rxd-usd-per-hash and --rxd-price-usd) "
+                "or --rxd-reorg-cost-per-block"
+            )
+        for flag, quorum in (("--quorum", args.quorum), ("--rxd-quorum", args.rxd_quorum)):
+            if quorum < 2:
+                raise ValidationError(f"{on} needs {flag} 2 or more")
+        if len(group_by_source(u.strip() for u in urls)) < 2:
+            raise ValidationError(
+                f"{on} needs ElectrumX servers of two operators: add an --rxd-electrumx-url of another one "
+                "(the node over ssh cannot broadcast, so it does not count)"
+            )
+        # With one source the BTC funding quorum is clamped to 1 (see _build_funding_reader).
+        if len(group_by_source(u.strip() for u in _esplora_urls(args))) < 2:
+            raise ValidationError(f"{on} needs Esplora servers of two operators: add an --esplora-url of another one")
+        # --allow-insecure does not lift this: whoever sits on the path of a plaintext connection can
+        # answer as that operator.
+        if any(_is_remote_plaintext(u, "ws://") for u in urls):
+            raise ValidationError(f"{on} refuses a ws:// server that is not on this machine: use wss://")
+        if any(_is_remote_plaintext(u, "http://") for u in _esplora_urls(args)):
+            raise ValidationError(f"{on} refuses an http:// Esplora that is not on this machine: use https://")
+    wif = read_secret_file(args.claim_fee_wif_file, label="--claim-fee-wif-file").strip()
+    try:
+        key_network = PrivateKey(wif).network
+    except Exception:
+        # No cause and no context: neither may carry the key into a traceback.
+        raise ValidationError("--claim-fee-wif-file does not hold a valid WIF") from None
+    if network == "mainnet" and key_network is not Network.MAINNET:
+        raise ValidationError("--claim-fee-wif-file holds a testnet WIF; --rxd-network mainnet needs a mainnet one")
+    return wif
 
 
 def _eth_finalization_window_s_from_args(args: argparse.Namespace) -> int | None:
@@ -757,7 +959,9 @@ def _build_parser() -> argparse.ArgumentParser:
     and therefore tell "the operator passed this" from "nobody passed anything" without a second
     copy of the defaults to keep in sync.
     """
-    p = argparse.ArgumentParser(description="HTLC swap watchtower (v1 alert-only, BTC)")
+    p = argparse.ArgumentParser(
+        description="HTLC swap watchtower: pages, and broadcasts only with --refund-spk or --arm-claim"
+    )
     p.add_argument("--records-dir", required=True, help="dir of SwapRecord JSON files to watch")
     p.add_argument(
         "--rxd-backend", choices=("electrumx", "ssh-tr"), default="electrumx", help="primary RXD chain source"
@@ -803,7 +1007,9 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="per-tick watchdog budget; a tick exceeding it is cut short and writes no heartbeat, so a "
-        "persistently slow source shows up as staleness (defaults to 4x poll interval). Keep it plus "
+        "persistently slow source shows up as staleness, and the next tick goes on from the swap it was cut in, "
+        "or the one after it when that swap was the first of its tick (defaults to 4x poll interval, at least 30 s, or "
+        f"{CLAIM_TICK_DEFAULT_S:g} s with --arm-claim). Keep it plus "
         "--poll-interval-s under --deadman-max-silence-s, or one slow tick false-pages the tower DOWN",
     )
     p.add_argument("--poll-interval-s", type=float, default=30.0)
@@ -1028,6 +1234,45 @@ def _build_parser() -> argparse.ArgumentParser:
         "source's 'not locked' or 'unspent' then pages instead of broadcasting. Separate from "
         "--accept-single-source, which only lets the tower start",
     )
+    claim = p.add_argument_group(
+        "autonomous claim (off by default)",
+        "Claim the Radiant covenant of a BTC swap with a hot fee key. Plain RXD only.",
+    )
+    claim.add_argument("--arm-claim", action="store_true", help="broadcast the covenant claim when it is due")
+    claim.add_argument(
+        "--acknowledge-unaudited-swap-stack",
+        action="store_true",
+        help="required with --arm-claim: the swap stack has had no external audit",
+    )
+    claim.add_argument(
+        "--rxd-network",
+        choices=("mainnet", "testnet", "regtest"),
+        default="mainnet",
+        help="the Radiant network the claim is made on (--network is Bitcoin's)",
+    )
+    claim.add_argument(
+        "--claim-max-photons",
+        type=int,
+        help="largest swap amount claimed automatically (required on mainnet and testnet; no default)",
+    )
+    claim.add_argument("--claim-fee-wif-file", help="0600 file holding the WIF of a wallet used only for claim fees")
+    claim.add_argument(
+        "--claim-fee-outpoint",
+        action="append",
+        metavar="TXID:VOUT",
+        help=f"an output of the fee wallet to pay claim fees with (repeat, 1 to {MAX_FEE_OUTPOINTS}); no other "
+        "output of the wallet is used",
+    )
+    claim.add_argument(
+        "--claim-fee-cap-photons", type=int, help="most photons of fee inputs this process hands out in total"
+    )
+    claim.add_argument(
+        "--claim-fee-max-input-photons",
+        type=int,
+        default=50_000_000,
+        help="largest named fee output used (a claim pays its whole fee input to the miner)",
+    )
+    claim.add_argument("--claim-context-dir", help="dir of <swap_id>.claim.json files (default: --records-dir)")
     return p
 
 
@@ -1042,6 +1287,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """
     args = _build_parser().parse_args(argv)
     setattr(args, _SUPPLIED_ATTR, _supplied_policy_flags(argv))
+    setattr(args, _SUPPLIED_CLAIM_ATTR, _supplied_flags(argv, _CLAIM_FLAGS))
     return args
 
 
@@ -1113,6 +1359,7 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     policy = _policy_from_args(args)
     _report_claim_reserves(policy, requested_inclusion_blocks=args.rxd_claim_inclusion)
+    claim_wif = _check_claim_args(args, policy)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -1124,18 +1371,7 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
     # free second source so corroboration is ON out of the box (red-team MEDIUM). Detection is
     # any-of, so a repeated host costs nothing there; the funding QUORUM built from this list counts
     # by source (`MultiSourceBtcFundingReader.from_endpoints` -> `source_key`), not by this dedupe.
-    esploras = [args.mempool_base_url, *(args.esplora_url or [])]
-    # blockstream.info is a MAINNET endpoint — only auto-add it on mainnet (a signet/testnet run must
-    # point --mempool-base-url at that network's Esplora, e.g. https://mempool.space/signet).
-    if args.network == "bc" and len(esploras) == 1 and "blockstream.info" not in args.mempool_base_url:
-        esploras.append("https://blockstream.info")
-    _seen: set[str] = set()
-    _deduped: list[str] = []
-    for url in esploras:
-        if url not in _seen:
-            _seen.add(url)
-            _deduped.append(url)
-    esploras = _deduped
+    esploras = _esplora_urls(args)
 
     # Anti-silent-failure defaults (red-team MEDIUM): without a webhook AND a heartbeat file, paging
     # is log-only and the cross-process dead-man's-switch is DISABLED. Warn loudly at startup.
@@ -1148,8 +1384,9 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
 
     # Boot-time timing-safety preflight (config-only, no chain reads). Fail fast on a footgun config
     # rather than false-paging (or paging too late) in production — see docs/runbooks/watchtower-operations.md.
+    least_tick_s = CLAIM_TICK_DEFAULT_S if args.arm_claim else 30.0
     effective_tick_timeout = (
-        args.tick_timeout_s if args.tick_timeout_s is not None else max(4.0 * args.poll_interval_s, 30.0)
+        args.tick_timeout_s if args.tick_timeout_s is not None else max(4.0 * args.poll_interval_s, least_tick_s)
     )
     timing_problems = preflight_timing(
         poll_interval_s=args.poll_interval_s,
@@ -1164,12 +1401,40 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
         logger.error("refusing to start on a timing-unsafe config (fix the errors above)")
         return 2
 
-    reader = _build_funding_reader(args.network, esploras, args.quorum)
+    # An armed claim reads and sends inside one tick, so one source that hangs must cost less there.
+    btc_timeout_s = CLAIM_CLIENT_TIMEOUT_S if args.arm_claim else None
+    reader = _build_funding_reader(args.network, esploras, args.quorum, timeout_s=btc_timeout_s)
     async with contextlib.AsyncExitStack() as stack:
         http_session = await stack.enter_async_context(aiohttp.ClientSession())
-        rxd_source, rxd_corroborated = await _build_rxd_source(args, stack)
+        electrumx_clients: list = []
+        rxd_source, rxd_corroborated = await _build_rxd_source(args, stack, electrumx_clients)
         eth_source = await _build_eth_source(args, stack)
-        executor = _build_executor(args, stack)  # None → ALERT-ONLY; armed only on a cleared network
+        refunder = _build_executor(args, stack)  # None unless --refund-spk
+        claimer: ArmedClaimExecutor | None = None
+        tick_budget = effective_tick_timeout
+        if claim_wif is not None:
+            arm = functools.partial(
+                build_claim_executor,
+                wif=claim_wif,
+                clients=electrumx_clients,
+                network=args.rxd_network,
+                fee_outpoints=args.claim_fee_outpoint,
+                fee_cap_photons=args.claim_fee_cap_photons,
+                fee_max_input_photons=args.claim_fee_max_input_photons,
+                context_dir=args.claim_context_dir or args.records_dir,
+                claim_status_source=_build_btc_claim_source(http_session, esploras, reader, btc_timeout_s),
+                claim_bytes_source=_ClaimBytesFromAny(http_session, esploras),
+                policy=policy,
+                max_claim_photons=args.claim_max_photons,
+                accept_single_source=args.accept_single_source and args.rxd_network in AUDIT_CLEARED_NETWORKS,
+                rxd_depth_corroborator=rxd_source if isinstance(rxd_source, MultiSourceRxdChainSource) else None,
+            )
+            claimer = ArmedClaimExecutor(arm, arm_timeout_s=min(ARM_TIMEOUT_S, 0.75 * tick_budget))
+            warn_small_tick_budget(tick_budget)
+            await claimer.try_arm(startup=True)
+        executor: Executor | None = refunder
+        if claimer is not None:
+            executor = claimer if refunder is None else CompositeExecutor(refunder, claimer)
         reconciler = build_reconciler(
             records_dir=args.records_dir,
             rxd_source=rxd_source,
@@ -1185,6 +1450,7 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
             legacy_unresolved_page_after_s=args.legacy_unresolved_page_after_s,
             btc_network=args.network,
             unrecorded_fund_grace_blocks=args.unrecorded_fund_grace_blocks,
+            btc_timeout_s=btc_timeout_s,
         )
         # Wire the un-ACK'd CRITICAL count into the heartbeat. Without this the emitted beat
         # carries no `unacked_critical` key at all, so an external escalation monitor has
@@ -1208,7 +1474,7 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
         # Drain the operator ACK inbox once per tick, before the reconciler decides. An ACK is
         # never double-consumed (FileAckInbox.drain renames the inbox aside atomically); one written
         # in the instant around the rename can be dropped, and its page keeps firing (see drain).
-        on_tick_start: Callable[[], None] | None = None
+        tick_hooks: list[Callable[[], None]] = []
         if args.ack_inbox:
             acking_alerter = _require_acking_alerter(alerter, args.ack_inbox)
             ack_inbox = FileAckInbox(args.ack_inbox)
@@ -1216,19 +1482,37 @@ async def _amain(argv: Sequence[str] | None = None) -> int:
             def _drain_acks() -> None:
                 apply_acks(acking_alerter, ack_inbox.drain())
 
-            on_tick_start = _drain_acks
+            tick_hooks.append(_drain_acks)
+        if claimer is not None:
+            warned: set[str] = set()
 
-        tick_budget = args.tick_timeout_s if args.tick_timeout_s is not None else max(4.0 * args.poll_interval_s, 30.0)
+            def _claim_tick() -> None:
+                claimer.new_tick()
+                warn_missing_contexts(args.records_dir, args.claim_context_dir or args.records_dir, warned)
+
+            tick_hooks.append(_claim_tick)
+        on_tick_start: Callable[[], None] | None = None
+        if tick_hooks:
+
+            def on_tick_start() -> None:
+                for hook in tick_hooks:
+                    hook()
+
         rxd_desc = (
             ", ".join(redacted_url(u) for u in (args.rxd_electrumx_url or []))
             if args.rxd_backend == "electrumx"
             else f"ssh-tr:{args.ssh_host}/{args.ssh_container}"
         )
-        mode = (
-            "autonomy configured (armed/dormant per the status line above)"
-            if executor is not None
-            else "ALERT-ONLY (broadcasts nothing)"
-        )
+        acts: list[str] = []
+        if refunder is not None:
+            acts.append("autonomous refund configured (armed or dormant per the status line above)")
+        if claimer is not None:
+            acts.append(
+                f"autonomous claim armed on {args.rxd_network}"
+                if claimer.armed
+                else f"autonomous claim requested on {args.rxd_network}, NOT ARMED yet (tried again when due)"
+            )
+        mode = "; ".join(acts) if acts else "ALERT-ONLY (broadcasts nothing)"
         logger.info(
             "watchtower started: records=%s rxd=%s mempool=%s poll=%.0fs network=%s — %s",
             args.records_dir,

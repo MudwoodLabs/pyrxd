@@ -128,6 +128,15 @@ async def test_rxd_source_lookup_error_yields_none():
     assert await src.covenant_confirmations("ab" * 32 + ":0") is None
 
 
+async def test_rxd_source_timeout_from_a_custom_client_is_no_answer():
+    class _Silent(FakeRxdClient):
+        async def get_transaction_verbose(self, txid):
+            raise TimeoutError
+
+    with pytest.raises(TimeoutError):
+        await ElectrumRxdChainSource(_Silent(200)).covenant_confirmations("ab" * 32 + ":0")
+
+
 # --- OutspendBtcClaimSource -----------------------------------------------
 
 

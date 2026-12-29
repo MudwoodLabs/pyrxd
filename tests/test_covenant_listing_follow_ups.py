@@ -21,7 +21,7 @@ import pytest
 from pyrxd.gravity.capped_fee_source import CappedFeeWalletSource
 from pyrxd.gravity.htlc_covenant import build_htlc_covenant_rxd
 from pyrxd.gravity.htlc_spend import FeeInput
-from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg, SecondOpinionTxid
+from pyrxd.gravity.radiant_leg import RadiantChainIO, RadiantCovenantLeg, SecondOpinionTxid, UnlistedOutpoint
 from pyrxd.gravity.swap_coordinator import MarginPolicy, SwapCoordinator
 from pyrxd.gravity.swap_state import SwapRecord, SwapState
 from pyrxd.gravity.watch import ClaimExecutor, ExecOutcome
@@ -1160,6 +1160,31 @@ async def test_a_mismatch_at_the_limit_beside_a_held_claim_says_both_are_re_sent
     assert swap.sent()[before:] == [first, second]
 
 
+@pytest.mark.parametrize("without", [1, 2])
+async def test_a_mismatch_at_the_limit_promises_a_rebuild_only_where_one_can_follow(monkeypatch, without: int) -> None:
+    """Near the deadline, with one or two servers answering without the output."""
+    chain = _Chain()
+    swap = await _Swap().open(chain, _pool(8), second_opinion_resend_ticks=1)
+    real = swap.leg.chain_io.find_covenant_utxo
+
+    async def find(*a: Any, **k: Any) -> Any:
+        outpoint, value, height = await real(*a, **k)
+        return UnlistedOutpoint(outpoint, without=without, failed=1), value, height
+
+    monkeypatch.setattr(swap.leg.chain_io, "find_covenant_utxo", find)
+    texts: list[str] = []
+    for n in range(2):  # two claims, each built on a new block
+        chain.age(await _near_blocks(swap) + n)
+        chain.mis_echo_next = True
+        texts.append((await swap.tick())[1])
+    assert len(set(swap.sent())) == 2
+    assert "until the next block, then rebuilding" in texts[0]
+    assert ("then rebuilding" in texts[1]) == (without == 1), texts[1]
+    chain.age(await _near_blocks(swap) + 2)
+    await swap.tick()
+    assert len(set(swap.sent())) == (3 if without == 1 else 2)
+
+
 # --------------------------------------------------------------------------- the held re-send's page
 
 
@@ -1170,7 +1195,7 @@ async def test_a_mismatch_at_the_limit_beside_a_held_claim_says_both_are_re_sent
         ("refused", "held claim refused by every server"),
         ("transport", "held claim re-send failed"),
         ("mismatch", "held claim re-send echo mismatch"),
-        ("second-only", "held only by a second-opinion server"),
+        ("second-only", "held on one server's word only"),
         ("taken", "held claim now taken by the broadcast client"),
     ],
 )
