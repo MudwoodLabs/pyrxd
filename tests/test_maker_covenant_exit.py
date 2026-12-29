@@ -281,6 +281,34 @@ async def test_a_counter_leg_claim_on_record_refuses_the_send(how):
     assert _broadcasts(swap) == 0 and coord.persisted == []
 
 
+def _counter_refunded() -> CounterDispositionRecord:
+    return CounterDispositionRecord(
+        kind="refunded", block_number=10, block_hash="cd" * 32, tx_hash="ab" * 32, sources=("a",), single_source=False
+    )
+
+
+async def test_both_locked_with_a_counter_refund_on_record_ends_at_mutual_refund():
+    """A recorded counter-leg REFUND is not a claim: p was not revealed by it. So once the covenant
+    refund is buried (one block here, the leg's minimum), both legs are refunded."""
+    swap = _Swap()
+    txid = swap.chain.add(swap.refund_tx(), height=swap.chain.tip)
+    rec = SwapRecord(state=SwapState.BOTH_LOCKED, terms=swap.terms)
+    rec = dataclasses.replace(rec, counter_disposition=_counter_refunded())
+    coord = swap.coordinator(record=rec, pin=True)
+    rec = await coord.reconcile_covenant()
+    assert rec.state is SwapState.MUTUAL_REFUND and rec.asset_refund_txid == txid and _broadcasts(swap) == 0
+
+
+async def test_a_counter_refund_on_record_does_not_refuse_the_covenant_refund():
+    """The honest side of the refusal above: only a recorded claim means a refund would take both legs."""
+    swap = _Swap()
+    rec = SwapRecord(state=SwapState.BTC_LOCKED, terms=swap.terms)
+    rec = dataclasses.replace(rec, counter_disposition=_counter_refunded())
+    coord = swap.coordinator(record=rec, pin=True)
+    await coord.maker_refund_covenant()
+    assert _broadcasts(swap) == 1 and coord.record.asset_refund_txid is not None
+
+
 async def test_both_locked_with_a_counter_claim_on_record_does_not_read_as_mutual_refund():
     swap = _Swap()
     swap.chain.add(swap.refund_tx(), height=swap.chain.tip)

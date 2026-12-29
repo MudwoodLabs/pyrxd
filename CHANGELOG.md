@@ -138,11 +138,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   already has) a claim. An attempt that builds no claim (an exhausted pool, a fee input below
   the relay floor, a failed covenant read) is not counted. A settled swap whose covenant one server
   still lists can still use two fee inputs, and a swap claimed during the run three, counting the real
-  claim, so size the fee cap for three inputs per live swap, two per settled swap whose record is still
-  open, and every named output that may already be spent. A claim that stays unmined near the deadline
-  can use one more for each block. Two operators
-  wrong at once about a live covenant can stop new fee inputs for it after two untaken claims.
-  The page says the covenant was not shown
+  claim. When fewer than two operators answer without a spent covenant (one of two still lists it, or
+  no listing of it can be read), a swap whose claim this run has not marked as accepted can use many
+  more: two, then at least one for each new block near its deadline. So before a restart set a settled
+  swap's record to `completed`, or move it out of the records directory, and size the fee cap for three
+  inputs per live swap (enough with three or more operators that answer, not with two) and every named
+  output that may already be spent. A claim that stays unmined near the deadline can use one more for
+  each block. Two operators wrong at once about a live covenant can stop new fee inputs for it after
+  two untaken claims. The page says the covenant was not shown
   unspent and may already be spent. The count is in memory, so a restart starts it again.
   A claim only a second-opinion server took is counted by the listing read made for its build,
   not the executor's earlier read.
@@ -213,7 +216,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   record of a different swap is parsed for its hashlock and otherwise left alone: never written or
   moved. The first write moves this swap's record in four steps, after each of which it reads back as
   the same record: the old bytes are copied to the new name (created exclusively, so two first writers
-  cannot put old bytes over a newer record), its abandon note is copied beside it, the old bytes are
+  cannot put old bytes over a newer record), its abandon note is copied beside it (where the
+  filesystem has hard links), the old bytes are
   kept as `<--keys-out>.swaprec.json.migrated-<H>` (`-2`, `-3` and so on if that name is taken), and
   the old file is replaced by a marker, a JSON list naming the new file. A record written to the old
   file before that replacement re-reads it refuses the move; one written in the moment between the
@@ -223,12 +227,36 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one; a marker that names a swap whose new file is missing refuses too.
 
   **The two-host runners refuse a changed hashlock.** They take `H` from `envelope.json`, which the
-  counterparty writes. If this host has no record for that `H` while the same `--local-out` holds the
-  record of another swap that is not finished (or one that cannot be read or is missing where the
-  marker says it is), every phase that reads the record refuses and sends nothing, as 0.30 did. A
-  maker's swap counts as not finished even once it has claimed, or refunded through `--phase refund`
-  (its record ends at `secret_revealed` or `asset_refunded_taker_acts`), so give each two-host swap its
-  own `--local-out`; the maker's `--phase envelope` makes the same check before it publishes.
+  counterparty writes. If this host has no record for that `H` while the same `--local-out` holds
+  the record of another swap that is not finished (or one that cannot be read or is missing where
+  the marker says it is), every phase that reads the record refuses and sends nothing, as 0.30 did.
+  A maker's swap counts as not finished even once it has claimed, or refunded through `--phase
+  refund` (its record ends at `secret_revealed` or `asset_refunded_taker_acts`), so give each
+  two-host swap its own `--local-out`; the maker's `--phase envelope` makes the same check before it
+  publishes. When a taker records its intent to fund (a `negotiated` record naming no deployed
+  contract or signed BTC funding transaction), the check and the write are one step, under a lock on
+  the records' directory (`.pyrxd-swap-records.lock`, which pyrxd never deletes), so two funds
+  started together cannot both pass. Do not delete it while a runner is running: a deletion is not
+  always noticed, and two funds can then pass. It waits up to 10 s for the lock, then refuses with
+  nothing sent; on a filesystem without file locks that write is refused. The maker's writes take no
+  lock. A second run of the same swap from the same name is refused at that write when the record
+  already shows the first run's fund (a pending deploy or signed BTC funding transaction, or a later
+  state): the record is kept, and the swap is continued from it. When the record already holds
+  exactly what would be written, it is not rewritten; the directory must still take a new file. When
+  it differs (it names no role, it is still at the old path, its terms are different), it is
+  rewritten, and a fund the first run records in that same moment can still be lost from it; one
+  naming another role is refused. The lock file is mode 600, so give each user on a shared machine
+  a directory of their own.
+
+  **One hashlock is not funded from two names in one directory.** Unless it is resuming an
+  interrupted fund, `--phase fund` refuses when the directory holds a record of the same `H` under
+  another `--local-out` name, in any state (a record that names the maker role passes: a one-host
+  dry run keeps both roles' files together), a moved-record marker naming `H` whose record is
+  missing, or a damaged `<other>.swaprec.json` that contains `H` in hex, or a `<other>.swaprec.json`
+  file that cannot be opened. A damaged file there that opens and does not show `H` is not seen. So
+  after copying `--local-out` to a new name in the same directory for a second swap, that swap
+  cannot be funded again from the old name while the new name's record is there. A copy in another
+  directory or on another host is not seen.
 
   **pyrxd 0.30 and earlier read only the old path.** Where the old path holds the marker, the record
   sinks of pyrxd 0.24 to 0.30 refuse to load it or write over it ("is a list, not an object") rather
@@ -244,7 +272,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   this version recorded. If the old path holds another swap's record, a swap from that `--keys-out`
   cannot be taken back to 0.30 by copying files; finish it on this version. An abandon note written
   after such a rollback is carried back by the next write only if no note already exists beside the
-  `<H>` record.
+  `<H>` record and the filesystem has hard links.
 
   An old-path file that cannot be read, or whose hashlock is not 32 bytes of hex, refuses every read
   and write of every swap run from that `--keys-out` until it is inspected, because whose record it is
@@ -252,8 +280,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `O_EXCL`: a write that fails before its whole payload is in removes its file, but a crash mid-copy
   can leave it torn, and a reader during the write finds it empty or partial and refuses it (a second
   read then succeeds). A torn record copy or marker is refused by every read until it is inspected (a
-  torn marker blocks every swap from that `--keys-out`); a torn abandon note or kept copy is not
-  detected. A watchtower whose `--records-dir` is the runner's own directory keys a swap by its file
+  torn marker blocks every swap from that `--keys-out`); a torn kept copy is not detected. The abandon
+  note is not copied there at all: it stays beside the old path, with a warning that names it.
+  A watchtower whose `--records-dir` is the runner's own directory keys a swap by its file
   name, so it sees a moved swap under a new id (and no longer finds that swap's `.refund.json` and
   `.claim.json` sidecars under the old id), and it pages for the marker as an unreadable record; the
   documented layout (a separate records directory) is not affected. The fund lock (`FileFundLock`) is
