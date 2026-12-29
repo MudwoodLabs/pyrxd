@@ -506,7 +506,7 @@ dev = [
 test = [
     "bandit[toml]>=1.9.4,<2.0.0",
     "check-manifest==0.51",
-    "pre-commit==4.6.2",
+    "pre-commit==4.7.0",
     "pytest>=9.2.0",
     "pytest-cov==7.1.0",
     "pytest-github-actions-annotate-failures",
@@ -514,7 +514,7 @@ test = [
     "pytest-runner",
     # `-n auto` for the offline suite in CI (`ci.yml`) and `task test` / `task coverage-overall`.
     "pytest-xdist==3.9.0",
-    "shellcheck-py==0.11.0.1",
+    "shellcheck-py==0.12.0.1",
     # ETH counter-chain integration suites (tests/test_xchain_eth_*.py) drive a live anvil node
     # through web3. Previously undeclared: the suites were importable only if a developer happened
     # to have web3 installed, so they silently skipped. web3 caps websockets<16.0.0 — see the
