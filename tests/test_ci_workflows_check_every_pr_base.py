@@ -95,7 +95,9 @@ _PENDING_REQUIRED_CHECKS: dict[str, str] = {}
 #: Checks guarded exactly like the required ones (every PR base, no path filter) that branch
 #: protection does NOT require yet. REVIEWED, like `_REQUIRED_CHECKS`. A check that
 #: must run on every PR before it is made required belongs here, then moves up.
-_GUARDED_NOT_YET_REQUIRED: tuple[str, ...] = ()
+_GUARDED_NOT_YET_REQUIRED: tuple[str, ...] = (
+    "commit trailers",  # funnel.yml, N9; to be made required once this job is on main
+)
 
 #: A condition that reads the PR's base branch can reintroduce the filter one level down.
 _BASE_REF_IN_CONDITION = re.compile(r"\bbase_ref\b|pull_request\.base\.ref\b")
