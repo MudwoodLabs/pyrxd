@@ -678,7 +678,7 @@ class _TwoHostRecordSink(JsonFileRecordSink):
 
     def recorded_under_another_name(self) -> str | None:
         """Why this hashlock may not be FUNDED from this ``--local-out``: the directory holds a record
-        of it under another name, whose role is not the maker's (a one-host dry run keeps both roles'
+        of it under another name that does not name the maker role (a one-host dry run keeps both roles'
         files in one directory), a marker saying such a record moved to a file that is missing, or a file
         at another name's old path that does not load and has this H in hex in it, or is a regular file
         that cannot be opened.
@@ -754,18 +754,41 @@ class _TwoHostRecordSink(JsonFileRecordSink):
                 has_own = self.load() is not None
             except (ValidationError, NetworkError):
                 has_own = True
+            if has_own:
+                found = f"{found}, and this name has its own: {self.found_at}"
+            if raw.get("state") in {state.value for state in TERMINAL_STATES}:
+                return (
+                    f"{found}. Nothing was sent. That swap is finished: its hashlock may not be funded again. Agree "
+                    "a new swap with a fresh hashlock. Keep that record: a claim or refund of that swap may still "
+                    "need it."
+                )
+            found = f"{found}. Nothing was sent."
+            if raw.get("role") is None:  # in a one-host dry run it may be the maker's
+                found = (
+                    f"{found} That file names no role. If it is the maker's (a one-host dry run), move the taker's "
+                    "--local-out file, its records and its .seen.sqlite files to a directory of their own. Otherwise:"
+                )
             if has_own:  # "run it from the other name" would loop: that name would point back here
                 return (
-                    f"{found}, and this name has its own: {self.found_at}. Nothing was sent. There are two "
-                    "records of this swap: continue with the one that shows the fund. If neither shows one, "
-                    "move one of them out of this directory, with the .swaprec.json marker beside it if that says "
-                    "it moved."
+                    f"{found} There are two records of this swap: continue with the one that shows the fund. If "
+                    "neither shows one, move one of them out of this directory, with the .swaprec.json marker beside "
+                    "it if that says it moved."
                 )
-            return (
-                f"{found}. Nothing was sent. Run this swap with --local-out {base.parent / other}, "
+            advice = (
+                f"{found} Run this swap with --local-out {base.parent / other}, "
                 "the one that file is beside: funding it from two names could lock two counter legs. If "
                 f"{base.parent / other} was renamed to {base}, rename that --local-out file back."
             )
+            bare = raw.get("state") == SwapState.NEGOTIATED.value and not (
+                raw.get("pending_counter_contract") or raw.get("pending_btc_funding_tx")
+            )
+            if bare:  # that run may have reserved H in its seen store and stopped there
+                advice += (
+                    ' If that run is refused as "free-option / preimage-replay", an earlier fund from there stopped '
+                    "after reserving the hashlock. That record shows no transaction, and this hashlock cannot be "
+                    "funded any more: agree a new swap with a fresh hashlock."
+                )
+            return advice
         return None
 
 
