@@ -273,24 +273,29 @@ one that gets used costs one refused claim attempt and its value against the cap
 fewer than two operators list the good outputs while the tower arms (one is down or hides them, or the
 wallet's listing is too long to read), spent outputs can come first.
 
-**Name and let the cap cover three outputs for each live swap, eight for each settled swap whose
-record is still open, plus every named output that may already be spent.** For example, two live
-swaps and one settled swap need fourteen unspent outputs under the cap. One server that refuses
-claims and keeps listing a covenant after it is spent can make a live swap use three (counting the
-claim that is mined) and a settled one two.
+**Close the record of every settled swap, at the latest before you start or restart the tower.** First
+check on chain that the claim of the *covenant*, the one that pays you, is mined and buried (the
+maker's claim of the BTC is not enough), and that no runner is still working on that swap. Then set
+`"state"` in its `<swap_id>.json` to `completed`, or move that file out of the records directory. The
+tower then does not read the swap: it takes no fee input for it, and it no longer pages about it.
+`secret_revealed` is not enough: the tower still reads that record as open. The tower reads the
+directory again on every tick, so this needs no restart. Do it soon for a swap you claimed yourself,
+and for one the tower claimed: a tower that is restarted by a crash forgets which claims it sent.
 
-A settled swap uses more when all of these hold: fewer than two operators answer with a listing that
-does not have its covenant, fewer than two still list it, and this run of the tower did not send the
-claim that was taken (after a restart, say). For example, no operator's listing of it can be read. The
-tower then cannot tell that the covenant is spent. It takes two inputs, then one for each new block
-near that swap's deadline, and none after. At the default fee policy that is six blocks, so eight
-inputs in all with one tick in each block (measured with fakes). A block that takes more than ten turns
-of the swap adds one for every ten turns, so eight is not an upper limit; only the cap is.
+**Then name and let the cap cover three outputs for each live swap, plus every named output that may
+already be spent.** For example, two live swaps need six unspent outputs under the cap. One server that
+refuses claims and keeps listing a covenant after it is spent can make a live swap use three (counting
+the claim that is mined), and a settled one whose record is still open two.
 
-**The cheaper way: update a settled swap's record before you restart.** Once the claim that pays you
-is mined and buried, set `"state"` in its `<swap_id>.json` to `completed`, or move that file out of
-the records directory. The tower then does not read the swap and takes no input for it, so count
-nothing for it. `secret_revealed` is not enough: the tower still reads that record as open.
+**A settled swap whose record you leave open has no safe number if this run of the tower did not send
+its claim.** When fewer than two operators answer with a listing that does not have its covenant, and
+fewer than two still list it (no listing of it can be read, for example), the tower cannot tell that
+the covenant is spent. It takes two inputs. Then, in the last six blocks in which it may still claim
+(at the default fee policy), it takes one for each new block and one more for about every ten turns
+that a block lasts, and none after that. That is eight with one tick in each block (measured with
+fakes). At the default 30 s poll a 300 s block is already about ten turns, so expect more than eight.
+Those inputs come out of the same cap, so a live swap that falls due later can be left without one, and
+is then paged.
 
 | Swap | Inputs used beside that server when it is the first one named |
 |---|---|

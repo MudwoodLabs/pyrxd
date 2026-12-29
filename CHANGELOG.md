@@ -138,11 +138,11 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   already has) a claim. An attempt that builds no claim (an exhausted pool, a fee input below
   the relay floor, a failed covenant read) is not counted. A settled swap whose covenant one server
   still lists can still use two fee inputs, and a swap claimed during the run three, counting the real
-  claim. A settled swap can use eight or more when fewer than two operators answer without its
-  covenant, for example after a restart when no listing of it can be read. So size the fee cap for
-  three inputs per live swap, eight per settled swap whose record is still open, and every named output
-  that may already be spent. Setting a settled swap's record to `completed`, or moving it out of the
-  records directory, before a restart avoids its share. A claim that stays unmined near the deadline
+  claim. A settled swap whose record is left open across a restart can use many more when fewer than
+  two operators answer without its covenant (no listing of it can be read, for example): two, then at
+  least one for each new block near its deadline. So before a restart set a settled swap's record to
+  `completed`, or move it out of the records directory, and size the fee cap for three inputs per live
+  swap and every named output that may already be spent. A claim that stays unmined near the deadline
   can use one more for each block. Two operators
   wrong at once about a live covenant can stop new fee inputs for it after two untaken claims.
   The page says the covenant was not shown
