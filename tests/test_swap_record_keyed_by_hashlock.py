@@ -1445,8 +1445,13 @@ def test_a_later_state_takes_no_lock(tmp_path: Path, monkeypatch) -> None:
 def test_the_lock_is_released_after_a_write_a_refusal_and_a_cancel(tmp_path: Path, monkeypatch) -> None:
     mod, first = _guarded(tmp_path / "local.json", H_A)
     second = mod.two_host_record_sink(tmp_path / "local.json", H_B)
-    asyncio.run(first(_bare(H_A)))
-    assert _lock_file(tmp_path).exists() and _lock_is_free(tmp_path)
+    umask = os.umask(0)  # the most permissive: the mode is the runner's own, not the umask's
+    try:
+        asyncio.run(first(_bare(H_A)))
+    finally:
+        os.umask(umask)
+    assert stat.S_IMODE(_lock_file(tmp_path).stat().st_mode) == 0o600
+    assert _lock_is_free(tmp_path)
     with pytest.raises(ValidationError, match="different swap"):
         asyncio.run(second(_bare(H_B)))
     assert _lock_is_free(tmp_path)
@@ -1496,7 +1501,10 @@ def test_a_lock_that_cannot_be_taken_at_all_refuses(tmp_path: Path, monkeypatch,
         monkeypatch.setattr(fcntl, "flock", fails)
         says = "move the --local-out file, its records and its .seen.sqlite files"
     else:
-        says = "fix this and retry"
+        says = (
+            "fix this and retry. If it is another user's, move your --local-out file, its records and its "
+            ".seen.sqlite files to a directory of your own."
+        )
         real_open = os.open
 
         def fails(path, *a, **k):
@@ -1789,9 +1797,13 @@ def test_a_bare_write_over_a_record_past_its_intent_is_refused_without_the_lock(
     monkeypatch.setattr(mod, "_RECORDS_LOCK_WAIT_S", 0.1)
     with (
         _someone_else_holds_the_lock(tmp_path),
-        pytest.raises(ValidationError, match="already shows more than an intent to fund.*this run sent nothing"),
+        pytest.raises(
+            ValidationError, match="already shows more than an intent to fund.*this run sent nothing"
+        ) as raised,
     ):
         asyncio.run(sink(again))
+    assert "If it shows a fund, continue the swap from it" in str(raised.value)
+    assert f"intent to fund: {sink.path} (state " in str(raised.value)
     assert sink.path.read_bytes() == before
 
 
