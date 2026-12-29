@@ -178,7 +178,9 @@ class JsonFileRecordSink:
 
         1. the legacy bytes are copied to :attr:`path`, created EXCLUSIVELY, so two first writers
            cannot put old bytes over a record the other has already advanced;
-        2. its abandon note is copied beside the new path when there is one and none is there;
+        2. its abandon note is copied beside the new path when there is one and none is there. Where the
+           filesystem has no hard links it is NOT copied (see :meth:`_atomic_create`): it stays at the old
+           path, which is warned about, and the move goes on;
         3. the legacy bytes are copied to ``<legacy>.migrated-<H>`` (``-2``, ``-3`` … when taken, so an
            earlier copy is never replaced);
         4. the old file is re-read, and replaced by the marker only if it still holds those bytes; a
@@ -221,7 +223,17 @@ class JsonFileRecordSink:
                 raise NetworkError(f"could not read the abandon note {legacy_note}: {exc}") from exc
             if note is not None:
                 with contextlib.suppress(FileExistsError):
-                    self._atomic_create(self.abort_note_path, note, what="the abandon note")
+                    # No in-place fallback for the note: `write_abort_note` may replace this path at any
+                    # moment, and removing a partial copy by path would delete that writer's note.
+                    if not self._atomic_create(
+                        self.abort_note_path, note, what="the abandon note", in_place_fallback=False
+                    ):
+                        logger.warning(
+                            "swap record: the abandon note was not copied to %s (this filesystem has no hard "
+                            "links); it stays at %s",
+                            self.abort_note_path,
+                            legacy_note,
+                        )
         kept = None
         for n in range(1, 1000):
             candidate = self._kept_copy_path(n)
@@ -457,13 +469,15 @@ class JsonFileRecordSink:
             raise NetworkError(f"could not persist {what} to {target}: {exc}") from exc
 
     @staticmethod
-    def _atomic_create(target: Path, payload: bytes, *, what: str) -> None:
+    def _atomic_create(target: Path, payload: bytes, *, what: str, in_place_fallback: bool = True) -> bool:
         """Write *payload* to *target* only if *target* does not exist (``FileExistsError`` if it
         does), durably and mode 600: a temporary file, fsynced, then hard-linked into place. Where
         the filesystem has no hard links, an ``O_EXCL`` create written in place instead: a write
         that fails before the whole payload is in removes it, but a crash mid-write can leave it torn,
-        and a reader during the write sees it empty or partial (and refuses it). Other errors are
-        ``NetworkError``, as :meth:`_atomic_replace` raises."""
+        and a reader during the write sees it empty or partial (and refuses it). With
+        ``in_place_fallback=False`` there is no such create: without hard links nothing is written at
+        *target* and this returns ``False``; it returns ``True`` when it created *target*. Other errors
+        are ``NetworkError``, as :meth:`_atomic_replace` raises."""
         tmp = None
         try:
             fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".swaprec-", suffix=".tmp")
@@ -479,6 +493,8 @@ class JsonFileRecordSink:
             except OSError as exc:
                 if exc.errno not in _NO_HARD_LINKS:
                     raise
+                if not in_place_fallback:
+                    return False
                 xfd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 whole = False
                 try:
@@ -501,6 +517,7 @@ class JsonFileRecordSink:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
+            return True
         except FileExistsError:
             raise
         except Exception as exc:
