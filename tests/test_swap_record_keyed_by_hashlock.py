@@ -1672,12 +1672,12 @@ def test_a_bare_record_under_both_names_funds_from_neither(tmp_path: Path, other
     }[other_state]
     _put(other, _with_role(theirs, "taker"))
     mod, sink = _guarded(beside, H_C)
-    says = "That swap is finished" if other_state == "finished" else "two records of this swap"
+    says = "This hashlock was already used" if other_state == "finished" else "two records of this swap"
     for message in _refusal_of_both(mod, sink, _bare(H_C).terms):
         assert says in message
         assert str(swap_record_path(beside, H_C)) in message and str(swap_record_path(other, H_C)) in message
-        if other_state == "bare":
-            assert "out of this directory" in message
+        assert ("move one of them out of this directory" in message) is (other_state == "bare")
+        assert (_REUSED_HINT in message) is (other_state == "bare")
         assert "Run this swap with" not in message  # the other name would point back here
 
 
@@ -2500,7 +2500,7 @@ def test_a_file_named_for_the_hashlock_refuses_whatever_its_contents_name(tmp_pa
 
 # ── what the other-name refusal tells the operator to do ───────────────────────────────────────
 
-_REUSED_HINT = "this hashlock cannot be funded any more"
+_REUSED_HINT = "do not fund this hashlock; agree a new swap with a fresh hashlock."
 _FINAL_STATES = sorted(TERMINAL_STATES, key=lambda s: s.value)
 assert _FINAL_STATES, "no terminal state to check"
 
@@ -2546,9 +2546,11 @@ def test_a_fund_stopped_after_reserving_h_is_named_when_the_other_name_is_advise
     quoted = set()
     for message in _refusal_of_both(mod, sink, terms):
         assert f"Run this swap with --local-out {other}" in message and "Nothing was sent" in message
-        assert _REUSED_HINT in message and "shows no transaction" in message
+        assert _REUSED_HINT in message and "while no other fund of this swap is running" in message
+        assert "cannot be funded" not in message and "names no role" not in message
         quoted.add(message.split('refused as "')[1].split('"')[0])
     (words,) = quoted
+    assert words.strip()  # an empty quote would be "in" any refusal
 
     mod, sink, coord, btc, _ = _run_from(other, terms)  # follow the advice
     assert mod.prior_fund_record(sink, terms=terms) is not None
@@ -2578,19 +2580,20 @@ def test_a_record_that_shows_a_transaction_is_not_said_to_show_none(tmp_path: Pa
         terms = record.terms
     mod, sink = _guarded(tmp_path / "local.json", terms.hashlock)
     for message in _refusal_of_both(mod, sink, terms):
-        assert "Run this swap with --local-out" in message
-        assert _REUSED_HINT not in message and "shows no transaction" not in message
+        assert "Run this swap with --local-out" in message and "names no role" not in message
+        assert _REUSED_HINT not in message and "free-option" not in message
 
 
 @pytest.mark.parametrize("own", [False, True], ids=["no-own-record", "own-bare-record"])
 @pytest.mark.parametrize("role", ["taker", None], ids=["taker", "naming-no-role"])
 @pytest.mark.parametrize("state", _FINAL_STATES, ids=lambda s: s.value)
 @pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
-def test_a_finished_swap_under_another_name_says_to_agree_a_new_one(
+def test_a_used_hashlock_under_another_name_is_not_to_be_funded_again(
     tmp_path: Path, monkeypatch, script: str, state: SwapState, role: str | None, own: bool
 ) -> None:
     mod, args, terms, funded = _taker_fund_run(script, tmp_path, monkeypatch)
     other = Path(args.local_out).parent / "other.json"
+    # Hand-built: a runner's record at this state also holds a locator, which the refusal does not read.
     record = SwapRecord(state=SwapState.NEGOTIATED, terms=terms)
     _put(other, _with_role(dataclasses.replace(record, state=state), role))
     if own:
@@ -2598,40 +2601,126 @@ def test_a_finished_swap_under_another_name_says_to_agree_a_new_one(
     with pytest.raises(SystemExit, match="REFUSING taker --phase fund") as raised:
         asyncio.run(mod.taker_phase_fund(args))
     message = str(raised.value.code)
-    assert "That swap is finished" in message and "fresh hashlock" in message and "Nothing was sent" in message
-    assert str(swap_record_path(other, terms.hashlock)) in message
+    theirs = str(swap_record_path(other, terms.hashlock))
+    assert "This hashlock was already used: do not fund it again." in message and "Nothing was sent" in message
+    assert f"finish it with --local-out {other} and --phase claim or --phase abort, and keep {theirs}." in message
+    assert "Otherwise agree a new swap with a fresh hashlock." in message
     assert (str(swap_record_path(args.local_out, terms.hashlock)) in message) is own
-    for bad in ("Run this swap with --local-out", "continue with", "move one of them", "directory of their own"):
-        assert bad not in message
+    for bad in ("finished", "Run this swap with", "continue with", "move one of them", "directory of their own"):
+        assert bad not in message.replace(str(tmp_path), "D")
     assert funded == []
+    # Following it: the other name's record does not stop its own claim phase.
+    shared, sink = _guarded(other, terms.hashlock)
+    shared.refuse_by_persisted_state(sink, terms=terms, role="taker", phase="claim")
+
+
+_PAST_THE_INTENT = [s.value for s in SwapState if s not in TERMINAL_STATES and s is not SwapState.NEGOTIATED]
+_PAST_THE_INTENT += ["pending-contract", "pending-btc-funding"]
+assert len(_PAST_THE_INTENT) > 2, "no unfinished state past NEGOTIATED to check"
+
+
+def _other_that_shows_more_than_an_intent(tmp_path: Path, kind: str, role: str | None):
+    """``other.json``'s record of a swap past a bare intent to fund; returns its terms."""
+    other = tmp_path / "other.json"
+    if kind == "pending-btc-funding":
+        (tmp_path / "scratch").mkdir()
+        record = _interrupted_btc_fund(tmp_path / "scratch" / "one.json")[1].load_record()
+    elif kind == "pending-contract":
+        record = _rec(H_C)
+    else:
+        record = _record_at(H_C, SwapState(kind))
+    _put(other, _with_role(record, role))  # naming no role: what runners before 0.27 wrote
+    return record.terms
 
 
 @pytest.mark.parametrize("own", [False, True], ids=["no-own-record", "own-bare-record"])
-@pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
-def test_a_record_naming_no_role_may_be_the_makers_and_moving_the_takers_files_lets_the_fund_pass(
-    tmp_path: Path, monkeypatch, script: str, own: bool
+@pytest.mark.parametrize("kind", _PAST_THE_INTENT)
+def test_a_record_naming_no_role_past_the_intent_says_not_to_fund_again(tmp_path: Path, kind: str, own: bool) -> None:
+    other, local = tmp_path / "other.json", tmp_path / "local.json"
+    terms = _other_that_shows_more_than_an_intent(tmp_path, kind, None)
+    if own:
+        _put(local, _with_role(SwapRecord(state=SwapState.NEGOTIATED, terms=terms), "taker"))
+    mod, sink = _guarded(local, terms.hashlock)
+    theirs = str(swap_record_path(other, terms.hashlock))
+    for message in _refusal_of_both(mod, sink, terms):
+        assert "Nothing was sent" in message
+        assert f"{theirs} names no role, so it may be the maker's or the taker's." in message
+        assert "This hashlock may already be funded: do not fund it again." in message
+        assert "Find the taker's record of this swap and continue from it" in message
+        assert f"if {theirs} is the taker's, run with --local-out {other}." in message
+        words = message.replace(str(tmp_path), "D").lower()
+        for bad in ("move", "rename", "directory", "new swap", "fresh", "run this swap", "free-option", "already used"):
+            assert bad not in words
+
+
+@pytest.mark.parametrize("own", [False, True], ids=["no-own-record", "own-bare-record"])
+@pytest.mark.parametrize("kind", _PAST_THE_INTENT)
+def test_a_takers_record_past_the_intent_is_not_to_be_moved_or_called_used(
+    tmp_path: Path, kind: str, own: bool
 ) -> None:
+    local = tmp_path / "local.json"
+    terms = _other_that_shows_more_than_an_intent(tmp_path, kind, "taker")
+    if own:
+        _put(local, _with_role(SwapRecord(state=SwapState.NEGOTIATED, terms=terms), "taker"))
+    mod, sink = _guarded(local, terms.hashlock)
+    for message in _refusal_of_both(mod, sink, terms):
+        words = message.replace(str(tmp_path), "D")
+        assert ("two records of this swap" if own else "Run this swap with --local-out") in words
+        for bad in ("names no role", "already used", "move one of them", "directory of", "free-option", "new swap"):
+            assert bad not in words
+
+
+@pytest.mark.parametrize("own", [False, True], ids=["no-own-record", "own-bare-record"])
+def test_a_bare_record_naming_no_role_gets_the_advice_a_takers_does(tmp_path: Path, own: bool) -> None:
+    other, local = tmp_path / "other.json", tmp_path / "local.json"
+    if own:
+        _put(local, _with_role(_bare(H_C), "taker"))
+    said = []
+    for role in ("taker", None):  # a bare record naming no role is hand-built: I know of no runner writing one
+        swap_record_path(other, H_C).unlink(missing_ok=True)
+        _put(other, _with_role(_bare(H_C), role))
+        mod, sink = _guarded(local, H_C)
+        said.append(_refusal_of_both(mod, sink, _bare(H_C).terms))
+    assert said[0] == said[1]
+    for message in said[1]:
+        assert _REUSED_HINT in message and "names no role" not in message
+
+
+@pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)
+def test_a_renamed_takers_file_beside_a_funded_record_naming_no_role_is_told_not_to_fund(
+    tmp_path: Path, monkeypatch, script: str
+) -> None:
+    """A one-host dry run begun before 0.27: both roles' records name none. The taker's file is renamed and
+    funded from; only the maker's record, which sorts first, is reported."""
     mod, args, terms, funded = _taker_fund_run(script, tmp_path, monkeypatch)
     local = Path(args.local_out)
     record = SwapRecord(state=SwapState.NEGOTIATED, terms=terms)
-    _put(local.parent / "maker.json", _with_role(record, None))
-    if own:
-        _put(local, _with_role(record, "taker"))
-    Path(str(local) + ".seen.sqlite").touch()
+    # Hand-built: a runner's records at these states also hold a locator, which the refusal does not read.
+    for name, state in (("maker.json", SwapState.BOTH_LOCKED), ("taker.json", SwapState.BTC_LOCKED)):
+        _write_legacy(local.parent / name, _with_role(dataclasses.replace(record, state=state), None))
+    renamed = local.parent / "z.json"
+    local.rename(renamed)
+    args.local_out = str(renamed)
     with pytest.raises(SystemExit, match="REFUSING taker --phase fund") as raised:
         asyncio.run(mod.taker_phase_fund(args))
     message = str(raised.value.code)
-    assert "That file names no role" in message and "If it is the maker's (a one-host dry run)" in message
-    assert "a directory of their own" in message and funded == []
+    assert str(_legacy(local.parent / "maker.json")) in message
+    assert "do not fund it again" in message and "Nothing was sent" in message
+    assert "move" not in message.replace(str(tmp_path), "D").lower()
+    assert funded == []
 
-    own_directory = local.parent / "taker-only"
-    own_directory.mkdir()
-    for path in sorted(local.parent.glob(local.name + "*")):  # --local-out, its records, its seen store
-        path.rename(own_directory / path.name)
-    args.local_out = str(own_directory / local.name)
-    with pytest.raises(_Funded):
-        asyncio.run(mod.taker_phase_fund(args))
-    assert funded == [terms.hashlock]
+
+@pytest.mark.parametrize("role", ["taker", None], ids=["taker", "naming-no-role"])
+@pytest.mark.parametrize("state", [["a"], {"a": 1}, 7, None], ids=["list", "object", "number", "null"])
+def test_a_corrupt_state_under_another_name_still_refuses(tmp_path: Path, state: object, role: str | None) -> None:
+    other = tmp_path / "other.json"
+    raw = _with_role(_bare(H_C), role).to_dict()
+    raw["state"] = state
+    swap_record_path(other, H_C).write_text(json.dumps(raw))
+    mod, sink = _guarded(tmp_path / "local.json", H_C)
+    for message in _refusal_of_both(mod, sink, _bare(H_C).terms):
+        assert str(swap_record_path(other, H_C)) in message and "Nothing was sent" in message
+        assert _REUSED_HINT not in message
 
 
 @pytest.mark.parametrize("script", _SCRIPTS_TWO_HOST)

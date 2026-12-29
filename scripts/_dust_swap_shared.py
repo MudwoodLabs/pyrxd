@@ -756,39 +756,48 @@ class _TwoHostRecordSink(JsonFileRecordSink):
                 has_own = True
             if has_own:
                 found = f"{found}, and this name has its own: {self.found_at}"
-            if raw.get("state") in {state.value for state in TERMINAL_STATES}:
+            state = raw.get("state")
+            # Compared one by one: a corrupt state may be unhashable.
+            if any(state == final.value for final in TERMINAL_STATES):
                 return (
-                    f"{found}. Nothing was sent. That swap is finished: its hashlock may not be funded again. Agree "
-                    "a new swap with a fresh hashlock. Keep that record: a claim or refund of that swap may still "
-                    "need it."
+                    f"{found}. Nothing was sent. This hashlock was already used: do not fund it again. If the swap's "
+                    "claim or refund is not confirmed, or your leg is still locked, finish it with --local-out "
+                    f"{base.parent / other} and --phase claim or --phase abort, and keep {path}. Otherwise agree a "
+                    "new swap with a fresh hashlock."
                 )
             found = f"{found}. Nothing was sent."
-            if raw.get("role") is None:  # in a one-host dry run it may be the maker's
-                found = (
-                    f"{found} That file names no role. If it is the maker's (a one-host dry run), move the taker's "
-                    "--local-out file, its records and its .seen.sqlite files to a directory of their own. Otherwise:"
-                )
-            if has_own:  # "run it from the other name" would loop: that name would point back here
+            # Bare: at NEGOTIATED with nothing pending, so the record shows no transaction.
+            bare = state == SwapState.NEGOTIATED.value and not (
+                raw.get("pending_counter_contract") or raw.get("pending_btc_funding_tx")
+            )
+            if raw.get("role") is None and not bare:  # in a one-host dry run it may be the maker's
                 return (
-                    f"{found} There are two records of this swap: continue with the one that shows the fund. If "
-                    "neither shows one, move one of them out of this directory, with the .swaprec.json marker beside "
-                    "it if that says it moved."
+                    f"{found} {path} names no role, so it may be the maker's or the taker's. This hashlock may "
+                    "already be funded: do not fund it again. Find the taker's record of this swap and continue "
+                    f"from it; if {path} is the taker's, run with --local-out {base.parent / other}."
                 )
+            # A bare record: that run may have reserved H in its seen store and stopped there.
+            reserved = (
+                ' If a fund is refused as "free-option / preimage-replay" while no other fund of this swap is '
+                "running, an earlier one stopped after reserving the hashlock: do not fund this hashlock; agree a "
+                "new swap with a fresh hashlock."
+                if bare
+                else ""
+            )
+            if has_own:  # "run it from the other name" would loop: that name would point back here
+                advice = f"{found} There are two records of this swap: continue with the one that shows the fund."
+                if bare:  # never tell anyone to move a record that shows more than an intent to fund
+                    advice += (
+                        " If neither shows one, move one of them out of this directory, with the .swaprec.json marker "
+                        "beside it if that says it moved."
+                    )
+                return advice + reserved
             advice = (
                 f"{found} Run this swap with --local-out {base.parent / other}, "
                 "the one that file is beside: funding it from two names could lock two counter legs. If "
                 f"{base.parent / other} was renamed to {base}, rename that --local-out file back."
             )
-            bare = raw.get("state") == SwapState.NEGOTIATED.value and not (
-                raw.get("pending_counter_contract") or raw.get("pending_btc_funding_tx")
-            )
-            if bare:  # that run may have reserved H in its seen store and stopped there
-                advice += (
-                    ' If that run is refused as "free-option / preimage-replay", an earlier fund from there stopped '
-                    "after reserving the hashlock. That record shows no transaction, and this hashlock cannot be "
-                    "funded any more: agree a new swap with a fresh hashlock."
-                )
-            return advice
+            return advice + reserved
         return None
 
 
