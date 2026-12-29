@@ -240,9 +240,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   already shows the first run's fund (a pending deploy or signed BTC funding transaction, or a later
   state): the record is kept, and the swap is continued from it. When the record already holds
   exactly what would be written, it is not rewritten; the directory must still take a new file. When
-  it differs in any way (it names no role, it is still at the old path, its terms are different), it
-  is rewritten, and a fund the first run records in that same moment can still be lost from it. The
-  lock file is mode 600, so give each user on a shared machine a directory of their own.
+  it differs (it names no role, it is still at the old path, its terms are different), it is
+  rewritten, and a fund the first run records in that same moment can still be lost from it; one
+  naming another role is refused. The lock file is mode 600, so give each user on a shared machine
+  a directory of their own.
 
   **One hashlock is not funded from two names in one directory.** Unless it is resuming an
   interrupted fund, `--phase fund` refuses when the directory holds a record of the same `H` under
