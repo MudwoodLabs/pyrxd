@@ -241,18 +241,51 @@
       "/pyrxd/reference/glyph-token-protocol-spec.html": 10
     },
     "2026-12-23": {
-      "/pyrxd/solutions/design-decisions/royalties-are-advisory-not-consensus-enforced.html": 10,
-      "/pyrxd/versioning-and-deprecation-policy.html": 10
+      "/pyrxd/how-to/receive-and-check-balance.html": 1,
+      "/pyrxd/solutions/design-decisions/royalties-are-advisory-not-consensus-enforced.html": 1,
+      "/pyrxd/solutions/design-decisions/spv-oracle-swap-is-not-atomic-use-htlc.html": 1,
+      "/pyrxd/versioning-and-deprecation-policy.html": 1
     },
-    "2026-12-24": {},
-    "2026-12-25": {},
+    "2026-12-24": {
+      "/inspect": 1,
+      "/pyrxd/how-to/create-a-token-collection.html": 1,
+      "/pyrxd/how-to/mutation-testing.html": 1,
+      "/pyrxd/runbooks/incident-response.html": 1,
+      "/pyrxd/security-audit-scope.html": 1,
+      "/pyrxd/solutions/design-decisions/griefing-is-a-liveness-residual-not-a-bond.html": 1,
+      "/pyrxd/solutions/design-decisions/royalties-are-advisory-not-consensus-enforced.html": 1,
+      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
+      "/verify": 1
+    },
+    "2026-12-25": {
+      "/pyrxd/_modules/pyrxd/spv/proof.html": 1,
+      "/pyrxd/brainstorms/gravity-ref-spike/DEADLINE_RACE_PANEL_2026-05-24.html": 1,
+      "/pyrxd/how-to/build-a-cross-chain-swap.html": 1,
+      "/pyrxd/how-to/verify-an-spv-proof.html": 1
+    },
     "2026-12-26": {
-      "/pyrxd/how-to/use-the-signing-agent.html": 10
+      "/pyrxd/how-to/run-a-two-host-swap-dry-run.html": 1,
+      "/pyrxd/how-to/use-the-signing-agent.html": 1,
+      "/pyrxd/reference/mutation-survivors/glyphscript.html": 1,
+      "/pyrxd/runbooks/watchtower-operations.html": 1,
+      "/pyrxd/solutions/logic-errors/radiant-covenant-amount-pin-must-match-funded-carrier.html": 1
     },
     "2026-12-27": {
-      "/pyrxd/runbooks/operator-state-backup-recovery.html": 10
+      "/pyrxd/_modules/pyrxd/gravity/types.html": 1,
+      "/pyrxd/how-to/use-the-public-testnet.html": 1,
+      "/pyrxd/runbooks/operator-state-backup-recovery.html": 1,
+      "/pyrxd/solutions/design-decisions/autonomous-claim-executor-as-is-posture.html": 1,
+      "/pyrxd/solutions/design-decisions/usdc-corridor-is-issuer-trusted-not-trustless.html": 1
     },
-    "2026-12-28": {}
+    "2026-12-28": {
+      "/pyrxd/brainstorms/gravity-ref-spike/REAL_SWAP_RESULT.html": 1,
+      "/pyrxd/reference/mutation-survivors/network.html": 2,
+      "/pyrxd/runbooks/cutting-a-release.html": 1,
+      "/pyrxd/solutions/logic-errors/ft-in-covenant-two-consensus-gates.html": 1
+    },
+    "2026-12-29": {
+      "/pyrxd/api/cli.html": 1
+    }
   },
   "visits": {
     "2026-11-09": {
@@ -496,17 +529,50 @@
       "/pyrxd/reference/glyph-token-protocol-spec.html": 10
     },
     "2026-12-23": {
-      "/pyrxd/solutions/design-decisions/royalties-are-advisory-not-consensus-enforced.html": 10,
-      "/pyrxd/versioning-and-deprecation-policy.html": 10
+      "/pyrxd/how-to/receive-and-check-balance.html": 1,
+      "/pyrxd/solutions/design-decisions/royalties-are-advisory-not-consensus-enforced.html": 1,
+      "/pyrxd/solutions/design-decisions/spv-oracle-swap-is-not-atomic-use-htlc.html": 1,
+      "/pyrxd/versioning-and-deprecation-policy.html": 1
     },
-    "2026-12-24": {},
-    "2026-12-25": {},
+    "2026-12-24": {
+      "/inspect": 1,
+      "/pyrxd/how-to/create-a-token-collection.html": 1,
+      "/pyrxd/how-to/mutation-testing.html": 1,
+      "/pyrxd/runbooks/incident-response.html": 1,
+      "/pyrxd/security-audit-scope.html": 1,
+      "/pyrxd/solutions/design-decisions/griefing-is-a-liveness-residual-not-a-bond.html": 1,
+      "/pyrxd/solutions/design-decisions/royalties-are-advisory-not-consensus-enforced.html": 1,
+      "/pyrxd/tutorials/inspect-a-radiant-transaction.html": 1,
+      "/verify": 1
+    },
+    "2026-12-25": {
+      "/pyrxd/_modules/pyrxd/spv/proof.html": 1,
+      "/pyrxd/brainstorms/gravity-ref-spike/DEADLINE_RACE_PANEL_2026-05-24.html": 1,
+      "/pyrxd/how-to/build-a-cross-chain-swap.html": 1,
+      "/pyrxd/how-to/verify-an-spv-proof.html": 1
+    },
     "2026-12-26": {
-      "/pyrxd/how-to/use-the-signing-agent.html": 10
+      "/pyrxd/how-to/run-a-two-host-swap-dry-run.html": 1,
+      "/pyrxd/how-to/use-the-signing-agent.html": 1,
+      "/pyrxd/reference/mutation-survivors/glyphscript.html": 1,
+      "/pyrxd/runbooks/watchtower-operations.html": 1,
+      "/pyrxd/solutions/logic-errors/radiant-covenant-amount-pin-must-match-funded-carrier.html": 1
     },
     "2026-12-27": {
-      "/pyrxd/runbooks/operator-state-backup-recovery.html": 10
+      "/pyrxd/_modules/pyrxd/gravity/types.html": 1,
+      "/pyrxd/how-to/use-the-public-testnet.html": 1,
+      "/pyrxd/runbooks/operator-state-backup-recovery.html": 1,
+      "/pyrxd/solutions/design-decisions/autonomous-claim-executor-as-is-posture.html": 1,
+      "/pyrxd/solutions/design-decisions/usdc-corridor-is-issuer-trusted-not-trustless.html": 1
     },
-    "2026-12-28": {}
+    "2026-12-28": {
+      "/pyrxd/brainstorms/gravity-ref-spike/REAL_SWAP_RESULT.html": 1,
+      "/pyrxd/reference/mutation-survivors/network.html": 2,
+      "/pyrxd/runbooks/cutting-a-release.html": 1,
+      "/pyrxd/solutions/logic-errors/ft-in-covenant-two-consensus-gates.html": 1
+    },
+    "2026-12-29": {
+      "/pyrxd/api/cli.html": 1
+    }
   }
 }
