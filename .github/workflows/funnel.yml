@@ -1,7 +1,7 @@
-# funnel — advisory PR-level checks (see .claude/verification-funnel.md).
+# funnel — PR-level checks (see .claude/verification-funnel.md).
 #
-# These jobs are ADVISORY: a red one is visible on the PR but blocks nothing, because none of them is a
-# required check. Making one required is a maintainer decision, and it means changing three things
+# `commit trailers` is a REQUIRED check. The other jobs are ADVISORY: a red one is visible on the PR but
+# blocks nothing. Making one required is a maintainer decision, and it means changing three things
 # together: branch protection, `_REQUIRED_CHECKS` in tests/test_ci_workflows_check_every_pr_base.py, and
 # the contexts list in scripts/post-public-flip.sh (that test reads the job name from here).
 #
