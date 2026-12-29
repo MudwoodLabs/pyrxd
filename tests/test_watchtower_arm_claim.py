@@ -784,6 +784,24 @@ async def test_an_arming_attempt_is_bounded(world) -> None:
     assert await asyncio.wait_for(executor.try_arm(), 5) is False
 
 
+def test_a_tower_that_cannot_arm_tries_once_a_tick_however_many_swaps_are_due(world, monkeypatch, caplog) -> None:
+    """Nothing is funded, so the named fee output is on no server and arming fails. There is one
+    attempt at startup, then one in each tick for all three due swaps together, and each is paged."""
+    swaps = ("swap-1", "swap-2", "swap-3")
+    for swap_id in swaps:
+        world.swap(swap_id)
+    failures: list[int] = []
+
+    def attempts() -> int:
+        return sum(r.getMessage().startswith("autonomous claim NOT ARMED") for r in caplog.records)
+
+    _ticks(monkeypatch, 3, lambda n: failures.append(attempts()))
+    assert _warp(w._amain(world.argv(drop=("--once",)))) == 0
+    failures.append(attempts())
+    assert failures == [1, 2, 3, 4], failures
+    assert all("not armed" in world.said(swap_id) for swap_id in swaps)
+
+
 # --------------------------------------------------------------------------- refund and claim together
 
 

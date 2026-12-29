@@ -592,6 +592,58 @@ async def test_a_mismatched_stall_refund_that_did_not_land_is_sent_again() -> No
     assert coord.record.asset_refund_txid is None, "a dropped refund's record is cleared before the re-send"
 
 
+class _ReadFailsIO(RadiantChainIO):
+    """A chain IO whose covenant read raises ``error``; it records what is broadcast."""
+
+    def __init__(self, error: NetworkError) -> None:
+        self.error = error
+        self.sent: list[bytes] = []
+
+    async def confirmations(self, txid: str) -> int:
+        raise NetworkError("No such mempool or blockchain transaction")
+
+    async def covenant_outpoint_unspent(self, spk: bytes, outpoint: str) -> bool:
+        raise self.error
+
+    async def broadcast(self, raw: bytes) -> str:
+        self.sent.append(bytes(raw))
+        return _txid(raw)
+
+
+async def _mismatched_then_unreadable(step: str, error: NetworkError):
+    """A claim or stall refund answered with another txid, then a retry whose covenant read raises *error*."""
+    leg = _Leg()
+    coord = _coordinator(leg)
+    send = (lambda: coord._claim_asset_once(_P)) if step == "claim" else coord._refund_asset_on_stall_once
+    with pytest.raises(RadiantEchoMismatch):
+        await send()
+    leg.chain_io = _ReadFailsIO(error)
+    leg.lie = False
+    return leg, send
+
+
+@pytest.mark.parametrize("step", ["claim", "refund"])
+async def test_a_tls_pin_mismatch_on_the_covenant_read_is_raised_and_nothing_is_sent_again(step) -> None:
+    """A pin mismatch is a NetworkError, but it is not an unreadable listing: it comes out as it is."""
+    leg, retry = await _mismatched_then_unreadable(step, TlsPinMismatchError("pin mismatch"))
+    with pytest.raises(TlsPinMismatchError):
+        await retry()
+    assert leg.chain_io.sent == [] and len(leg.claims) + leg.refunds == 1
+
+
+async def test_a_claim_is_sent_again_byte_for_byte_when_the_covenant_read_fails_plainly() -> None:
+    leg, retry = await _mismatched_then_unreadable("claim", NetworkError("down"))
+    await retry()
+    assert leg.chain_io.sent == leg.claims and len(leg.claims) == 1
+
+
+async def test_a_stall_refund_is_not_sent_again_when_the_covenant_read_fails_plainly() -> None:
+    leg, retry = await _mismatched_then_unreadable("refund", NetworkError("down"))
+    with pytest.raises(NetworkError, match="whether the recorded refund .* landed is unknown"):
+        await retry()
+    assert leg.chain_io.sent == [] and leg.refunds == 1
+
+
 class _SpendLeg(_Leg):
     """A ``_Leg`` that also reads what spent the covenant from every source, as
     ``RadiantCovenantLeg.covenant_spend`` does; ``spend`` is what that read answers."""

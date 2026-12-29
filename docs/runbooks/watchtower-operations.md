@@ -273,11 +273,24 @@ one that gets used costs one refused claim attempt and its value against the cap
 fewer than two operators list the good outputs while the tower arms (one is down or hides them, or the
 wallet's listing is too long to read), spent outputs can come first.
 
-**Name and let the cap cover three outputs for each live swap, plus two for each settled swap whose
-record is still open, plus every named output that may already be spent.** One server that refuses
+**Name and let the cap cover three outputs for each live swap, eight for each settled swap whose
+record is still open, plus every named output that may already be spent.** For example, two live
+swaps and one settled swap need fourteen unspent outputs under the cap. One server that refuses
 claims and keeps listing a covenant after it is spent can make a live swap use three (counting the
-claim that is mined) and a settled one two. For example, two live swaps and one settled swap need
-eight unspent outputs under the cap.
+claim that is mined) and a settled one two.
+
+A settled swap uses more when all of these hold: fewer than two operators answer with a listing that
+does not have its covenant, fewer than two still list it, and this run of the tower did not send the
+claim that was taken (after a restart, say). For example, no operator's listing of it can be read. The
+tower then cannot tell that the covenant is spent. It takes two inputs, then one for each new block
+near that swap's deadline, and none after. At the default fee policy that is six blocks, so eight
+inputs in all with one tick in each block (measured with fakes). A block that takes more than ten turns
+of the swap adds one for every ten turns, so eight is not an upper limit; only the cap is.
+
+**The cheaper way: update a settled swap's record before you restart.** Once the claim that pays you
+is mined and buried, set `"state"` in its `<swap_id>.json` to `completed`, or move that file out of
+the records directory. The tower then does not read the swap and takes no input for it, so count
+nothing for it. `secret_revealed` is not enough: the tower still reads that record as open.
 
 | Swap | Inputs used beside that server when it is the first one named |
 |---|---|
@@ -287,14 +300,14 @@ eight unspent outputs under the cap.
 | Live, near the deadline, claim not mined for 2, 3, 4 blocks | 4, 5, 6 (at most 7 in the runs made) |
 
 Measured with fakes and three operators; with the same server named second or third, a live swap used
-one. With the rule's number of inputs, 1, 2 and 3 live swaps falling due one after another were all
+one. With three inputs for each, 1, 2 and 3 live swaps falling due one after another were all
 claimed, wherever that server was named. To cover a claim that stays unmined near the deadline, add
 one output for each block it may wait.
 
 After a claim is mined the record still reads as open, so the tower keeps paging that the covenant is
 spent. An ACK holds that page for at most the safety window (`--safety-window-blocks` times
 `--rxd-block-interval-fast-s`; 216 s for 6 blocks of 36 s), then it pages again, until you update the
-record.
+record as above.
 
 **What one server can and cannot do.**
 
@@ -330,8 +343,10 @@ says which case it is and to check the covenant on chain.
 
 What this still costs: a settled swap (record still open) whose covenant one server still lists can
 use **two fee inputs**, when two other operators answer without it; a swap the tower claimed during
-the run can use three, counting the input of the real claim. With only one other answering (two
-operators, or a third that fails), it can use a fee input per block near the deadline, up to the cap.
+the run can use three, counting the input of the real claim. When fewer than two operators answer
+without the covenant (two operators of which one still lists it, or listings that cannot be read), a
+settled swap this run has not marked as claimed can use a fee input per block near the deadline, up
+to the cap. The figures for this case were measured with fakes and three operators.
 
 **Known limit: two servers wrong at once.** If two operators both answer without a covenant that is
 still unspent, then after two claims the first server has not taken the tower takes no new fee input
