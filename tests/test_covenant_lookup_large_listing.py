@@ -223,6 +223,33 @@ async def test_an_unconfirmed_recorded_outpoint_has_height_zero() -> None:
         assert height == 0
 
 
+async def test_a_block_mined_between_the_tip_and_depth_reads_does_not_raise_the_funding_height() -> None:
+    """The height is ``tip - confirmations + 1``, from two reads. The server mines a block right after
+    whichever it answers first. With the tip read first, the depth is one more and the height one lower
+    than the true one. The other order would give a height one higher, a funding block that is later
+    than the real one."""
+    _terms, spk, txid, raw = await _covenant()
+    async with _running() as state, _client(state) as client:
+        state.raw[txid], state.listing_error = raw, True
+        true_height = state.tip - state.confirmations + 1
+        answer, mined = state.answer, []
+
+        def answer_then_mine(request: dict) -> str:
+            reply = answer(request)
+            method, params = request["method"], request["params"]
+            tip_read = method == "blockchain.headers.subscribe"
+            depth_read = method == "blockchain.transaction.get" and params[1]
+            if (tip_read or depth_read) and not mined:
+                mined.append(method)
+                state.tip += 1
+                state.confirmations += 1
+            return reply
+
+        state.answer = answer_then_mine
+        _outpoint, _value, height = await RadiantChainIO(client).find_covenant_utxo(spk, pin_outpoint=f"{txid}:0")
+        assert mined and height <= true_height, (height, true_height, mined)
+
+
 @pytest.mark.parametrize("path", ["claim", "refund"])
 async def test_a_spend_is_broadcast_when_the_listing_fails(path: str) -> None:
     terms, _spk, txid, raw = await _covenant()

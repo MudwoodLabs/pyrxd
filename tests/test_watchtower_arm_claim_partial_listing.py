@@ -7,12 +7,15 @@ where a test says so.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
 
 from pyrxd.constants import GENESIS_BLOCK_HASHES, Network
+from pyrxd.gravity.fee_policy import DEFAULT_RADIANT_DEADLINE_FEE_POLICY
 from pyrxd.gravity.watch import run as w
+from pyrxd.gravity.watch.claim_executor import UNLISTED_UNTAKEN_LIMIT
 from pyrxd.network import electrumx
 from pyrxd.network.electrumx import UtxoRecord
 from pyrxd.security.errors import NetworkError, ValidationError
@@ -184,6 +187,68 @@ def test_a_spent_covenant_two_servers_answer_without_gets_no_new_input_near_the_
     used = _run(p, monkeypatch, ticks=6, txid=spent, depth=_NEAR)
     assert used == [1, 2, 2, 2, 2, 2], (used, p.world.said())
     assert "a listing failed and 2 server(s) answer without it" in p.world.said()
+
+
+def _settled_and_later(p: _Partial) -> str:
+    """``swap-1``: its claim was mined before this run and its record is still open. ``swap-2``: live,
+    with no BTC claim yet. Returns ``swap-1``'s funding txid."""
+    settled = p.swap("swap-1")
+    p.world.swap("swap-2", claimed=False)
+    p.spend(settled, "swap-1")
+    for i in range(3):
+        p.set_listing(i, "fails", "swap-1")
+    return settled
+
+
+def test_a_settled_swap_no_server_can_list_takes_two_inputs_and_one_a_block_near_its_deadline(
+    tmp_path, monkeypatch
+) -> None:
+    """The tower cannot tell the covenant is spent. It builds UNLISTED_UNTAKEN_LIMIT claims, then one for
+    each new block while the claim window reads SAFE but will not ``urgency_horizon_blocks`` ahead (see
+    ``ClaimExecutor._near_deadline``), so for that many blocks, and none once it stops reading SAFE.
+    The fee wallet holds that many outputs and three for the live swap, which is then claimed."""
+    horizon = DEFAULT_RADIANT_DEADLINE_FEE_POLICY.urgency_horizon_blocks
+    settled_inputs = UNLISTED_UNTAKEN_LIMIT + horizon
+    assert (UNLISTED_UNTAKEN_LIMIT, horizon) == (2, 6)
+    p = _Partial(tmp_path, monkeypatch)
+    settled = _settled_and_later(p)
+    for _ in range(settled_inputs + 3):
+        p.world.fund_fee_wallet()
+
+    def later(n: int) -> None:
+        if n == 43:  # after the last tick that takes an input for swap-1, which is tick 41
+            chain = p.world.chains[1]
+            chain.submit(chain.claim_tx())
+            chain.mine(20)
+
+    used = _run(p, monkeypatch, ticks=48, txid=settled, depth=100, before=later)
+    assert used[-1] == settled_inputs == 8, (used, p.world.said())
+    # One block a tick: two at once, then nothing until the deadline is near, then one a tick.
+    first = used.index(UNLISTED_UNTAKEN_LIMIT + 1)
+    assert used[:first] == [1] + [2] * (first - 1), used
+    assert used[first : first + horizon] == list(range(3, settled_inputs + 1)), used
+    assert first + horizon == 41 and used[41:] == [settled_inputs] * 7, (first, used)
+    p.world.assert_one_claim("swap-2")
+
+
+@pytest.mark.parametrize("how", ["completed", "moved", "secret_revealed"])
+def test_a_settled_swaps_record_takes_no_fee_input_once_it_is_not_open(tmp_path, monkeypatch, how) -> None:
+    """The tower reads ``<swap_id>.json`` in the records directory unless its state is terminal. So
+    ``completed``, or the file moved away, stops it; ``secret_revealed`` is still an open state."""
+    p = _Partial(tmp_path, monkeypatch)
+    settled = _settled_and_later(p)
+    for _ in range(5):
+        p.world.fund_fee_wallet()
+    record = p.world.dir / "swap-1.json"
+    if how == "moved":
+        record.rename(tmp_path / "swap-1.json")
+    else:
+        record.write_text(json.dumps({**json.loads(record.read_text()), "state": how}))
+    used = _run(p, monkeypatch, ticks=4, txid=settled, depth=_NEAR)
+    if how == "secret_revealed":
+        assert used[-1] > 0, (used, p.world.said())
+    else:
+        assert used == [0, 0, 0, 0] and not p.world.said(), (used, p.world.said())
 
 
 # --------------------------------------------------------------------------- honest paths

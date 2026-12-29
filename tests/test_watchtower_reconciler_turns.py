@@ -189,6 +189,16 @@ def test_an_ended_record_that_always_overruns_does_not_hold_up_the_rest() -> Non
     assert {"w", "x"} <= set(done) and done.count("a") >= 3, seen
 
 
+def test_every_ended_record_is_checked_while_two_live_swaps_overrun_every_tick() -> None:
+    """Each live read takes 0.6 of the budget, so every tick is cut among the live swaps or before the
+    last ended record. An ended record that was read, and was not the first read of its tick, must hand
+    the turn to the next one. Otherwise the next tick starts from the same record again."""
+    takes = {"a": 60, "b": 60, "v": 1, "w": 1, "x": 1}
+    seen = _run(_Tower(_Store(["a", "b"], list("vwx")), takes), 12)
+    done = [s for _started, d in seen for s in d]
+    assert {"v", "w", "x", "a", "b"} <= set(done), seen
+
+
 @pytest.mark.parametrize("count", [7, 9])
 def test_more_ended_records_than_a_tick_reads_are_all_reached_when_ticks_are_cut(tmp_path, monkeypatch, count) -> None:
     """The real store hands out 5 of them a tick. File names sort ``old-1-b.json`` before ``old-1.json``."""
