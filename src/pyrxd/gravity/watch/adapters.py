@@ -41,7 +41,7 @@ from pyrxd.gravity.watch.alerts import Page, Severity
 from pyrxd.gravity.watch.decide import LEGACY_TERMINAL_STATES
 from pyrxd.gravity.watch.quorum import BtcClaimStatus
 from pyrxd.network.source_identity import SourceKey, require_distinct_sources
-from pyrxd.security.errors import NetworkError, ValidationError
+from pyrxd.security.errors import NetworkError, ValidationError, is_transport_failure
 from pyrxd.security.units import ChainHeight, Confirmations
 
 logger = logging.getLogger(__name__)
@@ -131,6 +131,7 @@ class JsonDirRecordStore:
         #: in turn, so a record whose read never concludes cannot hold the others out.
         self.legacy: list[tuple[str, SwapRecord]] = []
         self._legacy_after: str | None = None
+        self._legacy_from: str | None = None
 
     def legacy_marker_path(self, swap_id: str) -> Path:
         return self._dir / f"{swap_id}{LEGACY_MARKER_SUFFIX}"
@@ -199,16 +200,34 @@ class JsonDirRecordStore:
             raise NetworkError(f"all {failed} record(s) in {self._dir} are unreadable — the tower is watching nothing")
         return out
 
+    def legacy_from(self, swap_id: str) -> None:
+        """Start the next :attr:`legacy` with *swap_id*, or the one after it if it is gone: the last
+        tick was cut short before it was read."""
+        self._legacy_from = swap_id
+
     def _next_legacy(self, candidates: list[tuple[str, SwapRecord]]) -> list[tuple[str, SwapRecord]]:
-        """The next :data:`LEGACY_CHECKS_PER_TICK` candidates after the last one taken, wrapping."""
+        """The next :data:`LEGACY_CHECKS_PER_TICK` candidates in the order of their ids, wrapping: after
+        the last one taken, or from the one :meth:`legacy_from` named."""
+        after, start_at = self._legacy_after, self._legacy_from
+        self._legacy_from = None
         if not candidates:
             return []
-        after = self._legacy_after
-        start = next((i for i, (sid, _r) in enumerate(candidates) if after is None or sid > after), 0)
+        candidates = sorted(candidates, key=lambda c: c[0])  # file names sort "a-1.json" before "a.json"
+        ids = [sid for sid, _r in candidates]
+        if start_at is not None:
+            start = next((i for i, sid in enumerate(ids) if sid >= start_at), 0)
+        else:
+            start = next((i for i, sid in enumerate(ids) if after is None or sid > after), 0)
         n = min(LEGACY_CHECKS_PER_TICK, len(candidates))
         chosen = [candidates[(start + i) % len(candidates)] for i in range(n)]
         self._legacy_after = chosen[-1][0]
         return chosen
+
+
+def _gave_no_answer(exc: BaseException) -> bool:
+    """Whether a read failed without a usable reply (timed out, connection lost), so
+    it says nothing about what was asked."""
+    return isinstance(exc, TimeoutError) or is_transport_failure(exc)
 
 
 class ElectrumRxdChainSource:
@@ -230,10 +249,11 @@ class ElectrumRxdChainSource:
         txid = outpoint.split(":", 1)[0]
         try:
             verbose = await self._c.get_transaction_verbose(txid)
-        except Exception:
-            # tip_height (called first in observe) already surfaced a down node; reaching
-            # here with a lookup failure means the covenant tx is not resolvable yet
-            # (unmined) → None (no lock height), which the gate treats fail-closed.
+        except Exception as exc:
+            if _gave_no_answer(exc):
+                raise  # it has not said the covenant is absent
+            # The server answered, without the transaction: it is not resolvable yet (unmined)
+            # → None (no lock height), which the gate treats fail-closed.
             logger.debug("covenant tx %s not resolvable yet", txid, exc_info=True)
             return None
         confs = verbose.get("confirmations")
@@ -280,10 +300,10 @@ class MultiSourceRxdChainSource:
           succeeded) AND none saw the covenant — a corroborated absence.
         - otherwise (too few reachable sources to corroborate absence) it raises
           :class:`NetworkError`, which the reconciler turns into a PAGE, never a refund.
-      The reachability gate closes the absent-vs-unreachable trap: the underlying adapters
+      The reachability gate closes the absent-vs-unreachable trap: an underlying adapter may
       map both "unmined" and "unreachable" to ``None``, so a down source could otherwise
       masquerade as "the asset is not locked" → a wrongful autonomous refund. Only a source
-      that proved reachable (tip read OK) may cast an "absent" vote.
+      that proved reachable (tip read OK) and then answered the covenant read may cast an "absent" vote.
 
     A failing source is dropped from each read; if that drops the responding/reachable count
     below quorum, the read fails closed as above.
@@ -334,7 +354,9 @@ class MultiSourceRxdChainSource:
             return (False, None)  # unreachable → no vote on covenant presence/absence
         try:
             depth = await src.covenant_confirmations(outpoint)
-        except Exception:
+        except Exception as exc:
+            if _gave_no_answer(exc):
+                return (False, None)  # reachable a moment ago, silent now → no vote either way
             depth = None
         if depth is not None and (not isinstance(depth, int) or isinstance(depth, bool) or depth < 1):
             depth = None
@@ -531,6 +553,8 @@ async def mempool_space_outspend_status(
     # `/`, `?` or `#` is a path-injection primitive.
     if not (isinstance(spender, str) and len(spender) == 64 and _is_hex64(spender)):
         spender = None
+    else:
+        spender = spender.lower()  # compared with txids computed here, which are lower case
     status = data.get("status") if spent else None
     confirmed = isinstance(status, dict) and status.get("confirmed") is True
     return spent, spender, confirmed

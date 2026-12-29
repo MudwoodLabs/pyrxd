@@ -31,13 +31,14 @@ from typing import Any
 
 import click
 
-from ..security.errors import ValidationError
+from ..security.errors import NetworkError, TlsPinMismatchError, ValidationError
 from .context import CliContext
 from .format import emit, sanitize_terminal
 from .swap_recovery import (
     CounterLegStatus,
     CovenantSpend,
     CovenantUnidentified,
+    _pinned_chain_state,
     describe_network_error,
     electrumx_urls,
     locate_covenant_funding,
@@ -507,7 +508,7 @@ def _covenant_spent(
 
 def classify_covenant(
     *,
-    covenant_state: str,  # "live" | "spent" | "not_found"
+    covenant_state: str,  # "live" | "spent" | "not_found" | "unidentified" | "unspent_unknown"
     funding_height: int | None,
     now_height: int | None,
     t_rxd_blocks: int,
@@ -518,8 +519,8 @@ def classify_covenant(
     covenant_spend_kind: str | None = None,
 ) -> tuple[str, str]:
     """Pure classifier → ``(situation, next_action)``. No network. ``funding_height``/``now_height``
-    required only for the ``live`` case; ``counter_leg_state`` (a :class:`CounterLegStatus` state)
-    only for the ``spent`` case, where it decides whether the swap is actually over.
+    are used only for the ``live`` and ``unspent_unknown`` cases; ``counter_leg_state`` (a
+    :class:`CounterLegStatus` state) only for the ``spent`` case, where it decides whether the swap is over.
     ``refund_advice`` (:func:`counter_leg_refund_advice`) and ``counter_leg_source`` (the server
     that answered) only shape the ``spent`` text. ``covenant_spend_kind`` (``TAKER_CLAIM`` /
     ``MAKER_REFUND`` / ``UNKNOWN``) is which branch spent the covenant, for the ``spent`` case.
@@ -549,6 +550,25 @@ def classify_covenant(
             counter_leg_source=counter_leg_source,
             spend_kind=covenant_spend_kind,
         )
+    if covenant_state == "unspent_unknown":
+        if funding_height is None or now_height is None:
+            deadline = "the funding is not confirmed, so there is no refund height yet"
+        else:
+            refund_opens = funding_height + t_rxd_blocks
+            deadline = (
+                f"the maker's CSV refund can be mined from RXD height {refund_opens}"
+                if now_height - funding_height + 1 < t_rxd_blocks
+                else f"the maker's CSV refund is already valid (from RXD height {refund_opens})"
+            )
+        return (
+            "COVENANT_SPEND_UNKNOWN",
+            "This read could not tell whether the covenant output is still unspent: it may already be claimed "
+            "or refunded. Check it on another ElectrumX server or a node, and do not treat the swap as open or "
+            f"as settled on this read. IF it is still unspent, {deadline}; a TAKER holding the preimage should "
+            "claim without waiting for that check, since a node refuses a claim of a spent output.",
+        )
+    if covenant_state != "live":
+        raise ValueError(f"unknown covenant state {covenant_state!r}")
     # live
     if funding_height is None or now_height is None or funding_height > now_height:
         return ("LOCKED", "Covenant is live (unspent); heights unavailable to compute the refund deadline.")
@@ -575,6 +595,17 @@ def classify_covenant(
     )
 
 
+def _unidentified(exc: CovenantUnidentified) -> dict[str, Any]:
+    return {
+        "covenant_state": "unidentified",
+        "covenant_reason": str(exc),
+        "funding_height": None,
+        "depth": None,
+        "value_photons": None,
+        "now_height": None,
+    }
+
+
 async def _read_covenant(
     ctx: CliContext,
     spk_hex: str,
@@ -597,6 +628,9 @@ async def _read_covenant(
     (``covenant_spend``): without that, a maker's refund and a taker's claim are indistinguishable.
     A failure of that second read is reported as ``UNKNOWN`` with its reason, never raised — the
     liveness verdict above it is still worth printing.
+
+    When a listing or history read fails (``NetworkError``; a TLS pin mismatch is raised) and
+    ``pin_outpoint`` is given, the pinned transaction is read and the state is ``unspent_unknown``.
     """
     async with ctx.make_client() as client:
         try:
@@ -604,13 +638,36 @@ async def _read_covenant(
                 client, spk_hex, pin_outpoint=pin_outpoint, expected_value=expected_value
             )
         except CovenantUnidentified as exc:
+            return _unidentified(exc)
+        except TlsPinMismatchError:
+            raise
+        except NetworkError as exc:
+            if pin_outpoint is None:
+                raise
+            # A listing or history read failed: report what the pinned transaction shows.
+            try:
+                state = await _pinned_chain_state(
+                    client,
+                    spk_hex,
+                    pin_outpoint,
+                    expected_value,
+                    exc,
+                    failed="a covenant listing or history read",
+                )
+            except CovenantUnidentified as wrong:
+                return _unidentified(wrong)
             return {
-                "covenant_state": "unidentified",
-                "covenant_reason": str(exc),
-                "funding_height": None,
-                "depth": None,
-                "value_photons": None,
-                "now_height": None,
+                "covenant_state": "unspent_unknown",
+                "covenant_reason": "could not tell whether the output is still unspent: a listing or history read "
+                f"failed ({describe_network_error(exc, scrub=electrumx_urls(ctx))}). The value and height are from "
+                "its transaction.",
+                "covenant_outpoint": state.outpoint,
+                "covenant_identified_by": state.identified_by,
+                "ignored_outputs": None,
+                "funding_height": state.funding_height,
+                "depth": state.confirmations if state.funding_height is not None else None,
+                "value_photons": state.carrier_value,
+                "now_height": state.tip_height,
             }
         now_height = loc.tip_height
         out: dict[str, Any] = {
@@ -885,7 +942,7 @@ def swap_status_cmd(
         spend = chain.get("covenant_spend")
         if spend:
             lines.append(f"  spent by   : {spend['kind']} — {sanitize_terminal(spend['reason'], max_len=300)}")
-        if chain["covenant_state"] == "live":
+        if chain["covenant_state"] in ("live", "unspent_unknown"):
             lines.append(
                 f"  funded@{chain['funding_height']} depth={chain['depth']} value={chain['value_photons']} ph"
                 f"  tip={chain['now_height']}"

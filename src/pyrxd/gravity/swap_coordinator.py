@@ -74,6 +74,7 @@ from pyrxd.security.errors import (
     PreRevealAbort,
     RefundFeeUnaffordable,
     RefundGasAboveCeiling,
+    TlsPinMismatchError,
     ValidationError,
 )
 from pyrxd.security.reveal import reveal_boundary
@@ -1558,6 +1559,21 @@ class PreBtcLockGate:
     definitive: bool = False
 
 
+#: The way to the maker's refund that does not need the covenant's listing.
+_BUILD_REFUND_HINT = "`pyrxd swap build-refund --covenant-outpoint TXID:VOUT` builds the refund without the listing."
+
+
+class _CovenantUnreadable(NetworkError):
+    """The covenant could not be read, so whether an earlier spend of it landed is unknown.
+    ``why`` is what the read reported. ``resend`` is True when the earlier bytes may be sent again: for
+    a claim always, for a refund only when no source answered."""
+
+    def __init__(self, message: str, *, why: str, resend: bool) -> None:
+        super().__init__(message)
+        self.why = why
+        self.resend = resend
+
+
 class _Refusal(str):
     """A refusal reason that also says whether it is definitive (see :class:`PreBtcLockGate`)."""
 
@@ -1691,6 +1707,25 @@ def _serialized_step(method):
 
 #: What :meth:`SwapCoordinator.post_asset_lock_revalidate` pins when it cannot recompute the covenant.
 _UNVERIFIABLE_COVENANT_PIN = "<unverifiable>"
+
+
+def covenant_pinned(record: SwapRecord) -> bool:
+    """Whether *record* pins a covenant outpoint the spend read can use. The placeholder
+    :meth:`SwapCoordinator.post_asset_lock_revalidate` writes when it cannot recompute the covenant
+    (PARAMS_MISMATCH) pins nothing."""
+    return record.radiant_covenant_outpoint not in (None, _UNVERIFIABLE_COVENANT_PIN)
+
+
+def counter_leg_claim_on_record(record: SwapRecord) -> str | None:
+    """The counter-leg claim *record* holds, if any (``counter_claim_tx``, or the transaction of a
+    recorded ``claimed`` disposition)."""
+    if record.counter_claim_tx is not None:
+        return str(record.counter_claim_tx)
+    cd = record.counter_disposition
+    if cd is not None and cd.kind == "claimed":
+        return str(cd.tx_hash)
+    return None
+
 
 #: Where a MAKER's covenant refund may be SENT from (#850 PR 11): the states in which the maker has not
 #: revealed ``p`` and has not reached BOTH_LOCKED, whose maker refund is
@@ -4522,20 +4557,12 @@ class SwapCoordinator:
         return ValidationError(f"{step} is valid from {names}, not {self.record.state.value}.{hint}")
 
     def _counter_leg_claim_on_record(self) -> str | None:
-        """The counter-leg claim this record holds, if any (``counter_claim_tx``, or the transaction
-        of a recorded ``claimed`` disposition)."""
-        if self.record.counter_claim_tx is not None:
-            return str(self.record.counter_claim_tx)
-        cd = self.record.counter_disposition
-        if cd is not None and cd.kind == "claimed":
-            return str(cd.tx_hash)
-        return None
+        """:func:`counter_leg_claim_on_record` of this record."""
+        return counter_leg_claim_on_record(self.record)
 
     def _covenant_pinned(self) -> bool:
-        """Whether the record pins a covenant outpoint the spend read can use. The placeholder
-        :meth:`post_asset_lock_revalidate` writes when it cannot recompute the covenant
-        (PARAMS_MISMATCH) pins nothing."""
-        return self.record.radiant_covenant_outpoint not in (None, _UNVERIFIABLE_COVENANT_PIN)
+        """:func:`covenant_pinned` of this record."""
+        return covenant_pinned(self.record)
 
     async def _pin_maker_covenant(self) -> None:
         """Pin the covenant outpoint before the maker's refund is sent, so the read that ends the record
@@ -4548,7 +4575,9 @@ class SwapCoordinator:
             raise NetworkError(
                 f"the covenant cannot be pinned: {exc}. Nothing was sent and the record is unchanged. If the "
                 "covenant was already spent before this record pinned it, its spend cannot be read from the "
-                "record; check the covenant address yourself."
+                "record; check the covenant address yourself. If it is the listing that failed, naming the "
+                "covenant's funding outpoint on the record (the two-host scripts: --covenant-outpoint) lets it "
+                "be read without the listing."
             ) from exc
         spk = bytes(await self.radiant_leg.expected_covenant_scriptpubkey(terms)).hex()
         self.record = self.record.with_radiant_lock(outpoint, spk)
@@ -4668,7 +4697,8 @@ class SwapCoordinator:
         * refunded, not yet buried: nothing is sent; call again;
         * claimed: raises (``p`` is public; see :meth:`_apply_covenant_spend`);
         * unspent, or a read that cannot decide: the covenant's CSV refund is sent, and the leg itself
-          refuses a covenant that is not live or not yet mature (``NetworkError``, retry at maturity). A
+          refuses a covenant that is not yet mature (``NetworkError``, retry at maturity), and one its
+          listing shows is not live (when the listing fails it reads the recorded outpoint instead). A
           refund sent to a covenant that turns out spent fails at the node, harmlessly, so one source
           that answers wrongly can delay this step, never stop it. The txid is recorded as
           ``asset_refund_txid``, and the record stays where it is until a later call reads it buried.
@@ -4790,7 +4820,17 @@ class SwapCoordinator:
             if failure is not None:
                 raise failure
             return False
-        return not await unspent(bytes.fromhex(spk_hex), outpoint)
+        try:
+            return not await unspent(bytes.fromhex(spk_hex), outpoint)
+        except TlsPinMismatchError:
+            raise
+        except NetworkError as exc:
+            raise _CovenantUnreadable(
+                f"the covenant listing could not be read ({exc}), so whether the recorded refund "
+                f"{self.record.asset_refund_txid} landed is unknown. Nothing was sent again. {_BUILD_REFUND_HINT}",
+                why=str(exc),
+                resend=True,
+            ) from exc
 
     async def _covenant_age_blocks(self) -> int:
         """Blocks since the covenant was MINED, read from its pinned funding transaction.
@@ -6535,8 +6575,9 @@ class SwapCoordinator:
         spent, the rebuild failed "no UTXO found" every time, and the record never reached COMPLETED.
         Now a retry asks first (:meth:`_mismatched_send_landed`). Landed: the call returns and the
         caller advances, without sending again. The covenant still unspent: it did not land, so it is
-        sent again. Anything else (in the mempool, spent but not yet buried, or too few sources)
-        raises and sends nothing. The txid is kept until a send after it returns, so a retry whose
+        sent again. A covenant that could not be read, sources that disagree included, gets the same claim
+        bytes again, when held; a node refuses a second spend. Anything else (in the mempool, spent but
+        not yet buried, or spent but seen by too few operators) raises and sends nothing. The txid is kept until a send after it returns, so a retry whose
         re-send fails (a conflict with the first claim, still in a mempool the reader cannot see)
         still checks the first claim next time (Mythos pass on #986, F4.2). It is kept in memory only,
         so after a restart a retry rebuilds, as before. Residual: a retry before the first claim is
@@ -6551,7 +6592,15 @@ class SwapCoordinator:
 
         sent = getattr(self, "_mismatched_claim_txid", None)
         if sent is not None:
-            landed = await self._mismatched_send_landed(sent, CovenantSpendKind.CLAIMED)
+            try:
+                landed = await self._mismatched_send_landed(sent, CovenantSpendKind.CLAIMED)
+            except _CovenantUnreadable as exc:
+                raw = getattr(self, "_mismatched_claim_raw", None)
+                if raw is None or not exc.resend:
+                    raise
+                await self._resend_claim(sent, raw, exc)
+                self._mismatched_claim_txid: str | None = None
+                return
             if landed is None:
                 raise NetworkError(
                     f"the covenant claim sent as {sent} (the server answered another txid) is not confirmed "
@@ -6560,15 +6609,40 @@ class SwapCoordinator:
                     "covenant on chain."
                 )
             if landed:
-                self._mismatched_claim_txid: str | None = None
+                self._mismatched_claim_txid = None
                 logger.warning("the covenant claim %s, answered with another txid, is confirmed", sent)
                 return
         try:
             await self.radiant_leg.claim_asset(self.record, bytes(p))
         except BroadcastEchoMismatch as exc:
             self._mismatched_claim_txid = str(exc.local_txid).lower()
+            self._mismatched_claim_raw: bytes | None = getattr(exc, "raw", None)
             raise
         self._mismatched_claim_txid = None
+
+    async def _resend_claim(self, sent: str, raw: bytes, unread: NetworkError) -> None:
+        """Send the claim *sent* again, byte for byte, when the covenant could not be read. Returns
+        when a node accepts it or already has it; a node refuses a second spend of the covenant."""
+        from .radiant_leg import RadiantChainIO, _AlreadyKnown
+
+        chain_io = getattr(self.radiant_leg, "chain_io", None)
+        if not isinstance(chain_io, RadiantChainIO):
+            raise unread
+        logger.warning(
+            "the covenant could not be read (%s), so whether the claim %s landed is unknown; re-sending the "
+            "same claim bytes",
+            unread.why,
+            sent,
+        )
+        try:
+            await chain_io.broadcast(raw)
+        except _AlreadyKnown:
+            return
+        except NetworkError as exc:
+            raise NetworkError(
+                f"the covenant could not be read ({unread.why}), so whether the claim {sent} landed is unknown, "
+                f"and the same bytes re-sent were not accepted: {exc}. Retry later; if this persists, check the covenant on chain."
+            ) from exc
 
     async def _mismatched_send_landed(self, txid: str, kind: Any) -> bool | None:
         """Whether a covenant spend sent as *txid* and answered with another txid landed: True when
@@ -6600,6 +6674,15 @@ class SwapCoordinator:
             return await self._mismatched_claim_landed(txid)
         if spend.kind is CovenantSpendKind.UNSPENT:
             return False
+        if spend.kind is CovenantSpendKind.UNKNOWN:
+            which = "claim" if kind is CovenantSpendKind.CLAIMED else "refund"
+            raise _CovenantUnreadable(
+                f"the covenant {which} sent as {txid} (the server answered another txid) cannot be checked: the "
+                f"covenant could not be read ({spend.reason}). Nothing was sent again. "
+                + (_BUILD_REFUND_HINT if kind is CovenantSpendKind.REFUNDED else "Retry later."),
+                why=spend.reason,
+                resend=kind is CovenantSpendKind.CLAIMED or not spend.sources,
+            )
         if not spend.buried or (spend.operators < MIN_REPORTING_OPERATORS and _leg_is_value_bearing(self.radiant_leg)):
             # Not yet buried, or too few operators to decide on a network that carries value: retry
             # later. Checked BEFORE the other-leaf verdict below, which ends the retries, so one source
@@ -6648,7 +6731,18 @@ class SwapCoordinator:
             if failure is not None:
                 raise failure
             return False
-        if await unspent(bytes.fromhex(spk_hex), outpoint):
+        try:
+            still_unspent = await unspent(bytes.fromhex(spk_hex), outpoint)
+        except TlsPinMismatchError:
+            raise
+        except NetworkError as exc:
+            raise _CovenantUnreadable(
+                f"the covenant claim sent as {txid} (the server answered another txid) cannot be checked: the "
+                f"covenant listing could not be read ({exc}). Nothing was sent again. Retry later.",
+                why=str(exc),
+                resend=True,
+            ) from exc
+        if still_unspent:
             return False
         return True if confirmed else None
 

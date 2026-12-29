@@ -34,10 +34,16 @@ from typing import Any
 
 from pyrxd.gravity import funding_spv
 from pyrxd.gravity.funding_spv import DEFAULT_ELAPSED_BOUND_POLICY, ElapsedBoundPolicy, MakerFundingNotVerified
+from pyrxd.gravity.radiant_leg import UnlistedOutpoint
 from pyrxd.gravity.record_sink import MOVED_RECORD_MARKER, JsonFileRecordSink, swap_record_sink
 from pyrxd.gravity.reorg_cost import PHOTONS_PER_RXD
-from pyrxd.gravity.swap_coordinator import measure_margin_from_btc_block_times, taker_gate_early_bound
-from pyrxd.gravity.swap_state import TERMINAL_STATES, AbortReason, SwapState
+from pyrxd.gravity.swap_coordinator import (
+    counter_leg_claim_on_record,
+    covenant_pinned,
+    measure_margin_from_btc_block_times,
+    taker_gate_early_bound,
+)
+from pyrxd.gravity.swap_state import TERMINAL_STATES, AbortReason, RecordRole, SwapState
 from pyrxd.network.bitcoin import MempoolSpaceSource
 from pyrxd.security.errors import NetworkError, ValidationError
 from pyrxd.security.units import ChainHeight
@@ -1760,6 +1766,109 @@ def _covenant_utxo(utxos: Any, expected_photons: int) -> Any:
     return min(confirmed, key=lambda u: int(getattr(u, "height", 0)))
 
 
+_COVENANT_OUTPOINT_RE = re.compile(r"[0-9a-fA-F]{64}:[0-9]+")
+
+
+class CovenantOutpointRefused(SystemExit):
+    """A refused ``--covenant-outpoint``. Uncaught it ends the phase; ``why`` is the reason alone."""
+
+    def __init__(self, why: str, hint: str = "") -> None:
+        super().__init__(f"{why} Nothing was sent or recorded.{hint}")
+        self.why = why
+
+
+async def _checked_covenant_outpoint(given: str, *, rxd_leg: Any, covenant_spk: bytes, expected_photons: int) -> str:
+    """*given* as records hold it (txid lower-cased), after reading that output from the chain."""
+    if not _COVENANT_OUTPOINT_RE.fullmatch(given) or int(given.partition(":")[2]) > 0xFFFFFFFF:
+        raise CovenantOutpointRefused(
+            f"--covenant-outpoint {given!r} is not TXID:VOUT (64 hex characters, ':', an output index)."
+        )
+    txid, _, vout = given.partition(":")
+    outpoint = f"{txid.lower()}:{int(vout)}"
+    try:
+        await rxd_leg.chain_io.find_covenant_utxo(
+            bytes(covenant_spk), expected_value=int(expected_photons), pin_outpoint=outpoint
+        )
+    except (NetworkError, ValidationError) as exc:
+        raise CovenantOutpointRefused(
+            f"--covenant-outpoint {outpoint} was not accepted: {exc}.",
+            " Leave the option out to use the outpoint in this host's record.",
+        ) from None
+    return outpoint
+
+
+async def with_checked_covenant_outpoint(record: Any, given: str, *, rxd_leg: Any, covenant_spk: bytes) -> Any:
+    """*record* with ``--covenant-outpoint`` *given*, after reading that output from the chain.
+
+    With no value, *record* unchanged. A value that is not ``TXID:VOUT``, or an output the leg does
+    not find paying the covenant with the agreed amount, exits. A two-host phase calls this before it
+    builds its coordinator, so nothing is persisted for a refused value. The txid is lower-cased, as
+    records hold it.
+    """
+    if not given:
+        return record
+    outpoint = await _checked_covenant_outpoint(
+        given, rxd_leg=rxd_leg, covenant_spk=covenant_spk, expected_photons=record.terms.radiant_amount
+    )
+    return dataclasses.replace(record, radiant_covenant_outpoint=outpoint)
+
+
+async def maker_abort_named_covenant(record: Any, given: str, *, rxd_leg: Any, covenant_spk: bytes) -> Any:
+    """The record the maker's ``--phase abort`` drives, with ``--covenant-outpoint`` *given*.
+
+    *record* itself when there is nothing to add: no value, the outpoint it already pins (not read
+    again, so the run that closes the record after the refund is not refused), or a counter-leg
+    claim on record, which the coordinator refuses before any read. Otherwise the output is checked
+    on the chain and pinned with the covenant script, as the coordinator pins it. A refused value,
+    or one that differs from the pinned outpoint, exits.
+    """
+    if not given or counter_leg_claim_on_record(record) is not None:
+        return record
+    pinned = record.radiant_covenant_outpoint if covenant_pinned(record) else None
+    if given.lower() == pinned:
+        return record
+    checked = await with_checked_covenant_outpoint(record, given, rxd_leg=rxd_leg, covenant_spk=covenant_spk)
+    outpoint = checked.radiant_covenant_outpoint
+    if pinned is not None:
+        if outpoint == pinned:
+            return record
+        raise CovenantOutpointRefused(
+            f"--covenant-outpoint {outpoint} is not the outpoint this host's record holds ({pinned}).",
+            " Leave the option out to use the recorded one.",
+        )
+    return record.with_radiant_lock(outpoint, bytes(covenant_spk).hex())
+
+
+async def persist_maker_abort_covenant(sink: Any, record: Any) -> None:
+    """Write the record :func:`maker_abort_named_covenant` pinned, before the refund is sent."""
+    if record.role is None:
+        record = dataclasses.replace(record, role=RecordRole.MAKER)
+    try:
+        await sink(record)
+    except ValidationError as exc:
+        raise SystemExit(f"REFUSING maker --phase abort: {exc} Nothing was sent.") from None
+
+
+async def recovery_covenant_outpoint(
+    sink: Any, given: str, *, rxd_leg: Any, covenant_spk: bytes, expected_photons: int
+) -> str | None:
+    """The covenant outpoint a taker's recovery phase reads: ``--covenant-outpoint`` *given* (checked
+    on the chain; :class:`CovenantOutpointRefused` if refused), else the one in this host's record, else ``None``."""
+    if given:
+        return await _checked_covenant_outpoint(
+            given, rxd_leg=rxd_leg, covenant_spk=covenant_spk, expected_photons=expected_photons
+        )
+    persisted = sink.load_record()
+    return None if persisted is None else persisted.radiant_covenant_outpoint
+
+
+def unlisted_covenant_note(outpoint: str) -> str:
+    """What to add to a "funded at" line when the leg read *outpoint* after a failed listing."""
+    if not isinstance(outpoint, UnlistedOutpoint):
+        return ""
+    return " [the listing failed, so this was read from its transaction and is NOT shown to be unspent]"
+
+
 async def resolve_asset_locked_at_height(
     rxd_leg: Any,
     *,
@@ -1767,6 +1876,7 @@ async def resolve_asset_locked_at_height(
     expected_photons: int,
     explicit: int,
     now_rxd_height: ChainHeight,
+    pin_outpoint: str | None = None,
 ) -> ChainHeight:
     """The two-host taker's reorg-gate anchor: read off the chain unless the operator pinned it.
 
@@ -1782,6 +1892,9 @@ async def resolve_asset_locked_at_height(
     operator who passes nothing now gets. The read re-derives nothing from the maker: the caller
     passes the SPK it derived from its OWN terms, and the value is pinned, so a covenant funded at
     the wrong amount is refused rather than anchored on.
+
+    ``pin_outpoint`` is the covenant outpoint this host recorded or was given; with it the leg reads
+    that output, and still finds it when the script's listing fails.
     """
     if int(explicit) < 0:
         raise SystemExit(
@@ -1795,7 +1908,7 @@ async def resolve_asset_locked_at_height(
         source = "pinned by --asset-locked-at-height"
     else:
         _outpoint, _value, height = await rxd_leg.chain_io.find_covenant_utxo(
-            bytes(covenant_spk), expected_value=int(expected_photons)
+            bytes(covenant_spk), expected_value=int(expected_photons), pin_outpoint=pin_outpoint
         )
         anchor = covenant_fund_height(ChainHeight(int(height)))
         source = "read from the covenant's funding output on chain"
@@ -1815,21 +1928,22 @@ async def wait_for_covenant_via_leg(
 ) -> Any:
     """Same contract as :func:`wait_for_covenant_funding`, driven through the RadiantCovenantLeg.
 
-    The two-host scripts hold a leg rather than a raw client, and `find_covenant_utxo` is the
-    PRODUCTION lookup the coordinator itself uses — including its fail-closed value match, so a
-    mis-funded covenant is rejected here instead of surfacing later as a confusing gate refusal.
+    The two-host scripts hold a leg rather than a raw client, and ``leg.chain_io.find_covenant_utxo``
+    is the lookup the leg itself uses — including its fail-closed value match, so a mis-funded
+    covenant is rejected here instead of surfacing later as a confusing gate refusal. A
+    ``NetworkError`` or ``ValidationError`` is retried; any other exception is raised.
     """
     print(f"\n  Fund the RXD covenant SPK as the maker ({expected_photons} photons):")
     print(f"    {bytes(covenant_spk).hex()}")
     print("  waiting for it to appear on chain (this run does NOT proceed until it does)...")
     while True:
         try:
-            outpoint, value, _height = await leg.find_covenant_utxo(
+            outpoint, value, _height = await leg.chain_io.find_covenant_utxo(
                 bytes(covenant_spk), expected_value=int(expected_photons)
             )
             print(f"  covenant funded: {outpoint} ({value} photons)")
             return outpoint, value
-        except Exception as exc:  # not funded yet, or funded with the wrong amount
+        except (NetworkError, ValidationError) as exc:  # not funded yet, or funded with the wrong amount
             print(f"  not yet: {str(exc)[:110]}")
         await asyncio.sleep(poll_s)
 

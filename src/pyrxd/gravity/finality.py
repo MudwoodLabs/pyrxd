@@ -95,7 +95,7 @@ class FinalityStallTracker:
     source's ``finality_checkpoint()`` capability), so a sustained PoS finality stall ("finalized"
     frozen while the head advances) upgrades ``NOT_YET_FINAL_LIVE`` → ``COUNTER_CHAIN_NOT_FINALIZING``,
     which ``decide()`` routes to an earlier SQUEEZE page. This is ALERT-ONLY — it sharpens/advances a
-    page; the tower broadcasts nothing and there is NO autonomy change. (The production
+    page; it starts no broadcast and there is NO autonomy change. (The production
     ``SwapCoordinator``'s own one-shot claim path still consults only the point-in-time
     ``claim_finality_verdict``; the across-time judgment lives in the polling tower, which is where
     samples accrue across time.)

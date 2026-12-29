@@ -1,9 +1,10 @@
-"""Watchtower reconciler — the loop body (v1 alert-only, BTC).
+"""Watchtower reconciler — the loop body.
 
 One :meth:`Reconciler.tick` pass: list the in-flight swaps from a read-only store,
 observe each (quorum-agreed chain reads), run the pure :func:`decide`, and route any
-actionable :class:`Decision` to the alerter. v1 **broadcasts nothing** — the alerter
-pages the operator, who runs the named one-shot coordinator step.
+actionable :class:`Decision` to an injected executor, if one is wired, or to the alerter,
+which pages the operator. This module broadcasts nothing itself; an executor may
+(``--refund-spk``, ``--arm-claim``; both off by default).
 
 Design (mirrors the brainstorm/plan):
 * The ports (:class:`RecordStore`, :class:`Observer`, :class:`Alerter`) are injected
@@ -11,8 +12,7 @@ Design (mirrors the brainstorm/plan):
   real transports. The shell — not this module — owns the sleep/poll loop (so the
   brain never sleeps and stays deterministic).
 * **Per-swap-id single-flight:** ``_inflight`` prevents two overlapping ticks from
-  reconciling the same swap concurrently. This is the only concurrency primitive the
-  tower needs in v1 (it holds no coordinator instance and broadcasts nothing).
+  reconciling the same swap concurrently.
 * **Fail-closed + crash-safe:** an observe/decide error never crashes the loop — it
   becomes a ``PAGE_SQUEEZED`` "investigate" page, so a broken swap surfaces loudly
   rather than going silent. Restart re-reads the store (no load-bearing in-memory
@@ -75,7 +75,8 @@ class RecordStore(Protocol):
     A store MAY also expose ``legacy`` (``(swap_id, record)`` for the legacy terminal records to read
     this tick) and ``mark_legacy_checked(swap_id, verdict, *, rxd_height, evidence)``, the D9 net (#850
     PR 9b): :class:`~pyrxd.gravity.watch.adapters.JsonDirRecordStore` does. A store without them has
-    no legacy net."""
+    no legacy net. ``legacy_from(swap_id)``, also optional, is called before ``list_active`` when the
+    last tick was cut short: ``legacy`` should then start with that record."""
 
     async def list_active(self) -> list[tuple[str, SwapRecord]]:
         """Return ``(swap_id, record)`` for every non-terminal swap to watch."""
@@ -209,7 +210,7 @@ def _page_text(reason: str) -> str:
     return out
 
 
-def _claim_outcome_note(outcome: ExecOutcome | None, reason: str | None) -> str:
+def _claim_outcome_note(outcome: ExecOutcome | None, reason: str | None, kind: str | None = None) -> str:
     """What this tick's executor did with an armed claim page, and why, appended to the page (#935).
     ``None`` means no executor acted (the alert-only default).
 
@@ -219,6 +220,13 @@ def _claim_outcome_note(outcome: ExecOutcome | None, reason: str | None) -> str:
     detail = f" (tower's report, may quote a server: {_page_text(reason)})" if reason else ""
     if outcome is ExecOutcome.BROADCAST:
         return f" This tick the tower broadcast the covenant claim{detail}; check that it confirms before the deadline."
+    if outcome is ExecOutcome.FAILED and kind == "fee_pool_exhausted":
+        return (
+            f" This tick the tower's covenant claim FAILED{detail}. No new claim can be built until the fee source "
+            "can fund an input. pyrxd-watchtower reads its named fee outputs once: name new ones "
+            "(--claim-fee-outpoint) or raise --claim-fee-cap-photons, then restart the tower (a fee source you wired yourself: whatever funds "
+            "it). Claim the asset yourself if it has not landed well before the deadline."
+        )
     if outcome is ExecOutcome.FAILED:
         return (
             f" This tick the tower's covenant claim FAILED{detail}; it tries again next tick. Claim the asset "
@@ -235,8 +243,8 @@ def _claim_outcome_note(outcome: ExecOutcome | None, reason: str | None) -> str:
 class Reconciler:
     """Reconciler. Inject the store/observer/alerter ports. Its only state across ticks is when each
     legacy record's D9 read became unresolved (#921), when each swap's observe/decide began failing
-    (F-1) and when each armed claim outcome first appeared (#988), kept in memory: a restart starts
-    them over."""
+    (F-1), when each armed claim outcome first appeared (#988) and where the last tick was cut short
+    (:meth:`_in_turn`), kept in memory: a restart starts them over."""
 
     def __init__(
         self,
@@ -299,6 +307,11 @@ class Reconciler:
         # and pruning on that would hand an earlier ACK its key back. It grows by one small dict per swap
         # the process has watched, and a tower restart clears it.
         self._claim_since: dict[str, dict[str, float]] = {}
+        # The order the next tick reads in, while a tick is running or after one was cut short: swap ids,
+        # and None for the legacy records. Empty after a tick that finished.
+        self._resume: list[str | None] = []
+        # The legacy record to go on with after a tick was cut short, None when the store may choose.
+        self._legacy_resume: str | None = None
 
     @property
     def alerter(self) -> Alerter:
@@ -309,7 +322,14 @@ class Reconciler:
     async def tick(self) -> list[ReconcileResult]:
         """Reconcile every in-flight swap once. NEVER raises (red-team LOW: a directory-level store
         I/O fault — missing/typo'd/unmounted dir, EACCES/ESTALE/EIO, or every record unreadable —
-        must become a PAGE, not crash the daemon and stop the heartbeat)."""
+        must become a PAGE, not crash the daemon and stop the heartbeat).
+
+        Live swaps are read in store order, then the legacy records. After a tick that was cancelled
+        part way, the next one goes on from there (:meth:`_in_turn`)."""
+        if self._legacy_resume is not None:
+            legacy_from = getattr(self._store, "legacy_from", None)
+            if callable(legacy_from):
+                legacy_from(self._legacy_resume)
         try:
             active = await self._store.list_active()
         except Exception as exc:
@@ -338,11 +358,50 @@ class Reconciler:
             )
             delivered = await self._safe_handle(swap_id, decision)
             results.append(ReconcileResult(swap_id, decision, error=why, alert_delivered=delivered))
-        for swap_id, record in active:
-            results.append(await self._reconcile_one(swap_id, record))
-        for swap_id, record in list(getattr(self._store, "legacy", ()) or ()):
-            results.append(await self._check_legacy(swap_id, record))
+        legacy = list(getattr(self._store, "legacy", ()) or ())
+        self._legacy_resume = legacy[0][0] if legacy else None
+        records = dict(active)
+        order = self._in_turn([*records, *([None] if legacy else [])])
+        for i, turn in enumerate(order):
+            # Set before the read, since a cancelled tick runs nothing after it.
+            self._resume = order[i:] + order[:i] if i else order[1:] + order[:1]
+            if turn is not None:
+                results.append(await self._reconcile_one(turn, records[turn]))
+            else:
+                results.append(await self._legacy_turn(legacy, 0, first=i == 0))
+        self._resume = []  # every live swap has had its turn
+        for i in range(1, len(legacy)):
+            results.append(await self._legacy_turn(legacy, i))
+        self._legacy_resume = None
         return results
+
+    def _in_turn(self, turns: list[str | None]) -> list[str | None]:
+        """*turns* (the live swaps in store order, then None for the legacy records), starting where
+        the last tick was cut short.
+
+        A tick that finished leaves nothing behind, so the order is the store's. After one that was
+        cancelled, the next starts with the swap it was cancelled in, or with the one after it when
+        that swap was the first of its tick and so had the whole budget. So a swap that always overruns
+        does not hold up the others, and one that fits the budget alone is not cut every time because
+        of what is read before it. Swaps that are gone are passed over; new ones have their place in
+        store order. The legacy records count as one turn, which reads one of them: the rest are read
+        after the last live swap."""
+        for turn in self._resume:
+            if turn in turns:
+                at = turns.index(turn)
+                return turns[at:] + turns[:at]
+        return turns
+
+    async def _legacy_turn(
+        self, legacy: list[tuple[str, SwapRecord]], i: int, *, first: bool = False
+    ) -> ReconcileResult:
+        """Check the *i*-th legacy record of this tick, and note where a later tick goes on: with this
+        one if it is cut short, or with the next once it is done, or if it is the *first* read of the tick."""
+        after = legacy[i + 1][0] if i + 1 < len(legacy) else None
+        self._legacy_resume = after if first else legacy[i][0]
+        result = await self._check_legacy(*legacy[i])
+        self._legacy_resume = after
+        return result
 
     async def _check_legacy(self, swap_id: str, record: SwapRecord) -> ReconcileResult:
         """The D9 net for one legacy terminal record (#850 PR 9b, design §5.2). One observation, the
@@ -461,7 +520,7 @@ class Reconciler:
         lasted once it has lasted one (#988).
 
         The executor's outcome and kind are its whole situation, so one outcome that never changes kept
-        one ACK key: an ACK of "claim already broadcast (awaiting confirmation)" for a claim the server
+        one ACK key: an ACK of "claim already broadcast (not checked since)" for a claim the server
         dropped silenced the swap until ``PAGE_SQUEEZED``, 122 blocks later on regtest. Each further bound
         of the same outcome is a new situation, so an ACK holds for at most one safety window, as for a
         reconcile error (F-1). The first bound keeps the bare key, so a page's ACK key is unchanged until
@@ -512,7 +571,11 @@ class Reconciler:
                     decision = dataclasses.replace(
                         decision,
                         reason=decision.reason
-                        + _claim_outcome_note(executed, exec_reason.text if exec_reason else None),
+                        + _claim_outcome_note(
+                            executed,
+                            exec_reason.text if exec_reason else None,
+                            exec_reason.kind if exec_reason else None,
+                        ),
                         # The kind is the executor's own word for the reason, never a server's, so an ACK
                         # of one kind of outcome does not hide another (Mythos combo 2.1, 4.3).
                         situation=self._claim_situation(

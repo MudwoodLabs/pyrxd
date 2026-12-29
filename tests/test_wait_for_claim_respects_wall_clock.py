@@ -184,3 +184,14 @@ def test_a_recovered_endpoint_does_NOT_raise_at_the_deadline() -> None:
     rxd = _FlakyOnce(clock)
     assert _run(_session(rxd), offer, clock, timeout=120) is None  # timed out, did not raise
     assert rxd.polls > 1
+
+
+def test_an_offer_txid_in_upper_case_still_reads_as_unspent() -> None:
+    clock = _FakeClock(0.0)
+    offer = _Offer("AA" * 32, 0, _Redeem())
+    assert _run(_session(_Rxd(clock)), offer, clock) is None
+
+
+async def test_check_status_reads_an_upper_case_offer_txid_as_open() -> None:
+    offer = _Offer("AA" * 32, 0, type("O", (), {"offer_redeem_hex": "51", "claim_deadline": 2**31})())
+    assert await _session(_Rxd(_FakeClock(0.0))).check_status(offer) == "open"

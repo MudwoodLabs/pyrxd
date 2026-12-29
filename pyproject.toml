@@ -118,6 +118,7 @@ pyrxd-watchtower = "pyrxd.gravity.watch.run:main"
 pyrxd-watchtower-deadman = "pyrxd.gravity.watch.deadman:main"
 pyrxd-watchtower-escalate = "pyrxd.gravity.watch.escalation:main"
 pyrxd-presign-refund = "pyrxd.gravity.watch.presign:main"
+pyrxd-claim-context = "pyrxd.gravity.watch.claim_context:main"
 
 [tool.poetry]
 packages = [{include = "pyrxd", from = "src"}]
@@ -379,6 +380,10 @@ typecheck = """mypy \
   src/pyrxd/btc_wallet/disposition.py \
   src/pyrxd/gravity/watch/decide.py \
   src/pyrxd/gravity/watch/quorum.py \
+  src/pyrxd/gravity/watch/claim_arming.py \
+  src/pyrxd/gravity/watch/claim_client.py \
+  src/pyrxd/gravity/watch/claim_fee_pool.py \
+  src/pyrxd/gravity/watch/claim_context.py \
   scripts/radiant_mainnet_chainio.py \
   scripts/_dust_swap_shared.py"""
 coverage-security = 'pytest tests/security/ -o "addopts=" --cov=pyrxd.security --cov-fail-under=100'

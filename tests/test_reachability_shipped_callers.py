@@ -108,7 +108,6 @@ _KNOWN_UNREACHED: dict[str, str] = {
     "src/pyrxd/glyph/credential_binding.py::verify_credential_binding": "EXPOSED 2026-08-31 by closing the __all__ hole; PRE-EXISTING, needs triage",
     "src/pyrxd/gravity/swap_state.py::allowed_targets": "EXPOSED 2026-08-31 by closing the __all__ hole; PRE-EXISTING, needs triage",
     "src/pyrxd/gravity/swap_state.py::can_transition": "EXPOSED 2026-08-31 by closing the __all__ hole; PRE-EXISTING, needs triage",
-    "src/pyrxd/gravity/watch/claim_executor.py::sidecar_leg_resolver": "EXPOSED 2026-08-31 by closing the __all__ hole; PRE-EXISTING, needs triage",
     "src/pyrxd/script/consensus.py::is_valid_script_size": "EXPOSED 2026-08-31 by closing the __all__ hole; PRE-EXISTING, needs triage",
     "src/pyrxd/script/consensus.py::iter_script_ops": "EXPOSED 2026-08-31 by closing the __all__ hole; PRE-EXISTING, needs triage",
     "src/pyrxd/security/errors.py::UnsupportedScriptError": "EXPOSED 2026-08-31 by closing the __all__ hole; PRE-EXISTING, needs triage",

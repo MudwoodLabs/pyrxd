@@ -129,7 +129,7 @@ async def test_an_ack_of_a_dropped_claim_holds_one_safety_window() -> None:
     res = await _tick(r)
     assert res.decision.situation == f"{_AWAITING}:1"
     assert len(pages.sent) == sent + 1, "the dropped claim pages again after one window"
-    assert "awaiting confirmation" in pages.sent[-1]
+    assert "has not been checked since" in pages.sent[-1]
 
     # The next ACK holds one window too, and no longer.
     assert r.alerter.ack(_SWAP, f"page_claim:{res.decision.situation}")

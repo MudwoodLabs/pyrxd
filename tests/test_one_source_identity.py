@@ -44,6 +44,8 @@ from __future__ import annotations
 import ast
 import contextlib
 import functools
+import inspect
+import os
 import pathlib
 import re
 import sys
@@ -51,6 +53,7 @@ from collections.abc import Callable
 
 import pytest
 
+from pyrxd.keys import PrivateKey
 from pyrxd.network.source_identity import SameSourceFailover, SourceKey, group_by_source, source_key, source_key_of
 from pyrxd.security.errors import NetworkError, ValidationError
 
@@ -282,12 +285,22 @@ def _has_counting_param(fn: ast.AST) -> bool:
     )
 
 
+#: A quorum class that counts sources only when handed this keyword: a construction without it has
+#: one client and counts nothing. ``test_the_opt_in_keywords_are_keyword_only`` keeps a positional
+#: argument from slipping past.
+_COUNTS_ONLY_WHEN_PASSED = {"RadiantChainIO": "second_opinion"}
+
+
 def _constructs(fn: ast.AST, classes: set[str]) -> bool:
     """Whether *fn* builds one of *classes*: `C(...)` or a constructor classmethod `C.x(...)`."""
     for n in ast.walk(fn):
         if not isinstance(n, ast.Call):
             continue
         f = n.func
+        named = f.id if isinstance(f, ast.Name) else getattr(f, "attr", None)
+        opt_in = _COUNTS_ONLY_WHEN_PASSED.get(named)
+        if opt_in is not None and not any(k.arg in (opt_in, None) for k in n.keywords):
+            continue  # ``None`` is a ``**kwargs`` splat, which may carry it
         if isinstance(f, ast.Name) and f.id in classes:
             return True
         if isinstance(f, ast.Attribute) and (
@@ -583,6 +596,78 @@ def _plant_rxd_quorum(a: str, b: str, _mp) -> int:
     return _refused_as_one_host(lambda: len(MultiSourceRxdChainSource(_rxd_clients(a, b), quorum=1)._sources))
 
 
+def _second_opinion_count(build: Callable[[], int]) -> int:
+    """1 when the second opinion is refused as the broadcast client's own operator."""
+    try:
+        return build()
+    except ValidationError as exc:
+        if "same operator" not in str(exc):
+            raise
+        return 1
+
+
+def _plant_chain_io(a: str, b: str, _mp) -> int:
+    from pyrxd.gravity.radiant_leg import RadiantChainIO
+    from pyrxd.network.electrumx import ElectrumXClient
+
+    def build() -> int:
+        io = RadiantChainIO(ElectrumXClient([a]), second_opinion=(ElectrumXClient([b]),), corroborate_acceptance=True)
+        return 1 + len(io.second_opinion)
+
+    return _second_opinion_count(build)
+
+
+def _plant_with_second_opinion(a: str, b: str, _mp) -> int:
+    from pyrxd.gravity.radiant_leg import RadiantChainIO
+    from pyrxd.network.electrumx import ElectrumXClient
+
+    def build() -> int:
+        io = RadiantChainIO(ElectrumXClient([a])).with_second_opinion(
+            (ElectrumXClient([b]),), corroborate_acceptance=True
+        )
+        return 1 + len(io.second_opinion)
+
+    return _second_opinion_count(build)
+
+
+class _UnusedFees:
+    def next_fee_input(self):  # pragma: no cover - the planters build a leg and never claim
+        raise AssertionError("no claim is built here")
+
+
+def _claim_leg_wiring(a: str, b: str) -> dict:
+    from pyrxd.gravity.radiant_leg import RadiantChainIO
+    from pyrxd.network.electrumx import ElectrumXClient
+
+    return {
+        "chain_io": RadiantChainIO(ElectrumXClient([a])),
+        "fee_source": _UnusedFees(),
+        "network": "bcrt",
+        "second_opinion": (ElectrumXClient([b]),),
+        "corroborate_acceptance": True,
+    }
+
+
+def _plant_claim_leg(a: str, b: str, _mp) -> int:
+    from pyrxd.gravity.watch.claim_executor import CovenantClaimContext, make_radiant_claim_leg
+
+    context = CovenantClaimContext(swap_id="s", taker_pkh=b"\x11" * 20, maker_pkh=b"\x22" * 20)
+    return _second_opinion_count(
+        lambda: 1 + len(make_radiant_claim_leg(context, **_claim_leg_wiring(a, b)).chain_io.second_opinion)
+    )
+
+
+def _plant_sidecar_resolver(a: str, b: str, _mp) -> int:
+    from pyrxd.gravity.watch.claim_executor import sidecar_leg_resolver
+
+    def build() -> int:
+        wiring = _claim_leg_wiring(a, b)
+        sidecar_leg_resolver("unused", **wiring)  # refuses a bad set when it is built
+        return 1 + len(wiring["second_opinion"])
+
+    return _second_opinion_count(build)
+
+
 def _plant_eth_quorum(a: str, b: str, _mp) -> int:
     pytest.importorskip("web3")
     from pyrxd.eth_wallet.multi_rpc import MultiSourceEthRpc
@@ -799,8 +884,7 @@ async def _plant_claim_executor(a: str, b: str, mp) -> int:
     """The corroborator comes from the watchtower's REAL builder (`_build_rxd_source`, the only
     code that turns a URL list into an RXD quorum), not from a quorum this test assembles, and
     goes into the real `ClaimExecutor` constructor. `ClaimExecutor` keys nothing itself: it reads
-    depth from whatever corroborator it is handed. And nothing in production constructs it yet
-    (see gravity/watch/README.md), so this is the path it would be wired through."""
+    depth from whatever corroborator it is handed."""
     from pyrxd.gravity.swap_coordinator import MarginPolicy
     from pyrxd.gravity.watch.claim_executor import ClaimExecutor
 
@@ -814,6 +898,68 @@ async def _plant_claim_executor(a: str, b: str, mp) -> int:
         rxd_depth_corroborator=src,
     )
     return _count_rxd(ex._rxd_depth_corroborator)
+
+
+def _plant_check_claim_args(a: str, b: str, mp) -> int:
+    """``--arm-claim`` on mainnet needs two operators: refused is one source, accepted is two."""
+    from pyrxd.gravity.watch import run
+
+    wif = PrivateKey(os.urandom(32)).wif()
+    mp.setattr(run, "read_secret_file", lambda *_a, **_kw: wif)
+    argv = ["--records-dir", "/nonexistent", "--rxd-electrumx-url", a, "--rxd-electrumx-url", b]
+    argv += ["--measured", "--rxd-block-interval-fast-s", "36", "--rxd-reorg-cost-per-block", "100000000"]
+    argv += ["--arm-claim", "--acknowledge-unaudited-swap-stack", "--claim-max-photons", "1"]
+    argv += ["--claim-fee-wif-file", "/nonexistent", "--claim-fee-cap-photons", "1"]
+    argv += ["--claim-fee-outpoint", "ab" * 32 + ":0"]
+    args = run._parse_args(argv)
+    try:
+        run._check_claim_args(args, run._policy_from_args(args))
+    except ValidationError as exc:
+        if "two operators" not in str(exc):
+            raise
+        return 1
+    return 2
+
+
+async def _plant_build_claim_executor(a: str, b: str, mp) -> int:
+    """The clients come from the watchtower's REAL builder, and go into the REAL arming builder."""
+    from pyrxd.gravity.swap_coordinator import MarginPolicy
+    from pyrxd.gravity.watch import claim_arming, run
+
+    mp.setattr(run, "ElectrumXClient", _NoConnectElectrumX)
+    args = run._parse_args(
+        ["--records-dir", "/nonexistent", "--rxd-electrumx-url", a, "--rxd-electrumx-url", b, "--accept-single-source"]
+    )
+    used: list[int] = []
+
+    async def pool(**kw):
+        used.append(len(kw["clients"]))
+        return object()
+
+    async def proven(_self) -> None:
+        return None
+
+    mp.setattr(claim_arming, "load_claim_fee_pool", pool)
+    mp.setattr(claim_arming.ChainProvenClient, "prove", proven)
+    clients: list = []
+    async with contextlib.AsyncExitStack() as stack:
+        await run._build_rxd_source(args, stack, clients)
+        await claim_arming.build_claim_executor(
+            wif="unused",
+            clients=clients,
+            fee_outpoints=["ab" * 32 + ":0"],
+            network="regtest",
+            fee_cap_photons=1,
+            fee_max_input_photons=1,
+            context_dir="/nonexistent",
+            claim_status_source=None,
+            claim_bytes_source=None,
+            policy=MarginPolicy.estimated(),
+            max_claim_photons=None,
+            accept_single_source=False,
+            rxd_depth_corroborator=None,
+        )
+    return used[0]
 
 
 _SCRIPT_MODULES: dict[str, object] = {}
@@ -897,7 +1043,67 @@ async def _plant_walker(a: str, b: str, _mp, operators=None) -> int:
     return 1
 
 
+async def _plant_fee_pool_vouching(a: str, b: str, mp) -> int:
+    """Two servers list one fee output: how many operators the REAL pool loader counts behind it."""
+    from pyrxd.gravity.watch import claim_fee_pool
+    from pyrxd.hash import hash256
+    from pyrxd.keys import PrivateKey
+    from pyrxd.network.electrumx import UtxoRecord
+    from pyrxd.script.script import Script
+    from pyrxd.transaction.transaction import Transaction
+    from pyrxd.transaction.transaction_input import TransactionInput
+    from pyrxd.transaction.transaction_output import TransactionOutput
+
+    key = PrivateKey(os.urandom(32))
+    spk = b"\x76\xa9\x14" + key.public_key().hash160() + b"\x88\xac"
+    raw = Transaction(
+        tx_inputs=[
+            TransactionInput(source_txid=os.urandom(32).hex(), source_output_index=0, unlocking_script=Script(b""))
+        ],
+        tx_outputs=[TransactionOutput(Script(spk), 5_000_000)],
+    ).serialize()
+    txid = hash256(raw)[::-1].hex()
+
+    class _Lister:
+        def __init__(self, url: str) -> None:
+            self.source_key = source_key(url)
+
+        async def get_utxos(self, _script_hash):
+            return [UtxoRecord(tx_hash=txid, tx_pos=0, value=5_000_000, height=1)]
+
+        async def get_transaction(self, _txid):
+            return raw
+
+    counted: list[int] = []
+    real = claim_fee_pool._confirmed_by_quorum
+
+    def spy(listings, quorum):
+        counted.append(sum((txid, 0) in (listed or ()) for listed in listings))
+        return real(listings, quorum)
+
+    mp.setattr(claim_fee_pool, "_confirmed_by_quorum", spy)
+    try:
+        await claim_fee_pool.load_claim_fee_pool(
+            wif=key.wif(),
+            clients=[_Lister(a), _Lister(b)],
+            outpoints=[f"{txid}:0"],
+            total_cap_photons=10_000_000,
+            max_input_photons=10_000_000,
+        )
+    except ValidationError as exc:
+        if "same source" in str(exc):
+            return 1
+        raise
+    (count,) = counted
+    return count
+
+
 PLANTERS: dict[str, Callable] = {
+    "pyrxd.gravity.watch.claim_fee_pool:_confirmed_by_quorum": _plant_fee_pool_vouching,
+    "pyrxd.gravity.radiant_leg:RadiantChainIO.__init__": _plant_chain_io,
+    "pyrxd.gravity.radiant_leg:RadiantChainIO.with_second_opinion": _plant_with_second_opinion,
+    "pyrxd.gravity.watch.claim_executor:make_radiant_claim_leg": _plant_claim_leg,
+    "pyrxd.gravity.watch.claim_executor:sidecar_leg_resolver": _plant_sidecar_resolver,
     "pyrxd.network.bitcoin:MultiSourceBtcDataSource.__init__": _plant_btc_data_source,
     "pyrxd.network.bitcoin:MultiSourceBtcFundingReader.__init__": _plant_funding_reader_init,
     "pyrxd.network.bitcoin:MultiSourceBtcFundingReader.from_endpoints": _plant_from_endpoints,
@@ -905,6 +1111,8 @@ PLANTERS: dict[str, Callable] = {
     "pyrxd.gravity.watch.adapters:MultiSourceRxdChainSource.__init__": _plant_rxd_quorum,
     "pyrxd.eth_wallet.multi_rpc:MultiSourceEthRpc.__init__": _plant_eth_quorum,
     "pyrxd.gravity.watch.run:_build_funding_reader": _plant_build_funding_reader,
+    "pyrxd.gravity.watch.run:_check_claim_args": _plant_check_claim_args,
+    "pyrxd.gravity.watch.claim_arming:build_claim_executor": _plant_build_claim_executor,
     "pyrxd.gravity.watch.run:_build_eth_source": _plant_build_eth_source,
     "pyrxd.gravity.watch.run:_build_rxd_source": _plant_build_rxd_source,
     "pyrxd.gravity.watch.run:build_reconciler": _plant_build_reconciler,
@@ -919,6 +1127,29 @@ PLANTERS: dict[str, Callable] = {
     "pyrxd.btc_wallet.disposition:read_btc_counter_disposition": _plant_btc_disposition,
     "pyrxd.btc_wallet.disposition:read_btc_funding_conflict": _plant_btc_funding_conflict,
 }
+
+
+def test_the_opt_in_keywords_are_keyword_only() -> None:
+    from pyrxd.gravity.radiant_leg import RadiantChainIO
+
+    classes = {"RadiantChainIO": RadiantChainIO}
+    assert set(classes) == set(_COUNTS_ONLY_WHEN_PASSED)
+    for name, cls in classes.items():
+        param = inspect.signature(cls).parameters[_COUNTS_ONLY_WHEN_PASSED[name]]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY, name
+
+
+@pytest.mark.parametrize(
+    ("source", "counts"),
+    [
+        ("RadiantChainIO(client)", False),
+        ("RadiantChainIO(client, second_opinion=others)", True),
+        ("RadiantChainIO(client, **kw)", True),
+    ],
+)
+def test_a_chain_io_is_a_counting_site_only_when_given_second_opinions(source, counts) -> None:
+    fn = ast.parse(f"def build(client, others, kw):\n    return {source}\n").body[0]
+    assert _constructs(fn, {"RadiantChainIO"}) is counts
 
 
 def test_every_counting_site_has_a_planter_and_every_planter_a_site() -> None:

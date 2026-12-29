@@ -108,6 +108,38 @@ class FakeBtcChain:
             aux_rand=t.fresh_aux_rand(),
         )
 
+    def two_input_claim_tx(self, fee_sats: int = 500) -> bytes:
+        """A claim that also spends an output of another transaction (a P2WSH of ``OP_TRUE``). Its
+        signature commits to both spent outputs, so it is valid on chain and a reader that knows only
+        the HTLC's output cannot verify it."""
+        op_true = b"\x51"
+        other_spk = b"\x00\x20" + hashlib.sha256(op_true).digest()
+        prevouts = [
+            (self.locator.funding_outpoint.prevout_bytes(), 0xFFFFFFFD),
+            (os.urandom(32) + bytes(4), 0xFFFFFFFD),
+        ]
+        outputs = [(AMOUNT_SATS + 1_000 - fee_sats, CLAIM_SPK)]
+        script = self.locator.script_tree.claim_script
+        message = t.taproot_sighash(
+            tx_version=2,
+            locktime=0,
+            inputs=prevouts,
+            input_index=0,
+            spent_outputs=[(AMOUNT_SATS, self.locator.scriptpubkey), (1_000, other_spk)],
+            outputs=outputs,
+            tapleaf_hash_value=t.tapleaf_hash(script),
+        )
+        signature = t.sign_schnorr(self.maker._privkey.unsafe_raw_bytes(), message, aux_rand=t.fresh_aux_rand())
+        # The witness of the one-input claim, with this signature in place of its own.
+        ((_sig, *rest),) = t._iter_witness_stack(self.claim_tx())
+        tx = (2).to_bytes(4, "little") + b"\x00\x01" + bytes([len(prevouts)])
+        for prevout, sequence in prevouts:
+            tx += prevout + b"\x00" + sequence.to_bytes(4, "little")
+        tx += bytes([len(outputs)])
+        for value, spk in outputs:
+            tx += value.to_bytes(8, "little") + bytes([len(spk)]) + spk
+        return tx + t._serialize_witness([signature, *rest]) + t._serialize_witness([op_true]) + bytes(4)
+
     @staticmethod
     def fee_of(raw: bytes) -> int:
         return AMOUNT_SATS - sum(v for v, _spk in t.btc_spend_fields_from_raw(raw).outputs)

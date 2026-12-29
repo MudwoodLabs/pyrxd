@@ -341,7 +341,9 @@ class GravityMakerSession:
 
             last_error = None  # a successful read clears it; only a FAILING tail should raise
             # Check if the specific offer UTXO is still unspent.
-            offer_unspent = any(u.tx_hash == offer.offer_txid and u.tx_pos == offer.offer_vout for u in utxos)
+            offer_unspent = any(
+                u.tx_hash.lower() == offer.offer_txid.lower() and u.tx_pos == offer.offer_vout for u in utxos
+            )
 
             # `attempt > 1` (was `> 0`): an offer UTXO missing from the FIRST poll is ambiguous —
             # not yet indexed reads identically to already spent — so the first observation is
@@ -480,7 +482,7 @@ class GravityMakerSession:
         utxos = await self._rxd.get_utxos(script_hash)
 
         offer_utxo = next(
-            (u for u in utxos if u.tx_hash == offer.offer_txid and u.tx_pos == offer.offer_vout),
+            (u for u in utxos if u.tx_hash.lower() == offer.offer_txid.lower() and u.tx_pos == offer.offer_vout),
             None,
         )
 

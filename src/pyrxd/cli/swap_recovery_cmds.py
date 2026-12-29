@@ -51,6 +51,7 @@ from .swap_recovery import (
     ProvenanceRefused,
     RefundReportedUnconfirmed,
     SpentWithoutPreimage,
+    UnlistedFeeUtxo,
     WrongEthChain,
     assert_covenant_matches,
     build_cold_claim,
@@ -532,7 +533,8 @@ async def _prepare(
 ) -> tuple[Any, Any, Any]:
     """Read the covenant + fee UTXOs, rebuild the covenant, and pick a fee input.
 
-    Reads only: ``get_utxos`` / ``get_history`` / ``get_transaction`` / ``get_tip_height``. The
+    Reads only: ``get_utxos`` / ``get_history`` / ``get_transaction`` / ``get_transaction_verbose`` /
+    ``get_tip_height``. The
     client's ``broadcast`` method is never called on this path.
 
     The covenant output is identified by
@@ -588,7 +590,7 @@ async def _prepare(
                     ) from exc
                 raise
 
-        utxos = await read_fee_utxos(client, fee_wif)
+        utxos = await read_fee_utxos(client, fee_wif, fee_outpoint=fee_utxo)
     # Selecting a fee input needs a size, but the size is only knowable once the transaction
     # is built and signed — and it is built FROM the input. So the bar is set against an
     # over-estimate and the exact requirement is re-measured against len(tx.serialize())
@@ -720,10 +722,14 @@ def _spend_lines(spend: ColdSpend, *, tip_height: int) -> list[str]:
     return lines
 
 
-def _emit_spend(ctx: CliContext, spend: ColdSpend, facts: Any, chain: Any) -> None:
+def _emit_spend(ctx: CliContext, spend: ColdSpend, facts: Any, chain: Any, fee: Any) -> None:
     payload = _spend_payload(spend, facts)
     payload["covenant_identified_by"] = chain.identified_by
-    payload["ignored_outputs"] = chain.ignored_outputs
+    # Without the covenant's listing, other outputs at its script were not counted.
+    payload["ignored_outputs"] = chain.ignored_outputs if chain.unspent_checked else None
+    fee_checked = not isinstance(fee, UnlistedFeeUtxo)
+    payload["covenant_unspent_checked"] = chain.unspent_checked
+    payload["fee_unspent_checked"] = fee_checked
     if ctx.output_mode == "json":
         click.echo(emit(payload, mode="json"))
         return
@@ -743,6 +749,13 @@ def _emit_spend(ctx: CliContext, spend: ColdSpend, facts: Any, chain: Any) -> No
                 else "the earliest-confirmed payment; pass --covenant-outpoint if that is not your covenant."
             ),
         )
+    unchecked = [name for name, ok in (("covenant", chain.unspent_checked), ("fee input", fee_checked)) if not ok]
+    if unchecked:
+        lines.insert(
+            3,
+            f"  ⚠ NOT SHOWN UNSPENT: the {' and the '.join(unchecked)} listing failed, so the output was read from "
+            "its transaction. A node refuses this spend if the output is already spent.",
+        )
     click.echo(emit(payload, mode="human", human_lines=lines))
 
 
@@ -759,14 +772,20 @@ def _cold_options(f: Any) -> Any:
             ),
             click.option("--fee-wif", default=None, help="Fee key WIF (visible in ps — prefer --fee-wif-file)."),
             click.option("--fee-wif-file", default=None, help="File holding the fee key WIF (mode 0600, owner-only)."),
-            click.option("--fee-utxo", default=None, help="Use this fee input TXID:VOUT instead of auto-selecting."),
+            click.option(
+                "--fee-utxo",
+                default=None,
+                help="Use this fee input TXID:VOUT instead of auto-selecting. If the fee address's listing fails, "
+                "the output is read from its transaction.",
+            ),
             click.option("--covenant-amount", type=int, default=None, help="The covenant's amount parameter."),
             click.option(
                 "--covenant-outpoint",
                 default=None,
                 help="The covenant's funding outpoint TXID:VOUT, for when other outputs pay the covenant "
                 "script. Overrides the recovery file's rxd_covenant_outpoint; without either, the "
-                "earliest-confirmed payment to the script is taken as the covenant.",
+                "earliest-confirmed payment to the script is taken as the covenant. If the script's listing "
+                "fails, the named or recorded output is read from its transaction.",
             ),
             click.option("--genesis-ref", default=None, help="FT/NFT asset genesis ref TXID:VOUT."),
             click.option("--taker-pkh", default=None, help="Taker RXD pkh (40 hex) if the file lacks the key."),
@@ -879,7 +898,7 @@ def swap_build_claim_cmd(
             cause=sanitize_terminal(redact_endpoint_secrets(str(exc), electrumx_urls(ctx)), max_len=500),
             fix="nothing was broadcast — correct the input above and re-run",
         ) from exc
-    _emit_spend(ctx, spend, facts, chain)
+    _emit_spend(ctx, spend, facts, chain, utxo)
 
 
 @click.command(name="build-refund")
@@ -956,4 +975,4 @@ def swap_build_refund_cmd(
             cause=sanitize_terminal(redact_endpoint_secrets(str(exc), electrumx_urls(ctx)), max_len=500),
             fix="nothing was broadcast — correct the input above and re-run",
         ) from exc
-    _emit_spend(ctx, spend, facts, chain)
+    _emit_spend(ctx, spend, facts, chain, utxo)
