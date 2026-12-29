@@ -57,6 +57,60 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A covenant with a large UTXO listing is still found.** `ElectrumXClient` accepts replies up to
+  its own 10 MB limit (the websocket library's 1 MiB default applied before), counts that limit in
+  bytes, and refuses a larger reply with "exceeds maximum allowed size". When the listing for a
+  covenant cannot be read and its outpoint is already recorded, `find_covenant_utxo` reads the
+  recorded transaction instead and checks its hash, script and value. That read does not show the
+  output is unspent; a node refuses a second spend. It reads the verbose transaction reply for the
+  confirmation count, so a transaction whose reply is over the limit still cannot be read this way.
+  A closing connection is now dropped after 2 seconds if the server does not close it.
+- **The claim executor limits new fee inputs for a covenant whose listing fails.** For such a
+  covenant the watchtower counts the claims it builds that the broadcast client has not taken,
+  whatever the reason: a refusal, a transport failure, a reply naming another txid, a TLS pin
+  mismatch, a cancelled tick, or only a second-opinion server taking it. After two, it takes a new
+  fee input only near the deadline (the claim window stops reading SAFE within the fee policy's
+  urgency horizon): once per new block, or after `second_opinion_resend_ticks` (default 10) ticks of
+  re-sending since the last build. On every other tick it re-sends the claim it holds, if any, then
+  the last one built if different, until the broadcast client takes one; a held claim is not
+  replaced by another while the count lasts. When the fee pool cannot fund a claim, the bytes
+  already built are re-sent. The count ends when a listing answers or the broadcast client accepts
+  (or already has) a claim. An attempt that builds no claim (an exhausted pool, a fee input below
+  the relay floor, a failed covenant read) is not counted. The page says the covenant was not shown
+  unspent and may already be spent. The count is in memory, so a restart starts it again.
+  A claim only a second-opinion server took is counted by the listing read made for its build,
+  not the executor's earlier read.
+- **A covenant claim answered with another txid is re-sent when the covenant cannot be read.** The
+  coordinator keeps the claim bytes only when the server answered the broadcast with another txid,
+  and re-sends those same bytes, while the process holds them. After a timeout or a lost reply it
+  keeps nothing, and a retry builds a new claim. The watchtower's claim executor has its own rule
+  (the entry above). The unread covenant includes sources that disagree and a script history too
+  long to read; a node refuses a second spend. An unread covenant is no longer reported as "no
+  longer reads unspent"; for a recorded refund the error names `swap build-refund
+  --covenant-outpoint`.
+- **`swap status --check-chain` no longer stops when a covenant's listing or history cannot be read
+  and its outpoint is recorded or named.** It prints the value, funding height and depth from the
+  outpoint's transaction, and reports `COVENANT_SPEND_UNKNOWN`: that read does not show whether the
+  output is still unspent.
+- **The two-host swap scripts read the covenant by its recorded outpoint** in the claim and refund
+  phases and the taker's abort, and accept `--covenant-outpoint` where their record lacks it. A given
+  value must be `TXID:VOUT` and is read from the chain before it is used; if it is not found there
+  the phase exits, except the taker's abort, which prints why and still sends the refund. A taker's
+  refund or abort that read the output after a failed listing says it was not shown to be unspent.
+  The maker's `--phase abort` takes the option too: it records the outpoint with the covenant script
+  before the refund is sent, so a failed listing no longer stops that refund. A refused value, or one
+  that differs from the recorded outpoint, exits with nothing sent. The recorded outpoint given again
+  is not re-read.
+- **The two-host maker's wait and taker's refund now use the lookup the covenant leg has.** Before,
+  they called a method the leg does not have: the taker's `--phase refund` always exited, the
+  maker's wait for the covenant never ended, and the taker's abort could not print the covenant.
+  The wait now retries a network or validation error and raises any other.
+- **`swap build-claim` and `build-refund` work from named outputs when a listing cannot be read.**
+  If the covenant's listing fails and its outpoint is named (`--covenant-outpoint`) or recorded, or
+  the fee address's listing fails and `--fee-utxo` is given, that output is read from its
+  transaction and its hash, script and (for the covenant, where recorded) value are checked. The
+  output says it was not shown to be unspent; `--json` gains `covenant_unspent_checked` and
+  `fee_unspent_checked`, and `ignored_outputs` is `null` when the covenant's listing was not read.
 - **The watchtower pages an unrecorded BTC fund once it is too late to refund (#982).** A fund that
   had not engaged was watched in silence even past t_rxd. The tower now pages `PAGE_SQUEEZED`
   (CRITICAL; situations `unrecorded_fund_too_late`, `unrecorded_fund_too_late_confirmed`,

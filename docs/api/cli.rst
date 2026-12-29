@@ -157,6 +157,10 @@ human sizing the fee is the only remaining control.
     - pinned, the outpoint does not pay the covenant script, or does not carry the recorded amount.
   - ``LOCKED`` — the covenant is live and only the taker's claim can be mined yet.
   - ``REFUND_OPEN`` — the covenant is live and deep enough that the maker's CSV refund is valid.
+  - ``COVENANT_SPEND_UNKNOWN`` — a UTXO listing or history read failed and the covenant outpoint is
+    recorded or named, so its value and height were read from its transaction
+    (``chain.covenant_state`` is ``unspent_unknown``). That read does not show whether the output is
+    still unspent. Without an outpoint the failed read is an error.
   For a spent covenant ``--check-chain`` also fetches the spending transaction and reads which
   branch took it — the taker's claim (``<p> OP_0``) or the maker's CSV refund (``OP_1``) — and
   reports it as ``chain.covenant_spend`` (``TAKER_CLAIM``, ``MAKER_REFUND`` or ``UNKNOWN``). A
@@ -241,6 +245,12 @@ human sizing the fee is the only remaining control.
   output is identified as ``status`` identifies it; other outputs at the covenant script are
   reported and left alone, and ``--covenant-outpoint TXID:VOUT`` names the covenant when the
   recovery file does not. A covenant that is already spent is refused as spent.
+  If the covenant's UTXO listing fails and its outpoint is named or recorded, or the fee
+  address's listing fails and ``--fee-utxo TXID:VOUT`` names the fee output, that output is read
+  from its transaction instead (hash, script and, for the covenant, the recorded amount are
+  checked). That read does not show the output is unspent, and the command says so
+  (``covenant_unspent_checked`` / ``fee_unspent_checked`` in ``--json``); a node refuses a spend
+  of a spent output.
 - ``pyrxd swap build-eth-refund`` — sign the taker's ``refund()`` of the ETH or ERC-20
   counter-leg HTLC and print the raw transaction and its hash. It never broadcasts: send the
   printed transaction yourself (``cast publish``, or ``eth_sendRawTransaction`` on any RPC). The

@@ -25,6 +25,7 @@ Usage
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 from collections.abc import Sequence
@@ -32,7 +33,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import websockets
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from ..hash import hash256, sha256
 from ..merkle_path import MerklePath
@@ -119,6 +120,45 @@ class UtxoRecord:
 
 
 _MAX_RESPONSE_BYTES: int = 10 * 1024 * 1024  # 10 MB
+
+_OVERSIZED_RESPONSE: str = "ElectrumX response exceeds maximum allowed size"
+
+#: How long a closing connection waits for the server before the socket is dropped.
+_CLOSE_TIMEOUT_S: float = 2.0
+
+#: The websocket close code for a message over the receiver's limit (RFC 6455).
+_CLOSE_MESSAGE_TOO_BIG: int = 1009
+
+
+def _refused_as_too_big(exc: ConnectionClosed) -> bool:
+    """Whether this side closed the connection because a message was over the library's limit."""
+    sent = exc.sent
+    return sent is not None and sent.code == _CLOSE_MESSAGE_TOO_BIG and not exc.rcvd_then_sent
+
+
+@functools.cache
+def _connection_class() -> type:
+    """A client connection that drops its socket ``close_timeout`` after it starts closing.
+
+    The library's ``close_timeout`` is applied by whoever next writes to the connection. After the
+    library refuses an oversized reply, nothing writes until the next keepalive ping, so a server that
+    ignores the close would hold the waiting call until then.
+
+    Built at the first connect, so that importing this module does not import the library's
+    connection code (the playground imports it with ``websockets`` stubbed).
+    """
+    from websockets.asyncio.client import ClientConnection
+    from websockets.protocol import State
+
+    class _Connection(ClientConnection):
+        _drop: asyncio.TimerHandle | None = None
+
+        def data_received(self, data: bytes) -> None:
+            super().data_received(data)
+            if self._drop is None and self.state is State.CLOSING and self.close_timeout is not None:
+                self._drop = self.loop.call_later(self.close_timeout, self.transport.abort)
+
+    return _Connection
 
 
 # ---------------------------------------------------------------------------
@@ -1048,7 +1088,12 @@ class ElectrumXClient:
 
         async def _try(url: str) -> Any:
             try:
-                ws = await websockets.connect(url)
+                ws = await websockets.connect(
+                    url,
+                    max_size=_MAX_RESPONSE_BYTES,
+                    close_timeout=_CLOSE_TIMEOUT_S,
+                    create_connection=_connection_class(),
+                )
             except Exception as exc:
                 # A library error can quote the WHOLE URL, credential and all (websockets' InvalidURI
                 # does, for a key-as-username URL), and a chained cause is printed in full by
@@ -1153,20 +1198,17 @@ class ElectrumXClient:
                 if self._ws is None:
                     return
                 raw = await self._ws.recv()
-                # Validate response size before parsing.
+                # The websocket library refuses a reply over ``max_size`` before it gets here (see
+                # the ``ConnectionClosed`` handling below). This check, in bytes, covers a socket
+                # that does not enforce that limit.
                 if isinstance(raw, (bytes, bytearray)):
-                    if len(raw) > _MAX_RESPONSE_BYTES:
-                        # Oversized message — the server is misbehaving;
-                        # disconnect and fail all pending so callers retry
-                        # against a fresh connection (or another server).
-                        self._fail_all_pending(NetworkError("ElectrumX response exceeds maximum allowed size"))
-                        return
-                    raw_str = raw.decode("utf-8", errors="replace")
+                    size = len(raw)
                 else:
-                    if len(raw) > _MAX_RESPONSE_BYTES:
-                        self._fail_all_pending(NetworkError("ElectrumX response exceeds maximum allowed size"))
-                        return
-                    raw_str = raw
+                    size = len(raw.encode("utf-8", errors="surrogatepass"))
+                if size > _MAX_RESPONSE_BYTES:
+                    self._fail_all_pending(NetworkError(_OVERSIZED_RESPONSE))
+                    return
+                raw_str = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
 
                 try:
                     data = json.loads(raw_str)
@@ -1222,7 +1264,10 @@ class ElectrumXClient:
             raise
         except (WebSocketException, OSError) as exc:
             logger.debug("ElectrumX reader loop ending: %s", exc)
-            self._fail_all_pending(TransportError("ElectrumX connection lost"))
+            if isinstance(exc, ConnectionClosed) and _refused_as_too_big(exc):
+                self._fail_all_pending(NetworkError(_OVERSIZED_RESPONSE))
+            else:
+                self._fail_all_pending(TransportError("ElectrumX connection lost"))
         finally:
             # Ensure next _call triggers a fresh connect.
             self._ws = None

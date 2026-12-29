@@ -84,19 +84,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _dust_swap_shared import (
     MAKER_ABORT_CONFIRM,
     CapturingBroadcaster,
+    CovenantOutpointRefused,
     atomic_write_mode_600,
     confirm,
     derive_counter_timelock,
     drive_maker_abort,
     elapsed_reserve_blocks,
+    maker_abort_named_covenant,
     maker_abort_rebuild_state,
     merge_with_persisted_record,
+    persist_maker_abort_covenant,
     prior_fund_record,
+    recovery_covenant_outpoint,
     refuse_by_persisted_state,
     refuse_maker_abort_with_a_counter_leg,
     resolve_asset_locked_at_height,
     two_host_record_sink,
+    unlisted_covenant_note,
     wait_for_covenant_via_leg,
+    with_checked_covenant_outpoint,
 )
 
 from pyrxd.btc_wallet import taproot as bt
@@ -738,6 +744,13 @@ async def taker_phase_claim(args) -> None:
     # SECRET_REVEALED after verifying the maker's on-chain reveal (never fabricating that state).
     record = SwapRecord(state=SwapState.NEGOTIATED, terms=terms).with_counter_lock(loc).with_state(SwapState.BTC_LOCKED)
     record = record.with_state(SwapState.BOTH_LOCKED)
+    try:
+        record = await with_checked_covenant_outpoint(
+            record, getattr(args, "covenant_outpoint", ""), rxd_leg=rxd_leg, covenant_spk=cov.funded_spk
+        )
+    except BaseException:
+        await source.close()
+        raise
     coord = _coordinator(
         args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="claim"
     )
@@ -760,6 +773,7 @@ async def taker_phase_claim(args) -> None:
             expected_photons=terms.radiant_amount,
             explicit=args.asset_locked_at_height,
             now_rxd_height=await _rxd_height(args),
+            pin_outpoint=coord.record.radiant_covenant_outpoint,
         )
         deadline = time.monotonic() + args.resume_deadline_s
         while True:
@@ -1005,7 +1019,9 @@ async def maker_phase_lock_claim(args) -> None:
 #                    by tests/test_two_host_recovery_phases.py, so it fails if the library grows one.
 
 
-async def _covenant_state(rxd_leg, *, cov, expected_photons: int) -> tuple[str, int, int]:
+async def _covenant_state(
+    rxd_leg, *, cov, expected_photons: int, pin_outpoint: str | None = None
+) -> tuple[str, int, int]:
     """Read the covenant's live funding: ``(outpoint, on-chain photons, confirmations)``.
 
     RAISES on anything that is not a clean read. "Not funded" and "the Radiant node cannot answer"
@@ -1013,10 +1029,15 @@ async def _covenant_state(rxd_leg, *, cov, expected_photons: int) -> tuple[str, 
     this deliberately does not return a "not funded" sentinel a caller could mistake for a fact —
     each caller decides whether an unreadable covenant is fatal (a gate) or merely unknown (a
     disclosure).
+
+    With ``pin_outpoint`` that output is selected, and is still found when the listing fails; the
+    returned outpoint is then an ``UnlistedOutpoint``, not shown to be unspent.
     """
-    outpoint, value, _height = await rxd_leg.find_covenant_utxo(cov.funded_spk, expected_value=int(expected_photons))
-    confs = int(await rxd_leg.chain_io.confirmations(str(outpoint).split(":")[0]))
-    return str(outpoint), int(value), confs
+    outpoint, value, _height = await rxd_leg.chain_io.find_covenant_utxo(
+        cov.funded_spk, expected_value=int(expected_photons), pin_outpoint=pin_outpoint
+    )
+    confs = int(await rxd_leg.chain_io.confirmations(outpoint.split(":")[0]))
+    return outpoint, int(value), confs
 
 
 def _taker_btc_leg_for_recovery(args, source, *, local: dict, env: dict, terms, loc):
@@ -1208,11 +1229,23 @@ async def taker_phase_abort(args) -> None:
         # recovery — which is exactly why nothing on this path depends on the read.
         cov = _rederive_covenant(args, terms=terms, taker_pkh=taker_pkh, maker_pkh=maker_pkh)
         try:
-            outpoint, value, confs = await _covenant_state(rxd_leg, cov=cov, expected_photons=terms.radiant_amount)
+            pin = await recovery_covenant_outpoint(
+                _record_sink(args.local_out, terms.hashlock),
+                getattr(args, "covenant_outpoint", ""),
+                rxd_leg=rxd_leg,
+                covenant_spk=cov.funded_spk,
+                expected_photons=terms.radiant_amount,
+            )
+            outpoint, value, confs = await _covenant_state(
+                rxd_leg, cov=cov, expected_photons=terms.radiant_amount, pin_outpoint=pin
+            )
             print(
-                f"  maker's covenant: funded at {outpoint} ({value} photons, {confs} conf) — it CSV-refunds "
+                f"  maker's covenant: funded at {outpoint} ({value} photons, {confs} conf)"
+                f"{unlisted_covenant_note(outpoint)} — it CSV-refunds "
                 f"to the MAKER at {terms.t_rxd.value} confirmations. That is the maker's to take."
             )
+        except CovenantOutpointRefused as exc:
+            print(f"  maker's covenant: not read — {exc.why} Not needed for this refund.")
         except Exception as exc:  # unfunded, spent, or an unreachable Radiant node — all non-fatal here
             print(f"  maker's covenant: could not be read ({str(exc)[:120]}) — not needed for this refund.")
 
@@ -1236,7 +1269,9 @@ async def taker_phase_refund(args) -> None:
     is needed.
 
     The covenant is read first so the record pins its outpoint (a claim seen later is claimable
-    against it); the BTC HTLC's CSV is checked before anything broadcasts. The coordinator then
+    against it): at ``--covenant-outpoint``, else at the outpoint in this host's record, which are
+    still found when the listing fails. With neither, a failed listing ends the phase with nothing
+    sent. The BTC HTLC's CSV is checked before anything broadcasts. The coordinator then
     records our refund, sends it, and moves the record to MUTUAL_REFUND once a refund is buried;
     this phase follows it like ``--phase abort``. ``--phase abort`` does the same counter-leg refund
     without reading the covenant, for when the maker never locked it or the Radiant node cannot
@@ -1259,17 +1294,27 @@ async def taker_phase_refund(args) -> None:
     rxd_leg = _radiant_leg(args, taker_pkh=taker_pkh, maker_pkh=maker_pkh, fee_source=_NoFeeSource())
 
     try:
+        pin = await recovery_covenant_outpoint(
+            _record_sink(args.local_out, terms.hashlock),
+            getattr(args, "covenant_outpoint", ""),
+            rxd_leg=rxd_leg,
+            covenant_spk=cov.funded_spk,
+            expected_photons=terms.radiant_amount,
+        )
         try:
-            outpoint, value, confs = await _covenant_state(rxd_leg, cov=cov, expected_photons=terms.radiant_amount)
+            outpoint, value, confs = await _covenant_state(
+                rxd_leg, cov=cov, expected_photons=terms.radiant_amount, pin_outpoint=pin
+            )
         except Exception as exc:
             raise SystemExit(
                 "REFUSING to build a BOTH_LOCKED record for a covenant that cannot be verified: it is "
                 f"not readable at the agreed SPK/amount ({str(exc)[:160]}). Either the maker never funded "
-                "it, or this Radiant node cannot answer right now — this phase cannot tell those apart and "
+                "it, it has been spent, or this Radiant node cannot answer right now — this phase cannot tell those apart and "
                 "will not guess. Use --phase abort to recover YOUR OWN BTC leg; it needs no Radiant read."
             ) from None
         print(
-            f"  maker's covenant: funded at {outpoint} ({value} photons), {confs} conf(s) — it CSV-refunds "
+            f"  maker's covenant: funded at {outpoint} ({value} photons), {confs} conf(s)"
+            f"{unlisted_covenant_note(outpoint)} — it CSV-refunds "
             f"to the MAKER at {terms.t_rxd.value} confirmations. That is the maker's to send, not this phase's."
         )
         if terms.t_btc.unit is bt.TimeUnit.BLOCKS:
@@ -1286,7 +1331,7 @@ async def taker_phase_refund(args) -> None:
         record = (
             SwapRecord(state=SwapState.NEGOTIATED, terms=terms)
             .with_counter_lock(loc)
-            .with_radiant_lock(outpoint, cov.funded_spk.hex())
+            .with_radiant_lock(str(outpoint), cov.funded_spk.hex())
             .with_state(SwapState.BOTH_LOCKED)
         )
         coord = _coordinator(
@@ -1380,18 +1425,22 @@ async def maker_phase_refund(args) -> None:
 
     try:
         now_rxd = await _rxd_height(args)
+        record = (
+            SwapRecord(state=SwapState.NEGOTIATED, terms=terms).with_counter_lock(loc).with_state(SwapState.BOTH_LOCKED)
+        )
+        record = await with_checked_covenant_outpoint(
+            record, getattr(args, "covenant_outpoint", ""), rxd_leg=rxd_leg, covenant_spk=cov.funded_spk
+        )
+        coord = _coordinator(
+            args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="refund"
+        )
         asset_locked_at = await resolve_asset_locked_at_height(
             rxd_leg,
             covenant_spk=cov.funded_spk,
             expected_photons=terms.radiant_amount,
             explicit=args.asset_locked_at_height,
             now_rxd_height=now_rxd,
-        )
-        record = (
-            SwapRecord(state=SwapState.NEGOTIATED, terms=terms).with_counter_lock(loc).with_state(SwapState.BOTH_LOCKED)
-        )
-        coord = _coordinator(
-            args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="refund"
+            pin_outpoint=coord.record.radiant_covenant_outpoint,
         )
         if maker_has_claimed:
             print(
@@ -1436,6 +1485,9 @@ async def maker_phase_abort(args) -> None:
     and it belongs in ``--phase refund`` where the coordinator's trigger and role guard apply. It
     refuses as well when this host's record holds a counter-leg locator (the taker did fund, whatever
     the exchange directory holds now) or says this maker claimed the counter leg.
+
+    ``--covenant-outpoint`` is read from the chain and recorded before the refund, so the refund does
+    not need the covenant's listing (``maker_abort_named_covenant``).
     """
     io_dir = _io_dir(args)
     local = _load_local_secret(args)
@@ -1464,6 +1516,9 @@ async def maker_phase_abort(args) -> None:
     fee_source = _require_fee_source(args, what="the maker's asset abort (--phase abort)")
     rxd_leg = _radiant_leg(args, taker_pkh=taker_pkh, maker_pkh=maker_pkh, fee_source=fee_source)
     refuse_maker_abort_with_a_counter_leg(record, path=_record_sink(args.local_out, terms.hashlock).found_at)
+    pinned = await maker_abort_named_covenant(
+        record, getattr(args, "covenant_outpoint", ""), rxd_leg=rxd_leg, covenant_spk=cov.funded_spk
+    )
     # The coordinator needs a counter leg; nothing here calls it. maker_claim_privkey=None: this phase
     # must not be able to claim the taker's BTC. The funding UTXO is the recorded one at
     # PARAMS_MISMATCH, else a placeholder (the maker never funds the HTLC), as in --phase lock-claim.
@@ -1484,10 +1539,12 @@ async def maker_phase_abort(args) -> None:
         claim_to_spk=bytes.fromhex(args.btc_maker_payout_spk_hex),
         maker_claim_privkey=None,
     )
-    coord = _coordinator(
-        args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=record, phase="abort"
-    )
     confirm(MAKER_ABORT_CONFIRM, auto_yes=args.yes)
+    if pinned is not record:
+        await persist_maker_abort_covenant(_record_sink(args.local_out, terms.hashlock), pinned)
+    coord = _coordinator(
+        args, terms=terms, btc_leg=btc_leg, rxd_leg=rxd_leg, keys_out=args.local_out, record=pinned, phase="abort"
+    )
     # The leg's own P3 maturity self-check refuses before t_rxd with an exact "needs N, has M" a
     # block-based poller retries on, so there is nothing to pre-check here.
     await drive_maker_abort(coord)
@@ -1719,6 +1776,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--btc-taker-payout-spk-hex", default="", help="(taker) where the taker's refunded BTC goes")
     p.add_argument("--btc-maker-payout-spk-hex", default="", help="(maker) where the maker's claimed BTC goes")
 
+    p.add_argument(
+        "--covenant-outpoint",
+        default="",
+        help="(claim, refund, abort) the covenant's funding outpoint TXID:VOUT, read from the chain before use. "
+        "Without it the outpoint in this host's record is used, if it has one. A taker's abort only prints what "
+        "it reads; a maker's abort records it and refunds at it.",
+    )
     # RXD fee UTXO (party-local; never serialised)
     p.add_argument("--fee-txid", default="")
     p.add_argument("--fee-vout", type=int, default=0)

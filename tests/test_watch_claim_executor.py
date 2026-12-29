@@ -35,6 +35,7 @@ from pyrxd.gravity.watch import (
     load_claim_context,
 )
 from pyrxd.gravity.watch.claim_executor import sidecar_leg_resolver
+from pyrxd.network.electrumx import UtxoRecord
 from pyrxd.security.errors import NetworkError, ValidationError
 
 # --------------------------------------------------------------------------- real BTC claim tx
@@ -139,7 +140,7 @@ class _FakeChainIO:
 
 
 class _FakeRadiantLeg:
-    #: Production ``RadiantCovenantLeg`` sets ``.network`` (radiant_leg.py:1485), and the
+    #: Production ``RadiantCovenantLeg`` sets ``.network`` (in its ``__init__``), and the
     #: executor's network-consistency guard reads it via ``getattr(leg, "network", None)``.
     #: This double used to omit the attribute entirely, so ``leg_net`` was ``None`` in all
     #: 38 leg resolutions across the suite and the comparison was structurally unreachable
@@ -511,6 +512,67 @@ async def test_covenant_already_spent_is_idempotent_declined():
     assert leg.claimed_with is None
 
 
+class _ListingClient:
+    """An ElectrumX client whose listing answers with fixed entries, for the real ``RadiantChainIO``."""
+
+    def __init__(self, entries):
+        self._entries = entries
+        self.listings = 0
+
+    async def get_utxos(self, script_hash):
+        self.listings += 1
+        return list(self._entries)
+
+    async def broadcast(self, raw_tx):
+        raise AssertionError("nothing should be broadcast")
+
+    async def get_transaction_verbose(self, txid):
+        raise AssertionError("an answered listing needs no other read")
+
+
+async def _execute_over_listing(entries_for):
+    """Run the executor with the real ``find_covenant_utxo`` over a listing built from the swap's value."""
+    from pyrxd.gravity.radiant_leg import RadiantChainIO
+
+    ex, leg, rec, _ = await _armed_executor()
+    rec = rec.with_radiant_lock("ab" * 32 + ":0", "00" * 32)
+    client = _ListingClient(entries_for(rec.terms.radiant_amount))
+    leg.chain_io = RadiantChainIO(client)
+    outcome = await ex.execute("s1", rec, _claim_decision())
+    assert client.listings == 1
+    assert leg.claim_calls == 0
+    return outcome, ex.take_reason("s1")
+
+
+@pytest.mark.parametrize(
+    ("entries_for", "message"),
+    [
+        (
+            lambda value: [UtxoRecord(tx_hash="ab" * 32, tx_pos=0, value=value + 1, height=100)],
+            "no covenant UTXO matches the expected carrier value",
+        ),
+        (
+            lambda value: [UtxoRecord(tx_hash="cd" * 32, tx_pos=0, value=value, height=100)],
+            "is not in this scriptPubKey's live UTXO set",
+        ),
+    ],
+    ids=["another-value", "without-the-recorded-outpoint"],
+)
+async def test_a_listing_with_other_outputs_is_not_read_as_a_spent_covenant(entries_for, message):
+    outcome, reason = await _execute_over_listing(entries_for)
+    assert outcome is ExecOutcome.FAILED
+    assert reason.kind != "covenant_spent"
+    assert reason.text.startswith("covenant read failed (transient): ")
+    assert message in reason.text
+    assert "already spent" not in reason.text
+
+
+async def test_an_empty_listing_is_read_as_a_spent_covenant():
+    outcome, reason = await _execute_over_listing(lambda value: [])
+    assert outcome is ExecOutcome.DECLINED
+    assert reason.kind == "covenant_spent"
+
+
 async def test_fresh_reassess_squeezed_declines():
     # t_rxd window already closed at fresh read: funded_h far below now so blocks_left < burial.
     terms, _p, raw, claim_txid, locator, _btc_leg = await _build_real_claim()
@@ -569,7 +631,7 @@ async def test_fresh_reassess_passes_per_record_value_at_risk(monkeypatch):
     photons/block needs 13 blocks of burial against the flat 6 — the value is now what decides the
     verdict, and dropping the kwarg turns this BROADCAST into a DECLINED.
 
-    Measured, with `value_at_risk_photons=None` planted at the call site (claim_executor.py:627
+    Measured, with `value_at_risk_photons=None` planted at the call site (claim_executor.py:656
     — the CLAIM-1 regression itself): on `MarginPolicy.estimated()` the executor still returns
     BROADCAST, so only the spy line below noticed; on the value-scaled policy it returns
     DECLINED, so the outcome assertion carries the test.
