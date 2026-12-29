@@ -66,12 +66,14 @@ def test_funnel_jobs_are_not_required_checks() -> None:
     assert "advisory" in Path(_WF).read_text(encoding="utf-8").lower()
 
 
-def test_commit_trailers_is_the_only_check_in_its_job_and_skips_closed_prs() -> None:
-    """The job is meant to become required alone, so no other funnel check may ride along in it."""
+def test_commit_trailers_is_the_only_check_in_its_job_and_never_skips_a_pr() -> None:
+    """The job is meant to become required alone, so no other funnel check may ride along in it. It judges
+    closed PRs too: a skipped run counts as passing, on a commit an open PR may share."""
     job = _doc()["jobs"]["commit-trailers"]
     assert job["name"] == "commit trailers"
     scripts = [m for s in job["steps"] for m in re.findall(r"scripts/funnel/(\w+\.py)", s.get("run", ""))]
     assert scripts == ["commit_trailers.py"]
     assert not [s for s in job["steps"] if "if" in s or "continue-on-error" in s]
-    assert job["if"] == "github.event_name == 'pull_request' && github.event.pull_request.state == 'open'"
-    assert "reopened" in _doc()[True]["pull_request"]["types"]
+    assert job["if"] == "github.event_name == 'pull_request'"
+    runs = [s["run"] for s in job["steps"] if "run" in s]
+    assert runs[0] == 'git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"'

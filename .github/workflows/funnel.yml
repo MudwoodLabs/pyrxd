@@ -79,9 +79,9 @@ jobs:
   commit-trailers:
     # Its own job, so this name can become a required check without making N5, N7 and N8 required too.
     name: commit trailers
-    # A closed PR is not judged: editing its text re-triggers this workflow, and once its branch is
-    # deleted the head commit is not in the checkout. A reopened PR runs again (`types:` above).
-    if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'
+    # No condition on the PR's state. Checks attach to the commit, so a skipped run (which counts as
+    # passing) from editing a closed PR would turn the check green for an open PR with the same head.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -89,6 +89,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Fetch the PR head, which the checkout lacks once a closed PR's branch is deleted
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
       - name: N9 commit trailers
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
