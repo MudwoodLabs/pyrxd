@@ -7,9 +7,13 @@
 #
 # The checks are the scripts in scripts/funnel/, each printing one final line `<NAME>: PASS` or
 # `<NAME>: FAIL — <reason>`:
-#   pr-checks     N5 review tier, N7 changelog or reason, N8 PR text leaks, N9 commit trailers
+#   pr-checks     N5 review tier, N7 changelog or reason, N8 PR text leaks
+#   commit-trailers
+#                 N9 commit trailers
 #   fails-on-base N6 a `fix` PR's new test must fail on the base commit
-#   merged-tree   N10 on a push to main: the tree that landed is the tree whose checks passed
+#   merged-tree   N10 on a push to main: the tree that landed is the tree whose checks passed. It cannot be
+#                 a required check: it runs only after the merge, and on a PR it reports "skipped",
+#                 which GitHub counts as passing.
 #
 # PR title, body and head ref reach the scripts ONLY through `env:`, never through `${{ }}` inside a
 # `run:` block, so a crafted title cannot become shell. No `branches:` or `paths:` filter on the
@@ -71,8 +75,25 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: python3 scripts/funnel/pr_text_leaks.py
+
+  commit-trailers:
+    # Its own job, so this name can become a required check without making N5, N7 and N8 required too.
+    name: commit trailers
+    # No condition on the PR's state. Checks attach to the commit, so a skipped run (which counts as
+    # passing) from editing a closed PR would turn the check green for an open PR with the same head.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the PR head, which the checkout lacks once a closed PR's branch is deleted
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
       - name: N9 commit trailers
-        if: ${{ !cancelled() }}
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}

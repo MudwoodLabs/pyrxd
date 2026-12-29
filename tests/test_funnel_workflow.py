@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from tests._funnel_support import FUNNEL_DIR, ROOT
+from tests._funnel_support import FUNNEL_DIR, ROOT, load
 
 _WF = ROOT / ".github" / "workflows" / "funnel.yml"
 
@@ -61,7 +61,19 @@ def test_pull_request_trigger_has_no_filters_and_jobs_are_not_continue_on_error(
 
 def test_funnel_jobs_are_not_required_checks() -> None:
     """Advisory until the maintainer changes branch protection, `_REQUIRED_CHECKS` and the flip script."""
-    text = (ROOT / "tests" / "test_ci_workflows_check_every_pr_base.py").read_text(encoding="utf-8")
-    names = [job.get("name", k) for k, job in _doc()["jobs"].items()]
-    assert names and not [n for n in names if f'"{n}"' in text]
+    names = {job.get("name", k) for k, job in _doc()["jobs"].items()}
+    assert names and not names & set(load("_common").required_checks(ROOT))
     assert "advisory" in Path(_WF).read_text(encoding="utf-8").lower()
+
+
+def test_commit_trailers_is_the_only_check_in_its_job_and_never_skips_a_pr() -> None:
+    """The job is meant to become required alone, so no other funnel check may ride along in it. It judges
+    closed PRs too: a skipped run counts as passing, on a commit an open PR may share."""
+    job = _doc()["jobs"]["commit-trailers"]
+    assert job["name"] == "commit trailers"
+    scripts = [m for s in job["steps"] for m in re.findall(r"scripts/funnel/(\w+\.py)", s.get("run", ""))]
+    assert scripts == ["commit_trailers.py"]
+    assert not [s for s in job["steps"] if "if" in s or "continue-on-error" in s]
+    assert job["if"] == "github.event_name == 'pull_request'"
+    runs = [s["run"] for s in job["steps"] if "run" in s]
+    assert runs[0] == 'git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"'
