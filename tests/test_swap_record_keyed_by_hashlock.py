@@ -1675,6 +1675,13 @@ def test_a_bare_record_under_both_names_funds_from_neither(tmp_path: Path, other
     says = "This hashlock was already used" if other_state == "finished" else "two records of this swap"
     for message in _refusal_of_both(mod, sink, _bare(H_C).terms):
         assert says in message
+        if other_state != "finished":
+            assert "There are two records of this swap: continue with the one that shows the fund." in message
+        if other_state == "bare":
+            assert (
+                "If neither shows one, move one of them out of this directory, with the .swaprec.json marker "
+                "beside it if that says it moved."
+            ) in message
         assert str(swap_record_path(beside, H_C)) in message and str(swap_record_path(other, H_C)) in message
         assert ("move one of them out of this directory" in message) is (other_state == "bare")
         assert (_REUSED_HINT in message) is (other_state == "bare")
@@ -2478,7 +2485,11 @@ def test_an_old_path_file_of_another_name_that_cannot_be_opened(tmp_path: Path, 
     refusal = _guard(tmp_path / "local.json", H_A).recorded_under_another_name()
     if kind == "file":
         assert refusal is not None and str(other) in refusal and "could not be opened" in refusal
-        assert "a directory of your own" in refusal  # the way out when the file is another user's
+        assert refusal.endswith(
+            "Nothing was sent. Make it readable and retry: that swap may already be funded. Only if you know it "
+            "is not a record of this swap, move your --local-out file, its records and its .seen.sqlite files to "
+            "a directory of your own."
+        )
     else:
         assert refusal is None
 
@@ -2602,9 +2613,12 @@ def test_a_used_hashlock_under_another_name_is_not_to_be_funded_again(
         asyncio.run(mod.taker_phase_fund(args))
     message = str(raised.value.code)
     theirs = str(swap_record_path(other, terms.hashlock))
-    assert "This hashlock was already used: do not fund it again." in message and "Nothing was sent" in message
-    assert f"finish it with --local-out {other} and --phase claim or --phase abort, and keep {theirs}." in message
-    assert "Otherwise agree a new swap with a fresh hashlock." in message
+    assert "Nothing was sent" in message
+    assert (
+        "This hashlock was already used: do not fund it again. If the swap's claim or refund is not confirmed, or "
+        f"your leg is still locked, finish it with --local-out {other} and --phase claim or --phase abort, and "
+        f"keep {theirs}. Otherwise agree a new swap with a fresh hashlock."
+    ) in message
     assert (str(swap_record_path(args.local_out, terms.hashlock)) in message) is own
     for bad in ("finished", "Run this swap with", "continue with", "move one of them", "directory of their own"):
         assert bad not in message.replace(str(tmp_path), "D")
@@ -2676,7 +2690,9 @@ def test_a_bare_record_naming_no_role_gets_the_advice_a_takers_does(tmp_path: Pa
     if own:
         _put(local, _with_role(_bare(H_C), "taker"))
     said = []
-    for role in ("taker", None):  # a bare record naming no role is hand-built: I know of no runner writing one
+    # A bare record naming no role is what a 0.26 ETH taker leaves: its coordinator saves the intent before it
+    # reserves the hashlock, and records had no role field. The one here is hand-built.
+    for role in ("taker", None):
         swap_record_path(other, H_C).unlink(missing_ok=True)
         _put(other, _with_role(_bare(H_C), role))
         mod, sink = _guarded(local, H_C)

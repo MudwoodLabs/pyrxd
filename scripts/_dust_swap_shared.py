@@ -725,8 +725,8 @@ class _TwoHostRecordSink(JsonFileRecordSink):
                         return (
                             f"{path} may be a record of this swap under another --local-out and could not be opened "
                             f"({unopened}). Nothing was sent. Make it readable and retry: that swap may already be "
-                            "funded. If it is another user's, move your --local-out file, its records and its "
-                            ".seen.sqlite files to a directory of your own."
+                            "funded. Only if you know it is not a record of this swap, move your --local-out file, its records "
+                            "and its .seen.sqlite files to a directory of your own."
                         )
                     if hexed.encode() not in data.lower():
                         continue
