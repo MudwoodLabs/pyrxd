@@ -287,7 +287,25 @@
       "/pyrxd/api/cli.html": 1,
       "/pyrxd/solutions/design-decisions/spike-first-then-convergent-design-divergent-review-panels.html": 1
     },
-    "2026-12-30": {}
+    "2026-12-30": {
+      "/pyrxd/_modules/pyrxd/agent/confirm.html": 1,
+      "/pyrxd/api/btc_wallet.html": 1,
+      "/pyrxd/reference/mutation-survivors/index.html": 1,
+      "/pyrxd/reference/mutation-survivors/network.html": 1,
+      "/pyrxd/solutions/logic-errors/dmint-v1-mint-scriptsig-divergence.html": 1
+    },
+    "2026-12-31": {
+      "/pyrxd/": 3,
+      "/pyrxd/_modules/pyrxd/swap/partial.html": 1,
+      "/pyrxd/how-to/index.html": 2,
+      "/pyrxd/how-to/start-a-project.html": 2,
+      "/pyrxd/how-to/use-the-signing-agent.html": 2,
+      "/pyrxd/how-to/verify-an-spv-proof.html": 2,
+      "/pyrxd/showcase.html": 2,
+      "/pyrxd/tutorials/index.html": 2,
+      "/pyrxd/tutorials/mint-a-glyph-nft.html": 2,
+      "/pyrxd/tutorials/quickstart.html": 2
+    }
   },
   "visits": {
     "2026-11-09": {
@@ -577,6 +595,24 @@
       "/pyrxd/api/cli.html": 1,
       "/pyrxd/solutions/design-decisions/spike-first-then-convergent-design-divergent-review-panels.html": 1
     },
-    "2026-12-30": {}
+    "2026-12-30": {
+      "/pyrxd/_modules/pyrxd/agent/confirm.html": 1,
+      "/pyrxd/api/btc_wallet.html": 1,
+      "/pyrxd/reference/mutation-survivors/index.html": 1,
+      "/pyrxd/reference/mutation-survivors/network.html": 1,
+      "/pyrxd/solutions/logic-errors/dmint-v1-mint-scriptsig-divergence.html": 1
+    },
+    "2026-12-31": {
+      "/pyrxd/": 3,
+      "/pyrxd/_modules/pyrxd/swap/partial.html": 1,
+      "/pyrxd/how-to/index.html": 2,
+      "/pyrxd/how-to/start-a-project.html": 2,
+      "/pyrxd/how-to/use-the-signing-agent.html": 2,
+      "/pyrxd/how-to/verify-an-spv-proof.html": 2,
+      "/pyrxd/showcase.html": 2,
+      "/pyrxd/tutorials/index.html": 2,
+      "/pyrxd/tutorials/mint-a-glyph-nft.html": 2,
+      "/pyrxd/tutorials/quickstart.html": 2
+    }
   }
 }
