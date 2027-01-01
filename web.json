@@ -295,16 +295,27 @@
       "/pyrxd/solutions/logic-errors/dmint-v1-mint-scriptsig-divergence.html": 1
     },
     "2026-12-31": {
-      "/pyrxd/": 3,
+      "/pyrxd/": 5,
+      "/pyrxd/_modules/pyrxd/fee_sizing.html": 1,
       "/pyrxd/_modules/pyrxd/swap/partial.html": 1,
+      "/pyrxd/concepts/architecture.html": 1,
+      "/pyrxd/concepts/gravity.html": 1,
       "/pyrxd/how-to/index.html": 2,
+      "/pyrxd/how-to/spv-verification-pitfalls.html": 1,
       "/pyrxd/how-to/start-a-project.html": 2,
       "/pyrxd/how-to/use-the-signing-agent.html": 2,
       "/pyrxd/how-to/verify-an-spv-proof.html": 2,
-      "/pyrxd/showcase.html": 2,
+      "/pyrxd/showcase.html": 3,
+      "/pyrxd/solutions/design-decisions/expert-panel-pivot-before-coding.html": 1,
+      "/pyrxd/solutions/design-decisions/fuzzing-strategy-graduated-approach.html": 1,
       "/pyrxd/tutorials/index.html": 2,
       "/pyrxd/tutorials/mint-a-glyph-nft.html": 2,
-      "/pyrxd/tutorials/quickstart.html": 2
+      "/pyrxd/tutorials/quickstart.html": 3
+    },
+    "2027-01-01": {
+      "/pyrxd/_modules/pyrxd/gravity/htlc_spend.html": 1,
+      "/pyrxd/_modules/pyrxd/hd/bip32.html": 1,
+      "/pyrxd/brainstorms/2026-05-19-gravity-p2pkh-spike-findings.html": 1
     }
   },
   "visits": {
@@ -603,16 +614,27 @@
       "/pyrxd/solutions/logic-errors/dmint-v1-mint-scriptsig-divergence.html": 1
     },
     "2026-12-31": {
-      "/pyrxd/": 3,
+      "/pyrxd/": 5,
+      "/pyrxd/_modules/pyrxd/fee_sizing.html": 1,
       "/pyrxd/_modules/pyrxd/swap/partial.html": 1,
+      "/pyrxd/concepts/architecture.html": 1,
+      "/pyrxd/concepts/gravity.html": 1,
       "/pyrxd/how-to/index.html": 2,
+      "/pyrxd/how-to/spv-verification-pitfalls.html": 1,
       "/pyrxd/how-to/start-a-project.html": 2,
       "/pyrxd/how-to/use-the-signing-agent.html": 2,
       "/pyrxd/how-to/verify-an-spv-proof.html": 2,
-      "/pyrxd/showcase.html": 2,
+      "/pyrxd/showcase.html": 3,
+      "/pyrxd/solutions/design-decisions/expert-panel-pivot-before-coding.html": 1,
+      "/pyrxd/solutions/design-decisions/fuzzing-strategy-graduated-approach.html": 1,
       "/pyrxd/tutorials/index.html": 2,
       "/pyrxd/tutorials/mint-a-glyph-nft.html": 2,
-      "/pyrxd/tutorials/quickstart.html": 2
+      "/pyrxd/tutorials/quickstart.html": 3
+    },
+    "2027-01-01": {
+      "/pyrxd/_modules/pyrxd/gravity/htlc_spend.html": 1,
+      "/pyrxd/_modules/pyrxd/hd/bip32.html": 1,
+      "/pyrxd/brainstorms/2026-05-19-gravity-p2pkh-spike-findings.html": 1
     }
   }
 }
