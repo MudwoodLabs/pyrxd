@@ -315,7 +315,14 @@
     "2027-01-01": {
       "/pyrxd/_modules/pyrxd/gravity/htlc_spend.html": 1,
       "/pyrxd/_modules/pyrxd/hd/bip32.html": 1,
-      "/pyrxd/brainstorms/2026-05-19-gravity-p2pkh-spike-findings.html": 1
+      "/pyrxd/brainstorms/2026-05-19-gravity-bch-spike-findings.html": 1,
+      "/pyrxd/brainstorms/2026-05-19-gravity-p2pkh-spike-findings.html": 1,
+      "/pyrxd/how-to/mutation-testing.html": 1,
+      "/pyrxd/solutions/design-decisions/wave-protocol-deferred-until-consumer.html": 1
+    },
+    "2027-01-02": {
+      "/pyrxd/tutorials/": 1,
+      "/pyrxd/tutorials/mint-from-a-dmint-contract.html": 1
     }
   },
   "visits": {
@@ -634,7 +641,14 @@
     "2027-01-01": {
       "/pyrxd/_modules/pyrxd/gravity/htlc_spend.html": 1,
       "/pyrxd/_modules/pyrxd/hd/bip32.html": 1,
-      "/pyrxd/brainstorms/2026-05-19-gravity-p2pkh-spike-findings.html": 1
+      "/pyrxd/brainstorms/2026-05-19-gravity-bch-spike-findings.html": 1,
+      "/pyrxd/brainstorms/2026-05-19-gravity-p2pkh-spike-findings.html": 1,
+      "/pyrxd/how-to/mutation-testing.html": 1,
+      "/pyrxd/solutions/design-decisions/wave-protocol-deferred-until-consumer.html": 1
+    },
+    "2027-01-02": {
+      "/pyrxd/tutorials/": 1,
+      "/pyrxd/tutorials/mint-from-a-dmint-contract.html": 1
     }
   }
 }
